@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 const USER_AGENT: &str = "NeoTV-Music/0.1 (https://github.com/alkansius/NeoTV)";
 const MISS_TTL_SECS: u64 = 12 * 3600;
 const MAX_GALLERY_PHOTOS: usize = 20;
-const FETCH_MARKER: &str = ".fetched-v3";
+const FETCH_MARKER: &str = ".fetched-v4";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -615,7 +615,8 @@ fn fetch_from_wikipedia(artist: &str, saw_online: &mut bool) -> Vec<String> {
 
     for (lang, cands) in [("en", en_candidates.as_slice()), ("uk", uk_candidates.as_slice())] {
         for cand in cands {
-            if let Some(found) = fetch_wikipedia_for_title(lang, cand, saw_online) {
+            if let Some(mut found) = fetch_wikipedia_for_title(lang, cand, saw_online) {
+                found.retain(|u| !is_concert_url(u));
                 let got_any = !found.is_empty();
                 urls.extend(found);
                 if got_any {
@@ -623,7 +624,7 @@ fn fetch_from_wikipedia(artist: &str, saw_online: &mut bool) -> Vec<String> {
                 }
             }
         }
-        if urls.len() >= 12 {
+        if urls.len() >= 10 {
             break;
         }
     }
@@ -667,6 +668,16 @@ fn extract_wikimedia_pages(json: &Value, urls: &mut Vec<String>) {
     }
 }
 
+fn is_concert_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    [
+        "concert", "festival", "crowd", "audience", "stage_", "_stage", "onstage",
+        "performing", "gig_", "_live_", "live_at", "live_in", "tour_",
+    ]
+    .iter()
+    .any(|bad| lower.contains(bad))
+}
+
 fn fetch_from_wikimedia_category(artist: &str, saw_online: &mut bool) -> Vec<String> {
     let mut urls = Vec::new();
     for cat in [
@@ -686,6 +697,7 @@ fn fetch_from_wikimedia_category(artist: &str, saw_online: &mut bool) -> Vec<Str
             break;
         }
     }
+    urls.retain(|u| !is_concert_url(u));
     urls
 }
 
@@ -717,13 +729,15 @@ fn fetch_from_wikimedia_commons(
     wikimedia_errored: &mut bool,
 ) -> Vec<String> {
     let mut urls = fetch_from_wikimedia_category(artist, saw_online);
-    if urls.len() < 14 {
-        urls.extend(fetch_from_wikimedia_commons_query(
-            &format!("\"{artist}\" concert OR live OR band OR musician OR singer OR stage"),
-            28,
+    if urls.len() < 10 {
+        let mut found = fetch_from_wikimedia_commons_query(
+            &format!("\"{artist}\" (band OR musician OR singer) (portrait OR promo OR publicity OR photoshoot OR press OR studio OR poster)"),
+            24,
             saw_online,
             wikimedia_errored,
-        ));
+        );
+        found.retain(|u| !is_concert_url(u));
+        urls.extend(found);
     }
     urls
 }

@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 const USER_AGENT: &str = "NeoTV-Video/0.1 (https://github.com/alkansius/NeoTV)";
 const MISS_TTL_SECS: u64 = 12 * 3600;
 const MAX_GALLERY_PHOTOS: usize = 20;
-const FETCH_MARKER: &str = ".fetched-v3";
+const FETCH_MARKER: &str = ".fetched-v4";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -473,6 +473,16 @@ fn extract_wikimedia_pages(json: &Value, require_landscape: bool, urls: &mut Vec
     }
 }
 
+fn is_concert_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    [
+        "concert", "festival", "crowd", "audience", "stage_", "_stage", "onstage",
+        "performing", "gig_", "_live_", "live_at", "live_in", "tour_",
+    ]
+    .iter()
+    .any(|bad| lower.contains(bad))
+}
+
 fn fetch_wikimedia_category(artist: &str, saw_online: &mut bool) -> Vec<String> {
     let mut urls = Vec::new();
     for cat in [
@@ -492,6 +502,7 @@ fn fetch_wikimedia_category(artist: &str, saw_online: &mut bool) -> Vec<String> 
             break;
         }
     }
+    urls.retain(|u| !is_concert_url(u));
     urls
 }
 
@@ -886,7 +897,12 @@ fn fetch_wikipedia_media(
     };
     for (lang, cands) in [("en", en_cands.as_slice()), ("uk", uk_cands.as_slice())] {
         for cand in cands {
-            if let Some(found) = fetch_wikipedia_for_title(lang, cand, is_music_video, saw_online) {
+            if let Some(mut found) =
+                fetch_wikipedia_for_title(lang, cand, is_music_video, saw_online)
+            {
+                if is_music_video {
+                    found.retain(|u| !is_concert_url(u));
+                }
                 let got_any = !found.is_empty();
                 urls.extend(found);
                 if got_any {
@@ -1024,14 +1040,16 @@ pub fn resolve_video_gallery<F>(
         for u in fetch_wikimedia_category(query_key, &mut saw_online) {
             push_u(u, &mut seen_urls, &mut candidates);
         }
-        if candidates.len() < 14 {
-            for u in fetch_wikimedia_query(
-                &format!("\"{query_key}\" concert OR live OR band OR musician OR singer OR stage"),
+        if candidates.len() < 10 {
+            let mut found = fetch_wikimedia_query(
+                &format!("\"{query_key}\" (band OR musician OR singer) (portrait OR promo OR publicity OR photoshoot OR press OR studio OR poster)"),
                 24,
                 false,
                 &mut saw_online,
                 &mut wikimedia_errored,
-            ) {
+            );
+            found.retain(|u| !is_concert_url(u));
+            for u in found {
                 push_u(u, &mut seen_urls, &mut candidates);
             }
         }
