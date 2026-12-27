@@ -207,6 +207,27 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$REMOTE_SHA" != "$NEOTV_RE
         [ -d "${SRC}/config/wireplumber/wireplumber.conf.d" ] && mkdir -p /etc/wireplumber/wireplumber.conf.d && cp -af "${SRC}/config/wireplumber/wireplumber.conf.d/." /etc/wireplumber/wireplumber.conf.d/
         [ -d "${SRC}/config/bluetooth" ] && mkdir -p /etc/bluetooth && cp -af "${SRC}/config/bluetooth/." /etc/bluetooth/
         [ -d "${SRC}/config/wayland" ] && mkdir -p /etc/neotv/wayland && cp -af "${SRC}/config/wayland/." /etc/neotv/wayland/
+        if [ -f "${SRC}/config/wayland/rc.xml" ]; then
+            [ -d /etc/skel/.config/labwc ] && install -m 0644 "${SRC}/config/wayland/rc.xml" /etc/skel/.config/labwc/rc.xml
+            if [ -d /home/home/.config/labwc ]; then
+                install -m 0644 "${SRC}/config/wayland/rc.xml" /home/home/.config/labwc/rc.xml
+                chown home:home /home/home/.config/labwc/rc.xml 2>/dev/null || true
+            fi
+        fi
+        if [ -f "${SRC}/config/wayland/autostart" ]; then
+            [ -d /etc/skel/.config/labwc ] && install -m 0755 "${SRC}/config/wayland/autostart" /etc/skel/.config/labwc/autostart
+            if [ -d /home/home/.config/labwc ]; then
+                install -m 0755 "${SRC}/config/wayland/autostart" /home/home/.config/labwc/autostart
+                chown home:home /home/home/.config/labwc/autostart 2>/dev/null || true
+            fi
+        fi
+        if [ -f "${SRC}/config/gtk-4.0/gtk.css" ]; then
+            [ -d /etc/skel/.config/gtk-4.0 ] && install -m 0644 "${SRC}/config/gtk-4.0/gtk.css" /etc/skel/.config/gtk-4.0/gtk.css
+            if [ -d /home/home/.config/gtk-4.0 ]; then
+                install -m 0644 "${SRC}/config/gtk-4.0/gtk.css" /home/home/.config/gtk-4.0/gtk.css
+                chown home:home /home/home/.config/gtk-4.0/gtk.css 2>/dev/null || true
+            fi
+        fi
         [ -d "${SRC}/config/pipewire" ] && mkdir -p /etc/neotv/pipewire && cp -af "${SRC}/config/pipewire/." /etc/neotv/pipewire/
         [ -d "${SRC}/config/mpv" ] && mkdir -p /etc/mpv && cp -af "${SRC}/config/mpv/." /etc/mpv/
         [ -d "${SRC}/config/epiphany" ] && mkdir -p /etc/neotv/epiphany && cp -af "${SRC}/config/epiphany/." /etc/neotv/epiphany/

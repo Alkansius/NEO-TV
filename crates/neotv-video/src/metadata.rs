@@ -11,10 +11,13 @@
 //!   iTunes Movies Search API (poster, year, genre, summary), Wikipedia (`uk`/`en`), Wikimedia Commons.
 //! - Music Videos: TheAudioDB, Wikipedia, Wikimedia Commons, Deezer, MusicBrainz/Wikidata P18.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
@@ -22,6 +25,26 @@ use serde_json::{Value, json};
 const USER_AGENT: &str = "NeoTV-Video/0.1 (https://github.com/alkansius/NeoTV)";
 const MISS_TTL_SECS: u64 = 12 * 3600;
 const MAX_GALLERY_PHOTOS: usize = 20;
+const FETCH_MARKER: &str = ".fetched-v2";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn video_fetch_lock(key: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map_mtx = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mtx.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn hash_file_bytes(path: &Path) -> Option<u64> {
+    let data = fs::read(path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.len().hash(&mut hasher);
+    data.hash(&mut hasher);
+    Some(hasher.finish())
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CachedVideoMeta {
@@ -278,8 +301,43 @@ fn curl_json(url: &str, saw_online: &mut bool) -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
+fn curl_download_unique(url: &str, dest: &Path, seen_hashes: &mut HashSet<u64>) -> bool {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("{seq}.tmp"));
+    let ok = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "10",
+            "-A",
+            USER_AGENT,
+            "-o",
+            &tmp.to_string_lossy(),
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if ok
+        && let Ok(meta) = fs::metadata(&tmp)
+        && meta.len() >= 4096
+        && let Some(h) = hash_file_bytes(&tmp)
+        && seen_hashes.insert(h)
+        && fs::rename(&tmp, dest).is_ok()
+    {
+        return true;
+    }
+    let _ = fs::remove_file(&tmp);
+    false
+}
+
 fn curl_download(url: &str, dest: &Path) -> bool {
-    let tmp = dest.with_extension("tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("{seq}.tmp"));
     let ok = Command::new("curl")
         .args([
             "-fsSL",
@@ -325,21 +383,13 @@ fn is_good_photo_url(url: &str) -> bool {
     true
 }
 
-fn fetch_wikimedia_query(query: &str, limit: usize, saw_online: &mut bool) -> Vec<String> {
-    let mut urls = Vec::new();
-    let url = format!(
-        "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={}&gsrlimit={limit}&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1280&format=json",
-        percent_encode(query)
-    );
-    let Some(json) = curl_json(&url, saw_online) else {
-        return urls;
-    };
+fn extract_wikimedia_pages(json: &Value, urls: &mut Vec<String>) {
     let Some(pages) = json
         .get("query")
         .and_then(|q| q.get("pages"))
         .and_then(Value::as_object)
     else {
-        return urls;
+        return;
     };
     for page in pages.values() {
         let Some(info) = page
@@ -367,13 +417,55 @@ fn fetch_wikimedia_query(query: &str, limit: usize, saw_online: &mut bool) -> Ve
             urls.push(chosen.to_string());
         }
     }
+}
+
+fn fetch_wikimedia_category(artist: &str, saw_online: &mut bool) -> Vec<String> {
+    let mut urls = Vec::new();
+    for cat in [
+        artist.to_string(),
+        format!("{artist} (band)"),
+        format!("{artist} (musical group)"),
+    ] {
+        let enc = percent_encode(&cat.replace(' ', "_"));
+        let url = format!(
+            "https://commons.wikimedia.org/w/api.php?action=query&generator=categorymembers&gcmtitle=Category:{enc}&gcmtype=file&gcmlimit=24&prop=imageinfo&iiprop=url%7Cmime%7Csize&iiurlwidth=1280&format=json"
+        );
+        if let Some(json) = curl_json(&url, saw_online) {
+            extract_wikimedia_pages(&json, &mut urls);
+        }
+        if urls.len() >= 14 {
+            break;
+        }
+    }
+    urls
+}
+
+fn fetch_wikimedia_query(
+    query: &str,
+    limit: usize,
+    saw_online: &mut bool,
+    wikimedia_errored: &mut bool,
+) -> Vec<String> {
+    let mut urls = Vec::new();
+    let url = format!(
+        "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={}&gsrlimit={limit}&prop=imageinfo&iiprop=url%7Cmime%7Csize&iiurlwidth=1280&format=json",
+        percent_encode(query)
+    );
+    let Some(json) = curl_json(&url, saw_online) else {
+        return urls;
+    };
+    if json.get("error").is_some() {
+        *wikimedia_errored = true;
+        return urls;
+    }
+    extract_wikimedia_pages(&json, &mut urls);
     urls
 }
 
 fn fetch_theaudiodb(artist: &str, saw_online: &mut bool) -> Vec<String> {
     let mut urls = Vec::new();
     let url = format!(
-        "https://www.theaudiodb.com/api/v1/json/2/search.php?s={}",
+        "https://www.theaudiodb.com/api/v1/json/123/search.php?s={}",
         percent_encode(artist)
     );
     let Some(json) = curl_json(&url, saw_online) else {
@@ -403,42 +495,74 @@ fn fetch_theaudiodb(artist: &str, saw_online: &mut bool) -> Vec<String> {
     urls
 }
 
-fn fetch_wikipedia_media(query: &str, saw_online: &mut bool) -> Vec<String> {
+fn fetch_wikipedia_for_title(lang: &str, raw_title: &str, saw_online: &mut bool) -> Option<Vec<String>> {
+    let title = percent_encode(&raw_title.replace(' ', "_"));
+    let sum_url = format!("https://{lang}.wikipedia.org/api/rest_v1/page/summary/{title}");
+    let json = curl_json(&sum_url, saw_online)?;
+    if json.get("type").and_then(Value::as_str) == Some("disambiguation") {
+        return None;
+    }
     let mut urls = Vec::new();
-    let title = percent_encode(&query.replace(' ', "_"));
-    for lang in ["en", "uk"] {
-        let sum_url = format!("https://{lang}.wikipedia.org/api/rest_v1/page/summary/{title}");
-        if let Some(json) = curl_json(&sum_url, saw_online)
-            && let Some(src) = json
-                .get("originalimage")
-                .and_then(|o| o.get("source"))
-                .and_then(Value::as_str)
-            && is_good_photo_url(src)
-        {
-            urls.push(src.to_string());
-        }
-        let media_url = format!("https://{lang}.wikipedia.org/api/rest_v1/page/media-list/{title}");
-        if let Some(mjson) = curl_json(&media_url, saw_online)
-            && let Some(items) = mjson.get("items").and_then(Value::as_array)
-        {
-            for item in items {
-                if item.get("type").and_then(Value::as_str) != Some("image") {
-                    continue;
+    if let Some(src) = json
+        .get("originalimage")
+        .and_then(|o| o.get("source"))
+        .and_then(Value::as_str)
+        && is_good_photo_url(src)
+    {
+        urls.push(src.to_string());
+    }
+    let media_url = format!("https://{lang}.wikipedia.org/api/rest_v1/page/media-list/{title}");
+    if let Some(mjson) = curl_json(&media_url, saw_online)
+        && let Some(items) = mjson.get("items").and_then(Value::as_array)
+    {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) != Some("image") {
+                continue;
+            }
+            if let Some(srcset) = item.get("srcset").and_then(Value::as_array)
+                && let Some(best) = srcset
+                    .last()
+                    .and_then(|e| e.get("src"))
+                    .and_then(Value::as_str)
+            {
+                let full = if best.starts_with("//") {
+                    format!("https:{best}")
+                } else {
+                    best.to_string()
+                };
+                if is_good_photo_url(&full) {
+                    urls.push(full);
                 }
-                if let Some(srcset) = item.get("srcset").and_then(Value::as_array)
-                    && let Some(best) = srcset
-                        .last()
-                        .and_then(|e| e.get("src"))
-                        .and_then(Value::as_str)
-                {
-                    let full = if best.starts_with("//") {
-                        format!("https:{best}")
-                    } else {
-                        best.to_string()
-                    };
-                    if is_good_photo_url(&full) {
-                        urls.push(full);
-                    }
+            }
+        }
+    }
+    Some(urls)
+}
+
+fn fetch_wikipedia_media(query: &str, is_music_video: bool, saw_online: &mut bool) -> Vec<String> {
+    let mut urls = Vec::new();
+    let en_cands: Vec<String> = if is_music_video {
+        vec![
+            query.to_string(),
+            format!("{query} (band)"),
+            format!("{query} (musician)"),
+            format!("{query} (singer)"),
+        ]
+    } else {
+        vec![query.to_string(), format!("{query} (film)")]
+    };
+    let uk_cands: Vec<String> = if is_music_video {
+        vec![query.to_string(), format!("{query} (гурт)")]
+    } else {
+        vec![query.to_string(), format!("{query} (фільм)")]
+    };
+    for (lang, cands) in [("en", en_cands.as_slice()), ("uk", uk_cands.as_slice())] {
+        for cand in cands {
+            if let Some(found) = fetch_wikipedia_for_title(lang, cand, saw_online) {
+                let got_any = !found.is_empty();
+                urls.extend(found);
+                if got_any {
+                    break;
                 }
             }
         }
@@ -460,10 +584,15 @@ pub fn resolve_video_gallery<F>(
     F: FnMut(PathBuf, bool),
 {
     let rel = item_rel_dir(is_music_video, query_key);
+    let lock = video_fetch_lock(&rel.to_string_lossy());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
     let dir = item_cache_dir(is_music_video, query_key);
     let _ = fs::create_dir_all(&dir);
 
     let mut emitted = HashSet::new();
+    let mut seen_hashes = HashSet::new();
+    let mut used_slots = [false; MAX_GALLERY_PHOTOS];
     let mut cached_count = 0usize;
 
     // 1. Check writable HDD mirrors, local video cache, and shared music artist cache (offline!).
@@ -482,12 +611,15 @@ pub fn resolve_video_gallery<F>(
     }
 
     for sd in &search_dirs {
-        for i in 0..MAX_GALLERY_PHOTOS {
+        for (i, slot_used) in used_slots.iter_mut().enumerate() {
             let fname = format!("{i:02}.img");
             let p = sd.join(&fname);
             if p.is_file() && emitted.insert(fname) {
-                on_photo(p, true);
-                cached_count += 1;
+                *slot_used = true;
+                if hash_file_bytes(&p).is_some_and(|h| seen_hashes.insert(h)) {
+                    on_photo(p, true);
+                    cached_count += 1;
+                }
             }
         }
     }
@@ -497,7 +629,7 @@ pub fn resolve_video_gallery<F>(
         return;
     }
 
-    let marker = dir.join(".fetched-v1");
+    let marker = dir.join(FETCH_MARKER);
     let recently_fetched = fs::metadata(&marker)
         .and_then(|m| m.modified())
         .ok()
@@ -511,6 +643,7 @@ pub fn resolve_video_gallery<F>(
     }
 
     let mut saw_online = false;
+    let mut wikimedia_errored = false;
     let mut seen_urls = HashSet::new();
     let mut candidates = Vec::new();
     let push_u = |u: String, seen: &mut HashSet<String>, out: &mut Vec<String>| {
@@ -528,11 +661,21 @@ pub fn resolve_video_gallery<F>(
         for u in fetch_theaudiodb(query_key, &mut saw_online) {
             push_u(u, &mut seen_urls, &mut candidates);
         }
-        for u in fetch_wikipedia_media(query_key, &mut saw_online) {
+        for u in fetch_wikipedia_media(query_key, true, &mut saw_online) {
             push_u(u, &mut seen_urls, &mut candidates);
         }
-        for u in fetch_wikimedia_query(&format!("\"{query_key}\""), 24, &mut saw_online) {
+        for u in fetch_wikimedia_category(query_key, &mut saw_online) {
             push_u(u, &mut seen_urls, &mut candidates);
+        }
+        if candidates.len() < 14 {
+            for u in fetch_wikimedia_query(
+                &format!("\"{query_key}\""),
+                24,
+                &mut saw_online,
+                &mut wikimedia_errored,
+            ) {
+                push_u(u, &mut seen_urls, &mut candidates);
+            }
         }
     } else {
         let tmdb_key = load_tmdb_key();
@@ -625,10 +768,15 @@ pub fn resolve_video_gallery<F>(
         }
 
         if candidates.len() < 10 {
-            for u in fetch_wikipedia_media(query_key, &mut saw_online) {
+            for u in fetch_wikipedia_media(query_key, false, &mut saw_online) {
                 push_u(u, &mut seen_urls, &mut candidates);
             }
-            for u in fetch_wikimedia_query(&format!("\"{query_key}\" film"), 16, &mut saw_online) {
+            for u in fetch_wikimedia_query(
+                &format!("\"{query_key}\" film"),
+                16,
+                &mut saw_online,
+                &mut wikimedia_errored,
+            ) {
                 push_u(u, &mut seen_urls, &mut candidates);
             }
         }
@@ -653,23 +801,28 @@ pub fn resolve_video_gallery<F>(
         }
     }
 
-    let mut slot = cached_count;
+    let mut next_slot = 0usize;
     for img_url in candidates {
-        if slot >= MAX_GALLERY_PHOTOS {
+        while next_slot < MAX_GALLERY_PHOTOS && used_slots[next_slot] {
+            next_slot += 1;
+        }
+        if next_slot >= MAX_GALLERY_PHOTOS {
             break;
         }
-        let dest = dir.join(format!("{slot:02}.img"));
-        if curl_download(&img_url, &dest) {
+        let dest = dir.join(format!("{next_slot:02}.img"));
+        if curl_download_unique(&img_url, &dest, &mut seen_hashes) {
             mirror_to_writable_root(roots, &rel, &dest);
             on_photo(dest, true);
-            slot += 1;
+            used_slots[next_slot] = true;
+            next_slot += 1;
+            cached_count += 1;
         }
     }
 
-    if saw_online {
+    if saw_online && (cached_count >= 4 || !wikimedia_errored) {
         let _ = fs::write(&marker, b"ok");
     }
-    if slot == 0 && poster_file.is_file() {
+    if cached_count == 0 && poster_file.is_file() {
         on_photo(poster_file, false);
     }
 }

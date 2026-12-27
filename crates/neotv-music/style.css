@@ -1,7 +1,17 @@
+@keyframes neotv-window-fade-in {
+    from {
+        opacity: 0;
+    }
+    to {
+        opacity: 1;
+    }
+}
+
 window.neotv-music-window {
     background-color: #05080c;
     color: #f8fafc;
     font-family: "Inter", "DejaVu Sans", sans-serif;
+    animation: neotv-window-fade-in 260ms cubic-bezier(0.22, 1, 0.36, 1) 1;
 }
 
 artistbackdrop.is-fallback-blur {
@@ -49,6 +59,23 @@ button.neotv-menu-btn:hover {
     margin-left: 88px;
     margin-top: 6px;
     margin-bottom: 10px;
+    transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neotv-tabs-row.is-tab-0 {
+    transform: translateX(0px);
+}
+
+.neotv-tabs-row.is-tab-1 {
+    transform: translateX(-22px);
+}
+
+.neotv-tabs-row.is-tab-2 {
+    transform: translateX(-44px);
+}
+
+.neotv-tabs-row.is-tab-3 {
+    transform: translateX(-66px);
 }
 
 button.neotv-tab-btn {
@@ -60,13 +87,13 @@ button.neotv-tab-btn {
     outline: none;
     font-size: 34px;
     font-weight: 300;
-    color: rgba(248, 250, 252, 0.88);
+    color: rgba(248, 250, 252, 0.46);
     letter-spacing: -0.02em;
-    transition: color 140ms ease;
+    transition: color 220ms ease;
 }
 
 button.neotv-tab-btn:hover {
-    color: #ffffff;
+    color: rgba(255, 255, 255, 0.88);
 }
 
 button.neotv-tab-btn.is-active {
@@ -75,7 +102,7 @@ button.neotv-tab-btn.is-active {
 }
 
 button.neotv-tab-btn.neotv-np-tab {
-    color: rgba(248, 250, 252, 0.86);
+    color: rgba(248, 250, 252, 0.72);
 }
 
 button.neotv-tab-btn.neotv-np-tab:hover {
@@ -83,9 +110,9 @@ button.neotv-tab-btn.neotv-np-tab:hover {
 }
 
 .neotv-drill-header {
-    margin-left: 88px;
+    margin-left: 116px;
     margin-top: 4px;
-    margin-bottom: 6px;
+    margin-bottom: 8px;
 }
 
 .neotv-drill-title {
@@ -292,10 +319,20 @@ button.neotv-round-btn.is-mini-play {
     border-radius: 2px;
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
     background-color: rgba(15, 23, 32, 0.88);
+    transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neotv-np-cover.is-idle {
+    transform: translateY(104px);
 }
 
 scale.neotv-np-seek {
     padding: 6px 46px;
+    transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+scale.neotv-np-seek.is-idle {
+    transform: translateY(104px);
 }
 
 scale.neotv-np-seek trough {
@@ -337,11 +374,15 @@ scale.neotv-np-seek.is-focused slider {
 }
 
 .neotv-np-chrome {
-    transition: opacity 420ms ease;
+    transition: opacity 400ms ease, transform 400ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .neotv-np-chrome.is-idle {
     opacity: 0.0;
+}
+
+.neotv-np-transport.is-idle {
+    transform: translateY(18px);
 }
 
 /* Queue Slide-out Overlay */

@@ -187,58 +187,75 @@ pub fn toggle_bluetooth(enable: bool) {
     spawn_detached("bluetoothctl", &["power", if enable { "on" } else { "off" }]);
 }
 
+pub fn notify_volume_osd(pct: u8, muted: bool) {
+    crate::ipc::send(
+        crate::ipc::SOCK_SHELL,
+        &format!("osd:volume:{}:{}", pct.min(100), usize::from(muted)),
+    );
+}
+
+fn run_cmd_ok(cmd: &str, args: &[&str]) -> bool {
+    Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn apply_volume(pct: f64) {
     let clamped = pct.clamp(0.0, 1.0);
-    let arg = format!("{clamped:.2}");
-    spawn_detached("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &arg]);
     let pct_u8 = (clamped * 100.0).round() as u8;
-    crate::ipc::send(
-        crate::ipc::SOCK_DOCK,
-        &format!("osd:volume:{pct_u8}:0:0"),
-    );
+    let wp_arg = format!("{clamped:.2}");
+    let pa_arg = format!("{pct_u8}%");
+    notify_volume_osd(pct_u8, false);
+    std::thread::spawn(move || {
+        if !run_cmd_ok("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &wp_arg]) {
+            let _ = run_cmd_ok("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &pa_arg]);
+        }
+    });
 }
 
 pub fn toggle_mute() {
     std::thread::spawn(|| {
-        let (pct, muted) = toggle_mute_and_read();
-        crate::ipc::send(
-            crate::ipc::SOCK_DOCK,
-            &format!("osd:volume:{pct}:{}:0", usize::from(muted)),
-        );
+        let _ = toggle_mute_and_read();
     });
 }
 
 pub fn step_volume(delta_pct: i32) -> (u8, bool) {
-    let step = if delta_pct >= 0 {
+    let wp_step = if delta_pct >= 0 {
         format!("{}%+", delta_pct.unsigned_abs())
     } else {
         format!("{}%-", delta_pct.unsigned_abs())
     };
-    let _ = Command::new("wpctl")
-        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("wpctl")
-        .args(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", &step])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let (vol, muted) = read_wpctl_volume().unwrap_or((0.50, false));
-    ((vol * 100.0).round().clamp(0.0, 100.0) as u8, muted)
+    let pa_step = if delta_pct >= 0 {
+        format!("+{}%", delta_pct.unsigned_abs())
+    } else {
+        format!("-{}%", delta_pct.unsigned_abs())
+    };
+    let _ = run_cmd_ok("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "0"]);
+    if !run_cmd_ok(
+        "wpctl",
+        &["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", &wp_step],
+    ) {
+        let _ = run_cmd_ok("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"]);
+        let _ = run_cmd_ok("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &pa_step]);
+    }
+    let (vol, muted) = read_system_volume().unwrap_or((0.50, false));
+    let pct_u8 = (vol * 100.0).round().clamp(0.0, 100.0) as u8;
+    notify_volume_osd(pct_u8, muted);
+    (pct_u8, muted)
 }
 
 pub fn toggle_mute_and_read() -> (u8, bool) {
-    let _ = Command::new("wpctl")
-        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let (vol, muted) = read_wpctl_volume().unwrap_or((0.50, false));
-    ((vol * 100.0).round().clamp(0.0, 100.0) as u8, muted)
+    if !run_cmd_ok("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]) {
+        let _ = run_cmd_ok("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"]);
+    }
+    let (vol, muted) = read_system_volume().unwrap_or((0.50, false));
+    let pct_u8 = (vol * 100.0).round().clamp(0.0, 100.0) as u8;
+    notify_volume_osd(pct_u8, muted);
+    (pct_u8, muted)
 }
 
 pub fn step_brightness(delta_pct: i32) -> u8 {
@@ -353,7 +370,15 @@ pub fn run_power_lock() {
 }
 
 pub fn set_muted(muted: bool) {
-    spawn_detached("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", if muted { "1" } else { "0" }]);
+    std::thread::spawn(move || {
+        let wp_val = if muted { "1" } else { "0" };
+        if !run_cmd_ok("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", wp_val]) {
+            let _ = run_cmd_ok("pactl", &["set-sink-mute", "@DEFAULT_SINK@", wp_val]);
+        }
+        let (vol, actual_muted) = read_system_volume().unwrap_or((0.50, muted));
+        let pct_u8 = (vol * 100.0).round().clamp(0.0, 100.0) as u8;
+        notify_volume_osd(pct_u8, actual_muted);
+    });
 }
 
 pub fn set_power_profile(profile: &str) {
@@ -408,6 +433,36 @@ fn read_layout_label() -> String {
             }
         }
     }
+}
+
+fn read_pactl_volume() -> Option<(f64, bool)> {
+    let vol_out = Command::new("pactl")
+        .args(["get-sink-volume", "@DEFAULT_SINK@"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !vol_out.status.success() {
+        return None;
+    }
+    let vol_txt = String::from_utf8_lossy(&vol_out.stdout);
+    let pct_token = vol_txt
+        .split_whitespace()
+        .find_map(|tok| tok.strip_suffix('%'))?;
+    let pct = pct_token.parse::<f64>().ok()?;
+    let muted = Command::new("pactl")
+        .args(["get-sink-mute", "@DEFAULT_SINK@"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("yes"));
+    Some(((pct / 100.0).clamp(0.0, 1.0), muted))
+}
+
+fn read_system_volume() -> Option<(f64, bool)> {
+    read_wpctl_volume().or_else(read_pactl_volume)
 }
 
 fn read_wpctl_volume() -> Option<(f64, bool)> {

@@ -70,6 +70,15 @@ impl LibraryTab {
         }
     }
 
+    fn stack_name(self) -> &'static str {
+        match self {
+            Self::Artist => "tab-0",
+            Self::Albums => "tab-1",
+            Self::Songs => "tab-2",
+            Self::Genres => "tab-3",
+        }
+    }
+
     fn label(self, lang: Lang) -> &'static str {
         match self {
             Self::Artist => pick(lang, "Artist", "Виконавці", "Artyści", "Künstler", "Artistes"),
@@ -120,8 +129,10 @@ struct PlayerState {
     library: MusicLibrary,
     active_tab: LibraryTab,
     drill: DrillState,
-    rows: Vec<RowAction>,
-    focused_row: usize,
+    tab_rows: [Vec<RowAction>; 4],
+    tab_focused: [usize; 4],
+    drill_rows: Vec<RowAction>,
+    drill_focused: usize,
     np_focus: usize,
     last_np_btn: usize,
     queue_focus: usize,
@@ -140,6 +151,35 @@ struct PlayerState {
 }
 
 impl PlayerState {
+    fn in_drill(&self) -> bool {
+        matches!(self.drill, DrillState::Tracks { .. })
+    }
+
+    fn active_rows(&self) -> &[RowAction] {
+        if self.in_drill() {
+            &self.drill_rows
+        } else {
+            &self.tab_rows[self.active_tab.index()]
+        }
+    }
+
+    fn active_focused(&self) -> usize {
+        if self.in_drill() {
+            self.drill_focused
+        } else {
+            self.tab_focused[self.active_tab.index()]
+        }
+    }
+
+    fn active_focused_mut(&mut self) -> &mut usize {
+        if matches!(self.drill, DrillState::Tracks { .. }) {
+            &mut self.drill_focused
+        } else {
+            let i = self.active_tab.index();
+            &mut self.tab_focused[i]
+        }
+    }
+
     fn current_track(&self) -> Option<&Track> {
         let pos = self.queue_pos?;
         let idx = *self.queue.get(pos)?;
@@ -268,7 +308,9 @@ impl GalleryLoader {
         roots: Vec<PathBuf>,
         debounce_ms: u64,
     ) {
-        if artist.is_empty() || *self.current_artist.borrow() == artist {
+        if artist.is_empty()
+            || (*self.current_artist.borrow() == artist && self.backdrop.gallery_len() > 1)
+        {
             return;
         }
         *self.current_artist.borrow_mut() = artist.clone();
@@ -306,20 +348,28 @@ impl GalleryLoader {
 }
 
 #[derive(Clone)]
+struct MusicTabPage {
+    page_box: gtk4::Box,
+    scroll: ScrolledWindow,
+    list_box: ListBox,
+    scroller: SmoothScroller,
+    empty_label: Label,
+}
+
+#[derive(Clone)]
 struct Widgets {
     window: adw::ApplicationWindow,
     stack: Stack,
     lib_backdrop: GalleryLoader,
     np_backdrop: GalleryLoader,
 
+    tabs_row: gtk4::Box,
     tab_buttons: Rc<Vec<Button>>,
     now_playing_tab_btn: Button,
-    drill_header: gtk4::Box,
     drill_title: Label,
-    list_box: ListBox,
-    lib_scroll: ScrolledWindow,
-    lib_scroller: SmoothScroller,
-    empty_label: Label,
+    cat_stack: Stack,
+    tab_pages: Rc<[MusicTabPage; 4]>,
+    drill_page: MusicTabPage,
 
     np_cover: Image,
     np_cover_fallback: Image,
@@ -339,6 +389,16 @@ struct Widgets {
     queue_scroll: ScrolledWindow,
     queue_scroller: SmoothScroller,
     queue_list: ListBox,
+}
+
+impl Widgets {
+    fn active_page(&self, state: &PlayerState) -> &MusicTabPage {
+        if state.in_drill() {
+            &self.drill_page
+        } else {
+            &self.tab_pages[state.active_tab.index()]
+        }
+    }
 }
 
 fn format_time(secs: f64) -> String {
@@ -553,7 +613,7 @@ fn sync_now_playing_ui(state: &PlayerState, w: &Widgets) {
 
         let cover = track.cover_path.as_deref();
         let fallback = cover.map(Path::to_path_buf).or_else(|| track.backdrop_path.clone());
-        set_cover_image(&w.np_cover, &w.np_cover_fallback, cover, 158);
+        set_cover_image(&w.np_cover, &w.np_cover_fallback, cover, 316);
         w.np_backdrop.request(
             track.artist.clone(),
             Some(track.path.clone()),
@@ -660,19 +720,19 @@ fn rebuild_queue_list(state: &PlayerState, w: &Widgets, state_rc: &Rc<RefCell<Pl
     }
 }
 
-fn highlight_library_row(w: &Widgets, focused: usize, center_scroll: bool) {
+fn highlight_library_row(page: &MusicTabPage, focused: usize, center_scroll: bool) {
     let mut i = 0usize;
-    let mut child = w.list_box.first_child();
+    let mut child = page.list_box.first_child();
     while let Some(node) = child {
         if let Some(row) = node.downcast_ref::<ListBoxRow>() {
             if i == focused {
                 row.add_css_class("is-focused");
                 if center_scroll
-                    && let Some(bounds) = row.compute_bounds(&w.list_box)
+                    && let Some(bounds) = row.compute_bounds(&page.list_box)
                 {
                     let row_center = bounds.y() as f64 + bounds.height() as f64 * 0.5;
-                    let target = row_center - w.lib_scroll.vadjustment().page_size() * 0.45;
-                    w.lib_scroller.scroll_to(target);
+                    let target = row_center - page.scroll.vadjustment().page_size() * 0.45;
+                    page.scroller.scroll_to(target);
                 }
             } else {
                 row.remove_css_class("is-focused");
@@ -717,7 +777,8 @@ fn update_backdrop_from_row(state: &PlayerState, w: &Widgets) {
         );
         return;
     }
-    let req: Option<(String, Option<PathBuf>, Option<PathBuf>)> = match state.rows.get(state.focused_row) {
+    let req: Option<(String, Option<PathBuf>, Option<PathBuf>)> =
+        match state.active_rows().get(state.active_focused()) {
         Some(RowAction::Group(g)) => {
             let first_track = g.tracks.first().and_then(|&ti| state.library.tracks.get(ti));
             let artist_name = match state.active_tab {
@@ -755,89 +816,56 @@ fn update_backdrop_from_row(state: &PlayerState, w: &Widgets) {
     }
 }
 
-fn rebuild_library_list(
-    state_rc: &Rc<RefCell<PlayerState>>,
-    w: &Widgets,
-    engine: &Rc<MpvEngine>,
-) {
-    while let Some(child) = w.list_box.first_child() {
-        w.list_box.remove(&child);
-    }
-
-    let (active_tab, drill, lang) = {
-        let st = state_rc.borrow();
-        (st.active_tab, st.drill.clone(), st.lang)
-    };
-
+fn apply_music_tab_chrome(w: &Widgets, active_tab: LibraryTab) {
+    let active_idx = active_tab.index();
     for (idx, btn) in w.tab_buttons.iter().enumerate() {
-        if idx == active_tab.index() {
+        if idx == active_idx {
             btn.add_css_class("is-active");
         } else {
             btn.remove_css_class("is-active");
         }
     }
-
-    let is_artist_list = active_tab == LibraryTab::Artist && matches!(drill, DrillState::None);
-    let mut actions = Vec::new();
-    let mut circular = false;
-
-    match drill {
-        DrillState::None => {
-            w.drill_header.set_visible(false);
-            let st = state_rc.borrow();
-            match active_tab {
-                LibraryTab::Artist => {
-                    circular = true;
-                    for g in &st.library.artists {
-                        actions.push(RowAction::Group(g.clone()));
-                    }
-                }
-                LibraryTab::Albums => {
-                    for g in &st.library.albums {
-                        actions.push(RowAction::Group(g.clone()));
-                    }
-                }
-                LibraryTab::Genres => {
-                    for g in &st.library.genres {
-                        actions.push(RowAction::Group(g.clone()));
-                    }
-                }
-                LibraryTab::Songs => {
-                    let queue: Vec<usize> = (0..st.library.tracks.len()).collect();
-                    for pos in 0..queue.len() {
-                        actions.push(RowAction::PlayTrack {
-                            queue: queue.clone(),
-                            queue_pos: pos,
-                        });
-                    }
-                }
-            }
+    for i in 0..4 {
+        let cls = format!("is-tab-{i}");
+        if i == active_idx {
+            w.tabs_row.add_css_class(&cls);
+        } else {
+            w.tabs_row.remove_css_class(&cls);
         }
-        DrillState::Tracks { title, tracks } => {
-            w.drill_header.set_visible(true);
-            w.drill_title.set_text(&title);
-            for pos in 0..tracks.len() {
-                actions.push(RowAction::PlayTrack {
-                    queue: tracks.clone(),
-                    queue_pos: pos,
-                });
-            }
-        }
+    }
+}
+
+fn populate_music_page(
+    page: &MusicTabPage,
+    actions: &[RowAction],
+    active_tab: LibraryTab,
+    is_artist_list: bool,
+    circular: bool,
+    is_drill: bool,
+    state_rc: &Rc<RefCell<PlayerState>>,
+    w: &Widgets,
+    engine: &Rc<MpvEngine>,
+) {
+    while let Some(child) = page.list_box.first_child() {
+        page.list_box.remove(&child);
     }
 
     let is_empty = actions.is_empty();
-    w.empty_label.set_visible(is_empty);
-    w.lib_scroll.set_visible(!is_empty);
+    page.empty_label.set_visible(is_empty);
+    page.scroll.set_visible(!is_empty);
 
     if is_empty {
-        let root_disp = state_rc
-            .borrow()
-            .library
-            .roots
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let (root_disp, lang) = {
+            let st = state_rc.borrow();
+            let disp = st
+                .library
+                .roots
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            (disp, st.lang)
+        };
         let empty_msg = match lang {
             Lang::Uk => format!("Музику не знайдено в {root_disp}\nВідкрийте меню зліва вгорі, щоб вибрати папку"),
             Lang::Pl => format!("Nie znaleziono muzyki w {root_disp}\nOtwórz menu w lewym górnym rogu, aby wybrać folder"),
@@ -845,7 +873,9 @@ fn rebuild_library_list(
             Lang::Fr => format!("Aucune musique trouvée dans {root_disp}\nOuvrez le menu en haut à gauche pour choisir un dossier"),
             Lang::En => format!("No music found in {root_disp}\nOpen the top-left menu to pick a folder"),
         };
-        w.empty_label.set_text(&empty_msg);
+        page.empty_label.set_text(&empty_msg);
+        page.scroller.reset();
+        return;
     }
 
     for (row_idx, act) in actions.iter().enumerate() {
@@ -905,22 +935,201 @@ fn rebuild_library_list(
         let st_c = state_rc.clone();
         let w_c = w.clone();
         let eng_c = engine.clone();
+        let tab_idx = active_tab.index();
         click.connect_released(move |_, _, _, _| {
-            st_c.borrow_mut().focused_row = row_idx;
+            {
+                let mut st = st_c.borrow_mut();
+                if is_drill {
+                    st.drill_focused = row_idx;
+                } else {
+                    st.tab_focused[tab_idx] = row_idx;
+                }
+            }
             activate_library_row(&st_c, &w_c, &eng_c, row_idx);
         });
         row.add_controller(click);
 
-        w.list_box.append(&row);
+        page.list_box.append(&row);
     }
+}
 
+fn switch_music_tab(
+    state_rc: &Rc<RefCell<PlayerState>>,
+    w: &Widgets,
+    new_tab: LibraryTab,
+    slide_left: bool,
+) {
+    let (focused, same_non_drill) = {
+        let mut st = state_rc.borrow_mut();
+        let was_drill = st.in_drill();
+        let same = !was_drill && st.active_tab == new_tab;
+        st.active_tab = new_tab;
+        st.drill = DrillState::None;
+        (st.tab_focused[new_tab.index()], same)
+    };
+    if same_non_drill {
+        return;
+    }
+    apply_music_tab_chrome(w, new_tab);
+    w.cat_stack.set_transition_type(if slide_left {
+        StackTransitionType::SlideLeft
+    } else {
+        StackTransitionType::SlideRight
+    });
+    w.cat_stack.set_visible_child_name(new_tab.stack_name());
+    highlight_library_row(&w.tab_pages[new_tab.index()], focused, false);
+    update_backdrop_from_row(&state_rc.borrow(), w);
+}
+
+fn enter_drill(
+    state_rc: &Rc<RefCell<PlayerState>>,
+    w: &Widgets,
+    engine: &Rc<MpvEngine>,
+    title: String,
+    tracks: Vec<usize>,
+) {
+    let active_tab = {
+        let mut st = state_rc.borrow_mut();
+        st.drill = DrillState::Tracks {
+            title: title.clone(),
+            tracks: tracks.clone(),
+        };
+        st.active_tab
+    };
+    let mut actions = Vec::with_capacity(tracks.len());
+    for pos in 0..tracks.len() {
+        actions.push(RowAction::PlayTrack {
+            queue: tracks.clone(),
+            queue_pos: pos,
+        });
+    }
+    w.drill_title.set_text(&title);
+    populate_music_page(&w.drill_page, &actions, active_tab, false, false, true, state_rc, w, engine);
     {
         let mut st = state_rc.borrow_mut();
-        st.rows = actions;
-        st.focused_row = 0;
+        st.drill_rows = actions;
+        st.drill_focused = 0;
     }
-    w.lib_scroller.reset();
-    highlight_library_row(w, 0, false);
+    w.drill_page.scroller.reset();
+    highlight_library_row(&w.drill_page, 0, false);
+    w.cat_stack.set_transition_type(StackTransitionType::SlideLeft);
+    w.cat_stack.set_visible_child_name("drill");
+    update_backdrop_from_row(&state_rc.borrow(), w);
+}
+
+fn exit_drill(state_rc: &Rc<RefCell<PlayerState>>, w: &Widgets) {
+    let active_tab = {
+        let mut st = state_rc.borrow_mut();
+        if !st.in_drill() {
+            return;
+        }
+        st.drill = DrillState::None;
+        st.active_tab
+    };
+    w.cat_stack.set_transition_type(StackTransitionType::SlideRight);
+    w.cat_stack.set_visible_child_name(active_tab.stack_name());
+    update_backdrop_from_row(&state_rc.borrow(), w);
+}
+
+fn rebuild_library_list(
+    state_rc: &Rc<RefCell<PlayerState>>,
+    w: &Widgets,
+    engine: &Rc<MpvEngine>,
+) {
+    let (active_tab, drill) = {
+        let st = state_rc.borrow();
+        (st.active_tab, st.drill.clone())
+    };
+
+    for (tab_idx, tab) in LibraryTab::ALL.into_iter().enumerate() {
+        let (actions, circular) = {
+            let st = state_rc.borrow();
+            let mut list = Vec::new();
+            let mut circ = false;
+            match tab {
+                LibraryTab::Artist => {
+                    circ = true;
+                    for g in &st.library.artists {
+                        list.push(RowAction::Group(g.clone()));
+                    }
+                }
+                LibraryTab::Albums => {
+                    for g in &st.library.albums {
+                        list.push(RowAction::Group(g.clone()));
+                    }
+                }
+                LibraryTab::Genres => {
+                    for g in &st.library.genres {
+                        list.push(RowAction::Group(g.clone()));
+                    }
+                }
+                LibraryTab::Songs => {
+                    let queue: Vec<usize> = (0..st.library.tracks.len()).collect();
+                    for pos in 0..queue.len() {
+                        list.push(RowAction::PlayTrack {
+                            queue: queue.clone(),
+                            queue_pos: pos,
+                        });
+                    }
+                }
+            }
+            (list, circ)
+        };
+        let is_artist_list = tab == LibraryTab::Artist;
+        let page = &w.tab_pages[tab_idx];
+        populate_music_page(page, &actions, tab, is_artist_list, circular, false, state_rc, w, engine);
+
+        let focused = {
+            let mut st = state_rc.borrow_mut();
+            let clamped = if actions.is_empty() {
+                0
+            } else {
+                st.tab_focused[tab_idx].min(actions.len() - 1)
+            };
+            st.tab_rows[tab_idx] = actions;
+            st.tab_focused[tab_idx] = clamped;
+            clamped
+        };
+        if focused == 0 {
+            page.scroller.reset();
+        }
+        highlight_library_row(page, focused, false);
+    }
+
+    let visible_name = match drill {
+        DrillState::None => active_tab.stack_name(),
+        DrillState::Tracks { title, tracks } => {
+            let mut actions = Vec::with_capacity(tracks.len());
+            for pos in 0..tracks.len() {
+                actions.push(RowAction::PlayTrack {
+                    queue: tracks.clone(),
+                    queue_pos: pos,
+                });
+            }
+            w.drill_title.set_text(&title);
+            populate_music_page(&w.drill_page, &actions, active_tab, false, false, true, state_rc, w, engine);
+            let focused = {
+                let mut st = state_rc.borrow_mut();
+                let clamped = if actions.is_empty() {
+                    0
+                } else {
+                    st.drill_focused.min(actions.len() - 1)
+                };
+                st.drill_rows = actions;
+                st.drill_focused = clamped;
+                clamped
+            };
+            if focused == 0 {
+                w.drill_page.scroller.reset();
+            }
+            highlight_library_row(&w.drill_page, focused, false);
+            "drill"
+        }
+    };
+
+    apply_music_tab_chrome(w, active_tab);
+    w.cat_stack.set_transition_type(StackTransitionType::None);
+    w.cat_stack.set_visible_child_name(visible_name);
     update_backdrop_from_row(&state_rc.borrow(), w);
 }
 
@@ -930,18 +1139,15 @@ fn activate_library_row(
     engine: &Rc<MpvEngine>,
     row_idx: usize,
 ) {
-    let action = state_rc.borrow().rows.get(row_idx).cloned();
+    let action = state_rc.borrow().active_rows().get(row_idx).cloned();
     match action {
         Some(RowAction::Group(g)) => {
-            state_rc.borrow_mut().drill = DrillState::Tracks {
-                title: g.title,
-                tracks: g.tracks,
-            };
-            rebuild_library_list(state_rc, w, engine);
+            enter_drill(state_rc, w, engine, g.title, g.tracks);
         }
         Some(RowAction::PlayTrack { queue, queue_pos }) => {
             state_rc.borrow_mut().queue = queue;
             play_queue_index(state_rc, w, engine, queue_pos);
+            w.stack.set_transition_type(StackTransitionType::Crossfade);
             w.stack.set_visible_child_name("now-playing");
         }
         None => {}
@@ -1202,7 +1408,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
     tabs_row.append(&now_playing_tab_btn);
     let tab_buttons = Rc::new(tab_btns);
 
-    // Drill-down header (visible only inside Artist/Album/Genre tracks view)
+    // Drill-down header (placed inside the "drill" slide page so it slides with the tracks)
     let (drill_back_btn, _) = make_round_btn("go-previous-symbolic", 42, 22, "is-small");
     let drill_title = Label::new(None);
     drill_title.add_css_class("neotv-drill-title");
@@ -1211,42 +1417,78 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
     drill_header.add_css_class("neotv-drill-header");
     drill_header.append(&drill_back_btn);
     drill_header.append(&drill_title);
-    drill_header.set_visible(false);
 
-    let list_box = ListBox::new();
-    list_box.set_selection_mode(SelectionMode::None);
-    list_box.set_can_focus(false);
-    list_box.add_css_class("neotv-lib-list");
+    let make_music_page = |opt_header: Option<&gtk4::Box>| -> MusicTabPage {
+        let list_box = ListBox::new();
+        list_box.set_selection_mode(SelectionMode::None);
+        list_box.set_can_focus(false);
+        list_box.add_css_class("neotv-lib-list");
 
-    let lib_scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
-        .vexpand(true)
-        .hexpand(true)
-        .can_focus(false)
-        .child(&list_box)
-        .build();
-    lib_scroll.add_css_class("neotv-lib-scroll");
-    let lib_scroller = SmoothScroller::new(lib_scroll.vadjustment());
+        let scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .vexpand(true)
+            .hexpand(true)
+            .can_focus(false)
+            .child(&list_box)
+            .build();
+        scroll.add_css_class("neotv-lib-scroll");
+        let scroller = SmoothScroller::new(scroll.vadjustment());
 
-    let empty_label = Label::new(None);
-    empty_label.add_css_class("neotv-empty-label");
-    empty_label.set_justify(gtk4::Justification::Center);
-    empty_label.set_vexpand(true);
-    empty_label.set_visible(false);
+        let empty_label = Label::new(None);
+        empty_label.add_css_class("neotv-empty-label");
+        empty_label.set_justify(gtk4::Justification::Center);
+        empty_label.set_vexpand(true);
+        empty_label.set_visible(false);
+
+        let page_box = gtk4::Box::new(Orientation::Vertical, 4);
+        page_box.set_hexpand(true);
+        page_box.set_vexpand(true);
+        if let Some(hdr) = opt_header {
+            page_box.append(hdr);
+        }
+        page_box.append(&scroll);
+        page_box.append(&empty_label);
+
+        MusicTabPage {
+            page_box,
+            scroll,
+            list_box,
+            scroller,
+            empty_label,
+        }
+    };
+
+    let tab_pages = Rc::new([
+        make_music_page(None),
+        make_music_page(None),
+        make_music_page(None),
+        make_music_page(None),
+    ]);
+    let drill_page = make_music_page(Some(&drill_header));
+
+    let cat_stack = Stack::new();
+    cat_stack.set_hhomogeneous(true);
+    cat_stack.set_vhomogeneous(true);
+    cat_stack.set_interpolate_size(false);
+    cat_stack.set_transition_duration(280);
+    cat_stack.set_hexpand(true);
+    cat_stack.set_vexpand(true);
+    for (i, tab) in LibraryTab::ALL.into_iter().enumerate() {
+        cat_stack.add_named(&tab_pages[i].page_box, Some(tab.stack_name()));
+    }
+    cat_stack.add_named(&drill_page.page_box, Some("drill"));
 
     let header_col = gtk4::Box::new(Orientation::Vertical, 10);
     header_col.add_css_class("neotv-lib-header");
     header_col.append(&title_lbl);
     header_col.append(&tabs_row);
-    header_col.append(&drill_header);
 
     let lib_content = gtk4::Box::new(Orientation::Vertical, 8);
     lib_content.set_hexpand(true);
     lib_content.set_vexpand(true);
     lib_content.append(&header_col);
-    lib_content.append(&lib_scroll);
-    lib_content.append(&empty_label);
+    lib_content.append(&cat_stack);
 
     let lib_overlay = Overlay::new();
     lib_overlay.set_hexpand(true);
@@ -1313,6 +1555,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
     np_times.append(&np_time_tot);
 
     let np_meta_col = gtk4::Box::new(Orientation::Vertical, 4);
+    np_meta_col.add_css_class("neotv-np-chrome");
     np_meta_col.set_valign(Align::End);
     np_meta_col.set_hexpand(true);
     np_meta_col.append(&np_artist);
@@ -1320,22 +1563,22 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
     np_meta_col.append(&np_times);
 
     let np_cover = Image::new();
-    np_cover.set_pixel_size(158);
-    np_cover.set_size_request(158, 158);
+    np_cover.set_pixel_size(316);
+    np_cover.set_size_request(316, 316);
     np_cover.set_halign(Align::Center);
     np_cover.set_valign(Align::Center);
     np_cover.set_hexpand(false);
     np_cover.set_vexpand(false);
     np_cover.set_visible(false);
     let np_cover_fallback = Image::from_icon_name("audio-x-generic-symbolic");
-    np_cover_fallback.set_pixel_size(64);
+    np_cover_fallback.set_pixel_size(128);
     np_cover_fallback.set_halign(Align::Center);
     np_cover_fallback.set_valign(Align::Center);
     np_cover_fallback.set_hexpand(true);
     np_cover_fallback.set_vexpand(true);
     np_cover_fallback.add_css_class("neotv-placeholder-icon");
     let np_cover_box = gtk4::Box::new(Orientation::Vertical, 0);
-    np_cover_box.set_size_request(158, 158);
+    np_cover_box.set_size_request(316, 316);
     np_cover_box.set_hexpand(false);
     np_cover_box.set_vexpand(false);
     np_cover_box.set_overflow(Overflow::Hidden);
@@ -1345,7 +1588,6 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
 
     let np_info_row = gtk4::Box::new(Orientation::Horizontal, 28);
     np_info_row.add_css_class("neotv-np-info");
-    np_info_row.add_css_class("neotv-np-chrome");
     np_info_row.set_valign(Align::End);
     np_info_row.append(&np_meta_col);
     np_info_row.append(&np_cover_box);
@@ -1452,28 +1694,36 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
     stack.add_named(&np_overlay, Some("now-playing"));
     stack.set_visible_child_name("library");
 
-    // Auto-hide Now Playing controls after 10s of inactivity, leaving only the seek bar visible.
+    // Auto-hide Now Playing controls after 10s of inactivity, keeping album cover visible
+    // and dropping both the cover and seek bar cleanly toward the bottom edge.
     let chrome_widgets: Rc<[gtk4::Widget; 3]> = Rc::new([
         np_top_bar.clone().upcast(),
-        np_info_row.clone().upcast(),
+        np_meta_col.clone().upcast(),
         np_transport.clone().upcast(),
     ]);
     let idle_gen = Rc::new(Cell::new(0u64));
     let poke_idle = {
         let chrome = chrome_widgets.clone();
+        let seek_w = np_seek.clone();
+        let cover_w = np_cover_box.clone();
         let gen_rc = idle_gen.clone();
         let q_rev = queue_revealer.clone();
         let stk = stack.clone();
         Rc::new(move || {
             for w in chrome.iter() {
                 w.remove_css_class("is-idle");
+                w.set_can_target(true);
             }
+            seek_w.remove_css_class("is-idle");
+            cover_w.remove_css_class("is-idle");
             let ticket = gen_rc.get().wrapping_add(1);
             gen_rc.set(ticket);
             if stk.visible_child_name().as_deref() != Some("now-playing") {
                 return;
             }
             let chrome_t = chrome.clone();
+            let seek_t = seek_w.clone();
+            let cover_t = cover_w.clone();
             let gen_t = gen_rc.clone();
             let q_t = q_rev.clone();
             let stk_t = stk.clone();
@@ -1484,7 +1734,10 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                 {
                     for w in chrome_t.iter() {
                         w.add_css_class("is-idle");
+                        w.set_can_target(false);
                     }
+                    seek_t.add_css_class("is-idle");
+                    cover_t.add_css_class("is-idle");
                 }
             });
         })
@@ -1517,8 +1770,10 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         library: lib,
         active_tab: LibraryTab::Albums,
         drill: DrillState::None,
-        rows: Vec::new(),
-        focused_row: 0,
+        tab_rows: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        tab_focused: [0; 4],
+        drill_rows: Vec::new(),
+        drill_focused: 0,
         np_focus: 2,
         last_np_btn: 2,
         queue_focus: 0,
@@ -1549,14 +1804,13 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         stack: stack.clone(),
         lib_backdrop,
         np_backdrop,
+        tabs_row: tabs_row.clone(),
         tab_buttons: tab_buttons.clone(),
         now_playing_tab_btn: now_playing_tab_btn.clone(),
-        drill_header,
         drill_title,
-        list_box,
-        lib_scroll,
-        lib_scroller,
-        empty_label,
+        cat_stack,
+        tab_pages,
+        drill_page,
         np_cover,
         np_cover_fallback,
         np_artist,
@@ -1672,14 +1926,16 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         let tab = LibraryTab::ALL[idx];
         let st_c = state.clone();
         let w_c = widgets.clone();
-        let eng_c = engine.clone();
         btn.connect_clicked(move |_| {
-            {
-                let mut st = st_c.borrow_mut();
-                st.active_tab = tab;
-                st.drill = DrillState::None;
+            let (old_tab, in_drill) = {
+                let st = st_c.borrow();
+                (st.active_tab, st.in_drill())
+            };
+            if in_drill && old_tab == tab {
+                exit_drill(&st_c, &w_c);
+            } else {
+                switch_music_tab(&st_c, &w_c, tab, tab.index() > old_tab.index());
             }
-            rebuild_library_list(&st_c, &w_c, &eng_c);
         });
     }
 
@@ -1687,16 +1943,15 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
     {
         let st_c = state.clone();
         let w_c = widgets.clone();
-        let eng_c = engine.clone();
         drill_back_btn.connect_clicked(move |_| {
-            st_c.borrow_mut().drill = DrillState::None;
-            rebuild_library_list(&st_c, &w_c, &eng_c);
+            exit_drill(&st_c, &w_c);
         });
     }
     {
         let w_c = widgets.clone();
         np_back_btn.connect_clicked(move |_| {
             w_c.queue_revealer.set_reveal_child(false);
+            w_c.stack.set_transition_type(StackTransitionType::SlideRight);
             w_c.stack.set_visible_child_name("library");
         });
     }
@@ -1706,6 +1961,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         now_playing_tab_btn.connect_clicked(move |_| {
             st_c.borrow_mut().np_focus = 2;
             apply_np_focus(&w_c, 2);
+            w_c.stack.set_transition_type(StackTransitionType::SlideLeft);
             w_c.stack.set_visible_child_name("now-playing");
         });
     }
@@ -2018,10 +2274,10 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                 if w_k.queue_revealer.reveals_child() {
                     w_k.queue_revealer.set_reveal_child(false);
                 } else if on_np {
+                    w_k.stack.set_transition_type(StackTransitionType::SlideRight);
                     w_k.stack.set_visible_child_name("library");
-                } else if matches!(st_k.borrow().drill, DrillState::Tracks { .. }) {
-                    st_k.borrow_mut().drill = DrillState::None;
-                    rebuild_library_list(&st_k, &w_k, &eng_k);
+                } else if st_k.borrow().in_drill() {
+                    exit_drill(&st_k, &w_k);
                 } else {
                     let playing = {
                         let st = st_k.borrow();
@@ -2057,25 +2313,32 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                         }
                     }
                 } else {
-                    let open_np = {
+                    let action = {
                         let mut st = st_k.borrow_mut();
-                        if matches!(st.drill, DrillState::Tracks { .. }) {
-                            st.drill = DrillState::None;
-                            false
+                        if st.in_drill() {
+                            0u8 // exit_drill
                         } else if st.active_tab == LibraryTab::Artist && st.queue_pos.is_some() {
                             st.np_focus = 2;
-                            true
+                            1u8 // open now-playing
                         } else {
-                            let i = (st.active_tab.index() as i32 - 1).rem_euclid(4) as usize;
-                            st.active_tab = LibraryTab::ALL[i];
-                            false
+                            2u8 // prev tab
                         }
                     };
-                    if open_np {
-                        apply_np_focus(&w_k, 2);
-                        w_k.stack.set_visible_child_name("now-playing");
-                    } else {
-                        rebuild_library_list(&st_k, &w_k, &eng_k);
+                    match action {
+                        0 => exit_drill(&st_k, &w_k),
+                        1 => {
+                            apply_np_focus(&w_k, 2);
+                            w_k.stack.set_transition_type(StackTransitionType::SlideRight);
+                            w_k.stack.set_visible_child_name("now-playing");
+                        }
+                        _ => {
+                            let prev_tab = {
+                                let st = st_k.borrow();
+                                let i = (st.active_tab.index() as i32 - 1).rem_euclid(4) as usize;
+                                LibraryTab::ALL[i]
+                            };
+                            switch_music_tab(&st_k, &w_k, prev_tab, false);
+                        }
                     }
                 }
                 glib::Propagation::Stop
@@ -2099,24 +2362,27 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                 } else {
                     let open_np = {
                         let mut st = st_k.borrow_mut();
-                        if matches!(st.drill, DrillState::None)
+                        if !st.in_drill()
                             && st.active_tab == LibraryTab::Genres
                             && st.queue_pos.is_some()
                         {
                             st.np_focus = 2;
                             true
                         } else {
-                            let i = (st.active_tab.index() + 1) % 4;
-                            st.active_tab = LibraryTab::ALL[i];
-                            st.drill = DrillState::None;
                             false
                         }
                     };
                     if open_np {
                         apply_np_focus(&w_k, 2);
+                        w_k.stack.set_transition_type(StackTransitionType::SlideLeft);
                         w_k.stack.set_visible_child_name("now-playing");
                     } else {
-                        rebuild_library_list(&st_k, &w_k, &eng_k);
+                        let next_tab = {
+                            let st = st_k.borrow();
+                            let i = (st.active_tab.index() + 1) % 4;
+                            LibraryTab::ALL[i]
+                        };
+                        switch_music_tab(&st_k, &w_k, next_tab, true);
                     }
                 }
                 glib::Propagation::Stop
@@ -2151,14 +2417,16 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                 } else {
                     let next_idx = {
                         let mut st = st_k.borrow_mut();
-                        let len = st.rows.len();
+                        let len = st.active_rows().len();
                         if len > 0 {
-                            st.focused_row = (st.focused_row + len - 1) % len;
+                            let f = st.active_focused_mut();
+                            *f = (*f + len - 1) % len;
                         }
-                        st.focused_row
+                        st.active_focused()
                     };
-                    highlight_library_row(&w_k, next_idx, true);
-                    update_backdrop_from_row(&st_k.borrow(), &w_k);
+                    let st_ref = st_k.borrow();
+                    highlight_library_row(w_k.active_page(&st_ref), next_idx, true);
+                    update_backdrop_from_row(&st_ref, &w_k);
                 }
                 glib::Propagation::Stop
             }
@@ -2192,42 +2460,48 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                 } else {
                     let next_idx = {
                         let mut st = st_k.borrow_mut();
-                        let len = st.rows.len();
+                        let len = st.active_rows().len();
                         if len > 0 {
-                            st.focused_row = (st.focused_row + 1) % len;
+                            let f = st.active_focused_mut();
+                            *f = (*f + 1) % len;
                         }
-                        st.focused_row
+                        st.active_focused()
                     };
-                    highlight_library_row(&w_k, next_idx, true);
-                    update_backdrop_from_row(&st_k.borrow(), &w_k);
+                    let st_ref = st_k.borrow();
+                    highlight_library_row(w_k.active_page(&st_ref), next_idx, true);
+                    update_backdrop_from_row(&st_ref, &w_k);
                 }
                 glib::Propagation::Stop
             }
             Key::Page_Up | Key::ChannelUp if !on_np => {
                 let next_idx = {
                     let mut st = st_k.borrow_mut();
-                    let len = st.rows.len();
+                    let len = st.active_rows().len();
                     if len > 0 {
                         let step = 6.min(len);
-                        st.focused_row = (st.focused_row + len - step) % len;
+                        let f = st.active_focused_mut();
+                        *f = (*f + len - step) % len;
                     }
-                    st.focused_row
+                    st.active_focused()
                 };
-                highlight_library_row(&w_k, next_idx, true);
-                update_backdrop_from_row(&st_k.borrow(), &w_k);
+                let st_ref = st_k.borrow();
+                highlight_library_row(w_k.active_page(&st_ref), next_idx, true);
+                update_backdrop_from_row(&st_ref, &w_k);
                 glib::Propagation::Stop
             }
             Key::Page_Down | Key::ChannelDown if !on_np => {
                 let next_idx = {
                     let mut st = st_k.borrow_mut();
-                    let len = st.rows.len();
+                    let len = st.active_rows().len();
                     if len > 0 {
-                        st.focused_row = (st.focused_row + 6) % len;
+                        let f = st.active_focused_mut();
+                        *f = (*f + 6) % len;
                     }
-                    st.focused_row
+                    st.active_focused()
                 };
-                highlight_library_row(&w_k, next_idx, true);
-                update_backdrop_from_row(&st_k.borrow(), &w_k);
+                let st_ref = st_k.borrow();
+                highlight_library_row(w_k.active_page(&st_ref), next_idx, true);
+                update_backdrop_from_row(&st_ref, &w_k);
                 glib::Propagation::Stop
             }
             Key::Return | Key::KP_Enter | Key::Select => {
@@ -2262,7 +2536,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                         }
                     }
                 } else {
-                    let idx = st_k.borrow().focused_row;
+                    let idx = st_k.borrow().active_focused();
                     activate_library_row(&st_k, &w_k, &eng_k, idx);
                 }
                 glib::Propagation::Stop

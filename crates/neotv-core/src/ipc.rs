@@ -17,6 +17,7 @@ pub const SOCK_CONTROL: &str = "eon-control.sock";
 pub const SOCK_DRAWER: &str = "eon-drawer.sock";
 pub const SOCK_CONNECT: &str = "eon-connect.sock";
 pub const SOCK_SURFACE: &str = "eon-surface.sock";
+pub const SOCK_SHELL: &str = "neotv-shell.sock";
 
 thread_local! {
     static HANDLERS: RefCell<HashMap<String, Box<dyn Fn(String)>>> = RefCell::new(HashMap::new());

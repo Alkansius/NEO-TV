@@ -85,6 +85,15 @@ impl VideoTab {
         }
     }
 
+    fn stack_name(self) -> &'static str {
+        match self {
+            Self::Movies => "movies",
+            Self::MusicVideo => "music-video",
+            Self::TvShow => "tv-show",
+            Self::Videos => "videos",
+        }
+    }
+
     fn label(self, lang: Lang) -> &'static str {
         match self {
             Self::Movies => pick(lang, "Movies", "Фільми", "Filmy", "Filme", "Films"),
@@ -130,9 +139,9 @@ impl VideoItem {
 struct AppState {
     roots: Vec<VideoRoot>,
     all_items: Vec<VideoItem>,
-    visible_items: Vec<usize>,
+    tab_items: [Vec<usize>; 4],
+    tab_focused: [usize; 4],
     active_tab: VideoTab,
-    focused_idx: usize,
     hwdec_idx: usize,
     aspect_idx: usize,
     speed_idx: usize,
@@ -142,6 +151,21 @@ struct AppState {
     transient_msg: Option<(String, Instant)>,
     current_item: Option<VideoItem>,
     is_playing: bool,
+}
+
+impl AppState {
+    fn active_items(&self) -> &[usize] {
+        &self.tab_items[self.active_tab.index()]
+    }
+
+    fn active_focused(&self) -> usize {
+        self.tab_focused[self.active_tab.index()]
+    }
+
+    fn active_focused_mut(&mut self) -> &mut usize {
+        let i = self.active_tab.index();
+        &mut self.tab_focused[i]
+    }
 }
 
 #[derive(Clone)]
@@ -242,7 +266,9 @@ impl GalleryLoader {
 
     fn request(&self, is_music_video: bool, query_key: String, roots: Vec<PathBuf>) {
         let full_key = format!("{is_music_video}:{query_key}");
-        if query_key.is_empty() || *self.current_key.borrow() == full_key {
+        if query_key.is_empty()
+            || (*self.current_key.borrow() == full_key && self.backdrop.gallery_len() > 1)
+        {
             return;
         }
         *self.current_key.borrow_mut() = full_key;
@@ -339,7 +365,7 @@ fn push_unique_root(
 }
 
 fn match_media_subdir_kind(name: &str) -> Option<VideoKind> {
-    let lower = name.trim().to_ascii_lowercase();
+    let lower = name.trim().to_lowercase();
     if matches!(
         lower.as_str(),
         "movies" | "movie" | "films" | "фільми"
@@ -353,6 +379,7 @@ fn match_media_subdir_kind(name: &str) -> Option<VideoKind> {
             | "music-video"
             | "clips"
             | "музичні відео"
+            | "музичні кліпи"
             | "кліпи"
     ) {
         Some(VideoKind::MusicVideo)
@@ -371,6 +398,7 @@ fn match_media_subdir_kind(name: &str) -> Option<VideoKind> {
 fn push_media_subroots(out: &mut Vec<VideoRoot>, seen: &mut HashSet<PathBuf>, base: &Path) {
     // Strict `Media/` isolation: only inspect `<base>/{Media,media}/`.
     // Supports:
+    //   Media/Videos/{Movies, Music Video, TV Shows, Videos}
     //   Media/Video/{Movies, Music Video, TV Shows, Videos}
     //   Media/{Movies, Music Video, TV Shows, Videos}
     for media_name in MEDIA_DIR_NAMES {
@@ -438,6 +466,7 @@ fn discover_video_roots() -> Vec<VideoRoot> {
     let home = home_dir();
     push_media_subroots(&mut roots, &mut seen, &home);
     push_media_subroots(&mut roots, &mut seen, Path::new("/"));
+    push_media_subroots(&mut roots, &mut seen, Path::new("/hdd"));
 
     let mut mount_bases = vec![PathBuf::from("/mnt"), PathBuf::from("/media")];
     if let Ok(user) = std::env::var("USER")
@@ -484,7 +513,7 @@ fn classify_video(root_kind: VideoKind, folder: &str) -> VideoKind {
     if root_kind != VideoKind::Video {
         return root_kind;
     }
-    let f = folder.to_ascii_lowercase();
+    let f = folder.to_lowercase();
     if f.contains("music video")
         || f.contains("muscic video")
         || f.contains("music-video")
@@ -735,7 +764,7 @@ fn update_backdrop(state: &AppState, gallery: &GalleryLoader) {
         gallery.request(it.is_music_video(), it.query_key.clone(), plain_roots);
         return;
     }
-    if let Some(&item_idx) = state.visible_items.get(state.focused_idx)
+    if let Some(&item_idx) = state.active_items().get(state.active_focused())
         && let Some(item) = state.all_items.get(item_idx)
     {
         let plain_roots: Vec<PathBuf> = state.roots.iter().map(|r| r.path.clone()).collect();
@@ -1084,13 +1113,16 @@ impl PlayerUi {
     fn switch_relative_video(&self, state: &Rc<RefCell<AppState>>, delta: isize) {
         let next_item = {
             let mut st = state.borrow_mut();
-            let len = st.visible_items.len();
+            let ti = st.active_tab.index();
+            let len = st.tab_items[ti].len();
             if len == 0 {
                 return;
             }
-            st.focused_idx = (st.focused_idx as isize + delta).rem_euclid(len as isize) as usize;
-            st.visible_items
-                .get(st.focused_idx)
+            st.tab_focused[ti] =
+                (st.tab_focused[ti] as isize + delta).rem_euclid(len as isize) as usize;
+            let fi = st.tab_focused[ti];
+            st.tab_items[ti]
+                .get(fi)
                 .and_then(|&i| st.all_items.get(i))
                 .cloned()
         };
@@ -1150,151 +1182,231 @@ impl PlayerUi {
 }
 
 #[derive(Clone)]
-struct UiCtx {
-    list: ListBox,
+struct VideoTabPage {
+    page_box: gtk4::Box,
     scroll: ScrolledWindow,
+    list: ListBox,
     scroller: SmoothScroller,
+    empty_lbl: Label,
+}
+
+#[derive(Clone)]
+struct UiCtx {
+    cat_stack: Stack,
+    tabs_row: gtk4::Box,
+    pages: Rc<[VideoTabPage; 4]>,
     tab_btns: Rc<[Button; 4]>,
     gallery: GalleryLoader,
-    empty_lbl: Label,
     player: PlayerUi,
 }
 
-fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
-    while let Some(child) = ui.list.first_child() {
-        ui.list.remove(&child);
+impl UiCtx {
+    fn active_page(&self, tab: VideoTab) -> &VideoTabPage {
+        &self.pages[tab.index()]
     }
+}
 
-    let (active_tab, filtered, roots_disp, lang) = {
+fn apply_video_tab_chrome(ui: &UiCtx, active_tab: VideoTab) {
+    let active_idx = active_tab.index();
+    for (i, btn) in ui.tab_btns.iter().enumerate() {
+        if i == active_idx {
+            btn.add_css_class("is-active");
+        } else {
+            btn.remove_css_class("is-active");
+        }
+    }
+    for i in 0..4 {
+        let cls = format!("is-tab-{i}");
+        if i == active_idx {
+            ui.tabs_row.add_css_class(&cls);
+        } else {
+            ui.tabs_row.remove_css_class(&cls);
+        }
+    }
+}
+
+fn switch_video_tab(
+    state: &Rc<RefCell<AppState>>,
+    ui: &UiCtx,
+    new_tab: VideoTab,
+    slide_left: bool,
+) {
+    {
         let mut st = state.borrow_mut();
-        let tab = st.active_tab;
-        let vis: Vec<usize> = st
-            .all_items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| tab.matches(item.kind))
-            .map(|(i, _)| i)
-            .collect();
-        st.visible_items = vis.clone();
-        st.focused_idx = 0;
+        if st.active_tab == new_tab {
+            return;
+        }
+        st.active_tab = new_tab;
+    }
+    apply_video_tab_chrome(ui, new_tab);
+    ui.cat_stack.set_transition_type(if slide_left {
+        StackTransitionType::SlideLeft
+    } else {
+        StackTransitionType::SlideRight
+    });
+    ui.cat_stack.set_visible_child_name(new_tab.stack_name());
+    update_backdrop(&state.borrow(), &ui.gallery);
+}
+
+fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
+    let (active_tab, roots_disp, lang) = {
+        let st = state.borrow();
         let joined = st
             .roots
             .iter()
             .map(|r| r.path.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        (tab, vis, joined, st.lang)
+        (st.active_tab, joined, st.lang)
     };
 
-    for (i, btn) in ui.tab_btns.iter().enumerate() {
-        if i == active_tab.index() {
-            btn.add_css_class("is-active");
-        } else {
-            btn.remove_css_class("is-active");
+    for (tab_idx, tab) in VideoTab::ALL.into_iter().enumerate() {
+        let page = &ui.pages[tab_idx];
+        while let Some(child) = page.list.first_child() {
+            page.list.remove(&child);
         }
-    }
 
-    let is_empty = filtered.is_empty();
-    ui.empty_lbl.set_visible(is_empty);
-    ui.scroll.set_visible(!is_empty);
-    if is_empty {
-        let msg = if roots_disp.is_empty() {
-            pick(
-                lang,
-                "Add videos to Media/Video",
-                "Додайте відео у папку Media/Video",
-                "Dodaj wideo do folderu Media/Video",
-                "Videos in Media/Video hinzufügen",
-                "Ajoutez des vidéos dans Media/Video",
-            )
-            .to_string()
-        } else {
-            let tab_lbl = active_tab.label(lang);
-            match lang {
-                Lang::Uk => format!("Поки порожньо в «{tab_lbl}» ({roots_disp})"),
-                Lang::Pl => format!("Brak plików w „{tab_lbl}” ({roots_disp})"),
-                Lang::De => format!("Noch nichts in „{tab_lbl}“ ({roots_disp})"),
-                Lang::Fr => format!("Rien dans « {tab_lbl} » pour l'instant ({roots_disp})"),
-                Lang::En => format!("Nothing in {tab_lbl} yet ({roots_disp})"),
-            }
-        };
-        ui.empty_lbl.set_text(&msg);
-        return;
-    }
-
-    for (vis_idx, item_idx) in filtered.into_iter().enumerate() {
-        let item = state.borrow().all_items[item_idx].clone();
-        let (pw, ph) = match item.kind {
-            VideoKind::Movie | VideoKind::TvShow => (78, 116),
-            VideoKind::MusicVideo | VideoKind::Video => (116, 74),
-        };
-
-        let poster_box = gtk4::Box::new(Orientation::Vertical, 0);
-        poster_box.set_size_request(pw, ph);
-        poster_box.set_halign(Align::Center);
-        poster_box.set_valign(Align::Center);
-        poster_box.set_hexpand(false);
-        poster_box.set_vexpand(false);
-        poster_box.set_overflow(Overflow::Hidden);
-        poster_box.add_css_class("neotv-video-poster");
-
-        if let Some(ref pp) = item.poster_path
-            && let Some(tex) = load_cropped_texture(pp, pw, ph)
-        {
-            let img = Image::from_paintable(Some(&tex));
-            img.set_pixel_size(pw.max(ph));
-            img.set_size_request(pw, ph);
-            img.set_halign(Align::Center);
-            img.set_valign(Align::Center);
-            poster_box.append(&img);
-        } else {
-            let icon = Image::from_icon_name(if item.is_music_video() {
-                "multimedia-audio-player"
+        let (filtered, focused_idx) = {
+            let mut st = state.borrow_mut();
+            let vis: Vec<usize> = st
+                .all_items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| tab.matches(item.kind))
+                .map(|(i, _)| i)
+                .collect();
+            let prev_focus = st.tab_focused[tab_idx];
+            let clamped = if vis.is_empty() {
+                0
             } else {
-                "multimedia-video-player"
-            });
-            icon.set_pixel_size(34);
-            icon.set_halign(Align::Center);
-            icon.set_valign(Align::Center);
-            icon.set_hexpand(true);
-            icon.set_vexpand(true);
-            icon.add_css_class("neotv-video-icon");
-            poster_box.append(&icon);
+                prev_focus.min(vis.len() - 1)
+            };
+            st.tab_items[tab_idx] = vis.clone();
+            st.tab_focused[tab_idx] = clamped;
+            (vis, clamped)
+        };
+
+        let is_empty = filtered.is_empty();
+        page.empty_lbl.set_visible(is_empty);
+        page.scroll.set_visible(!is_empty);
+        if is_empty {
+            let msg = if roots_disp.is_empty() {
+                if tab == VideoTab::Movies {
+                    pick(
+                        lang,
+                        "Add movies to Media/Videos/Movies",
+                        "Додайте фільми у папку Media/Videos/Movies",
+                        "Dodaj filmy do folderu Media/Videos/Movies",
+                        "Filme in Media/Videos/Movies hinzufügen",
+                        "Ajoutez des films dans Media/Videos/Movies",
+                    )
+                    .to_string()
+                } else {
+                    pick(
+                        lang,
+                        "Add videos to Media/Videos",
+                        "Додайте відео у папку Media/Videos",
+                        "Dodaj wideo do folderu Media/Videos",
+                        "Videos in Media/Videos hinzufügen",
+                        "Ajoutez des vidéos dans Media/Videos",
+                    )
+                    .to_string()
+                }
+            } else {
+                let tab_lbl = tab.label(lang);
+                match lang {
+                    Lang::Uk => format!("Поки порожньо в «{tab_lbl}» ({roots_disp})"),
+                    Lang::Pl => format!("Brak plików w „{tab_lbl}” ({roots_disp})"),
+                    Lang::De => format!("Noch nichts in „{tab_lbl}“ ({roots_disp})"),
+                    Lang::Fr => format!("Rien dans « {tab_lbl} » pour l'instant ({roots_disp})"),
+                    Lang::En => format!("Nothing in {tab_lbl} yet ({roots_disp})"),
+                }
+            };
+            page.empty_lbl.set_text(&msg);
+            page.scroller.reset();
+            continue;
         }
 
-        let title = Label::new(Some(&item.title));
-        title.set_halign(Align::Start);
-        title.set_valign(Align::Center);
-        title.set_ellipsize(pango::EllipsizeMode::End);
-        title.set_hexpand(true);
-        title.add_css_class("neotv-video-title");
+        for (vis_idx, item_idx) in filtered.into_iter().enumerate() {
+            let item = state.borrow().all_items[item_idx].clone();
+            let (pw, ph) = match item.kind {
+                VideoKind::Movie | VideoKind::TvShow => (78, 116),
+                VideoKind::MusicVideo | VideoKind::Video => (116, 74),
+            };
 
-        let hbox = gtk4::Box::new(Orientation::Horizontal, 24);
-        hbox.add_css_class("neotv-video-row-inner");
-        hbox.append(&poster_box);
-        hbox.append(&title);
+            let poster_box = gtk4::Box::new(Orientation::Vertical, 0);
+            poster_box.set_size_request(pw, ph);
+            poster_box.set_halign(Align::Center);
+            poster_box.set_valign(Align::Center);
+            poster_box.set_hexpand(false);
+            poster_box.set_vexpand(false);
+            poster_box.set_overflow(Overflow::Hidden);
+            poster_box.add_css_class("neotv-video-poster");
 
-        let row = ListBoxRow::new();
-        row.set_child(Some(&hbox));
-        row.add_css_class("neotv-video-row");
-        row.set_can_focus(false);
+            if let Some(ref pp) = item.poster_path
+                && let Some(tex) = load_cropped_texture(pp, pw, ph)
+            {
+                let img = Image::from_paintable(Some(&tex));
+                img.set_pixel_size(pw.max(ph));
+                img.set_size_request(pw, ph);
+                img.set_halign(Align::Center);
+                img.set_valign(Align::Center);
+                poster_box.append(&img);
+            } else {
+                let icon = Image::from_icon_name(if item.is_music_video() {
+                    "multimedia-audio-player"
+                } else {
+                    "multimedia-video-player"
+                });
+                icon.set_pixel_size(34);
+                icon.set_halign(Align::Center);
+                icon.set_valign(Align::Center);
+                icon.set_hexpand(true);
+                icon.set_vexpand(true);
+                icon.add_css_class("neotv-video-icon");
+                poster_box.append(&icon);
+            }
 
-        let click = GestureClick::new();
-        let st_c = state.clone();
-        let player_c = ui.player.clone();
-        let item_c = item.clone();
-        click.connect_released(move |_, _, _, _| {
-            st_c.borrow_mut().focused_idx = vis_idx;
-            let target_p = item_c.path.to_string_lossy().to_string();
-            player_c.open_target(&st_c, &target_p, Some(&item_c));
-        });
-        row.add_controller(click);
+            let title = Label::new(Some(&item.title));
+            title.set_halign(Align::Start);
+            title.set_valign(Align::Center);
+            title.set_ellipsize(pango::EllipsizeMode::End);
+            title.set_hexpand(true);
+            title.add_css_class("neotv-video-title");
 
-        ui.list.append(&row);
+            let hbox = gtk4::Box::new(Orientation::Horizontal, 24);
+            hbox.add_css_class("neotv-video-row-inner");
+            hbox.append(&poster_box);
+            hbox.append(&title);
+
+            let row = ListBoxRow::new();
+            row.set_child(Some(&hbox));
+            row.add_css_class("neotv-video-row");
+            row.set_can_focus(false);
+
+            let click = GestureClick::new();
+            let st_c = state.clone();
+            let player_c = ui.player.clone();
+            let item_c = item.clone();
+            click.connect_released(move |_, _, _, _| {
+                st_c.borrow_mut().tab_focused[tab_idx] = vis_idx;
+                let target_p = item_c.path.to_string_lossy().to_string();
+                player_c.open_target(&st_c, &target_p, Some(&item_c));
+            });
+            row.add_controller(click);
+
+            page.list.append(&row);
+        }
+
+        if focused_idx == 0 {
+            page.scroller.reset();
+        }
+        highlight_row(&page.list, &page.scroll, &page.scroller, focused_idx, false);
     }
 
-    ui.scroller.reset();
-    highlight_row(&ui.list, &ui.scroll, &ui.scroller, 0, false);
+    apply_video_tab_chrome(ui, active_tab);
+    ui.cat_stack.set_transition_type(StackTransitionType::None);
+    ui.cat_stack.set_visible_child_name(active_tab.stack_name());
     update_backdrop(&state.borrow(), &ui.gallery);
 }
 
@@ -1615,9 +1727,9 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
     let state = Rc::new(RefCell::new(AppState {
         roots: roots.clone(),
         all_items,
-        visible_items: Vec::new(),
+        tab_items: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        tab_focused: [0; 4],
         active_tab: initial_tab,
-        focused_idx: 0,
         hwdec_idx: 0,
         aspect_idx: 0,
         speed_idx: 3, // 1.0x
@@ -1801,34 +1913,67 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
     header.append(&title_lbl);
     header.append(&tabs_row);
 
-    let list = ListBox::new();
-    list.set_selection_mode(SelectionMode::None);
-    list.set_can_focus(false);
-    list.add_css_class("neotv-video-list");
+    let cat_stack = Stack::new();
+    cat_stack.set_hhomogeneous(true);
+    cat_stack.set_vhomogeneous(true);
+    cat_stack.set_interpolate_size(false);
+    cat_stack.set_transition_duration(280);
+    cat_stack.set_hexpand(true);
+    cat_stack.set_vexpand(true);
 
-    let scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
-        .vexpand(true)
-        .hexpand(true)
-        .can_focus(false)
-        .child(&list)
-        .build();
-    scroll.add_css_class("neotv-video-scroll");
-    let scroller = SmoothScroller::new(scroll.vadjustment());
+    let make_video_tab_page = || -> VideoTabPage {
+        let list = ListBox::new();
+        list.set_selection_mode(SelectionMode::None);
+        list.set_can_focus(false);
+        list.add_css_class("neotv-video-list");
 
-    let empty_lbl = Label::new(None);
-    empty_lbl.add_css_class("neotv-v-empty");
-    empty_lbl.set_justify(Justification::Center);
-    empty_lbl.set_vexpand(true);
-    empty_lbl.set_visible(false);
+        let scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .vexpand(true)
+            .hexpand(true)
+            .can_focus(false)
+            .child(&list)
+            .build();
+        scroll.add_css_class("neotv-video-scroll");
+        let scroller = SmoothScroller::new(scroll.vadjustment());
+
+        let empty_lbl = Label::new(None);
+        empty_lbl.add_css_class("neotv-v-empty");
+        empty_lbl.set_justify(Justification::Center);
+        empty_lbl.set_vexpand(true);
+        empty_lbl.set_visible(false);
+
+        let page_box = gtk4::Box::new(Orientation::Vertical, 0);
+        page_box.set_hexpand(true);
+        page_box.set_vexpand(true);
+        page_box.append(&scroll);
+        page_box.append(&empty_lbl);
+
+        VideoTabPage {
+            page_box,
+            scroll,
+            list,
+            scroller,
+            empty_lbl,
+        }
+    };
+
+    let pages = Rc::new([
+        make_video_tab_page(),
+        make_video_tab_page(),
+        make_video_tab_page(),
+        make_video_tab_page(),
+    ]);
+    for (i, tab) in VideoTab::ALL.into_iter().enumerate() {
+        cat_stack.add_named(&pages[i].page_box, Some(tab.stack_name()));
+    }
 
     let root_box = gtk4::Box::new(Orientation::Vertical, 8);
     root_box.set_hexpand(true);
     root_box.set_vexpand(true);
     root_box.append(&header);
-    root_box.append(&scroll);
-    root_box.append(&empty_lbl);
+    root_box.append(&cat_stack);
 
     let lib_overlay = Overlay::new();
     lib_overlay.set_hexpand(true);
@@ -1842,12 +1987,11 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
     stack.set_visible_child_name("library");
 
     let ui = UiCtx {
-        list: list.clone(),
-        scroll: scroll.clone(),
-        scroller: scroller.clone(),
+        cat_stack,
+        tabs_row: tabs_row.clone(),
+        pages,
         tab_btns: tab_btns.clone(),
         gallery: gallery.clone(),
-        empty_lbl: empty_lbl.clone(),
         player: player_ui.clone(),
     };
 
@@ -1867,8 +2011,8 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         let st_t = state.clone();
         let ui_t = ui.clone();
         btn.connect_clicked(move |_| {
-            st_t.borrow_mut().active_tab = tab;
-            rebuild_list(&st_t, &ui_t);
+            let old_idx = st_t.borrow().active_tab.index();
+            switch_video_tab(&st_t, &ui_t, tab, tab.index() > old_idx);
         });
     }
 
@@ -2189,55 +2333,61 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
             // Library view navigation
             match key {
                 Key::Left | Key::KP_Left => {
-                    {
-                        let mut st = st_k.borrow_mut();
+                    let prev_tab = {
+                        let st = st_k.borrow();
                         let len = VideoTab::ALL.len() as i32;
                         let i = (st.active_tab.index() as i32 - 1).rem_euclid(len) as usize;
-                        st.active_tab = VideoTab::ALL[i];
-                    }
-                    rebuild_list(&st_k, &ui_k);
+                        VideoTab::ALL[i]
+                    };
+                    switch_video_tab(&st_k, &ui_k, prev_tab, false);
                     glib::Propagation::Stop
                 }
                 Key::Right | Key::KP_Right => {
-                    {
-                        let mut st = st_k.borrow_mut();
+                    let next_tab = {
+                        let st = st_k.borrow();
                         let i = (st.active_tab.index() + 1) % VideoTab::ALL.len();
-                        st.active_tab = VideoTab::ALL[i];
-                    }
-                    rebuild_list(&st_k, &ui_k);
+                        VideoTab::ALL[i]
+                    };
+                    switch_video_tab(&st_k, &ui_k, next_tab, true);
                     glib::Propagation::Stop
                 }
                 Key::Up | Key::KP_Up | Key::k => {
-                    let next = {
+                    let (active_tab, next) = {
                         let mut st = st_k.borrow_mut();
-                        let len = st.visible_items.len();
+                        let tab = st.active_tab;
+                        let len = st.active_items().len();
                         if len > 0 {
-                            st.focused_idx = (st.focused_idx + len - 1) % len;
+                            let f = st.active_focused_mut();
+                            *f = (*f + len - 1) % len;
                         }
-                        st.focused_idx
+                        (tab, st.active_focused())
                     };
-                    highlight_row(&ui_k.list, &ui_k.scroll, &ui_k.scroller, next, true);
+                    let page = ui_k.active_page(active_tab);
+                    highlight_row(&page.list, &page.scroll, &page.scroller, next, true);
                     update_backdrop(&st_k.borrow(), &ui_k.gallery);
                     glib::Propagation::Stop
                 }
                 Key::Down | Key::KP_Down | Key::j => {
-                    let next = {
+                    let (active_tab, next) = {
                         let mut st = st_k.borrow_mut();
-                        let len = st.visible_items.len();
+                        let tab = st.active_tab;
+                        let len = st.active_items().len();
                         if len > 0 {
-                            st.focused_idx = (st.focused_idx + 1) % len;
+                            let f = st.active_focused_mut();
+                            *f = (*f + 1) % len;
                         }
-                        st.focused_idx
+                        (tab, st.active_focused())
                     };
-                    highlight_row(&ui_k.list, &ui_k.scroll, &ui_k.scroller, next, true);
+                    let page = ui_k.active_page(active_tab);
+                    highlight_row(&page.list, &page.scroll, &page.scroller, next, true);
                     update_backdrop(&st_k.borrow(), &ui_k.gallery);
                     glib::Propagation::Stop
                 }
                 Key::Return | Key::KP_Enter | Key::Select | Key::space => {
                     let item_opt = {
                         let st = st_k.borrow();
-                        st.visible_items
-                            .get(st.focused_idx)
+                        st.active_items()
+                            .get(st.active_focused())
                             .and_then(|&i| st.all_items.get(i))
                             .cloned()
                     };
@@ -2248,29 +2398,35 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                     glib::Propagation::Stop
                 }
                 Key::Page_Up | Key::ChannelUp => {
-                    let next = {
+                    let (active_tab, next) = {
                         let mut st = st_k.borrow_mut();
-                        let len = st.visible_items.len();
+                        let tab = st.active_tab;
+                        let len = st.active_items().len();
                         if len > 0 {
                             let step = 6.min(len);
-                            st.focused_idx = (st.focused_idx + len - step) % len;
+                            let f = st.active_focused_mut();
+                            *f = (*f + len - step) % len;
                         }
-                        st.focused_idx
+                        (tab, st.active_focused())
                     };
-                    highlight_row(&ui_k.list, &ui_k.scroll, &ui_k.scroller, next, true);
+                    let page = ui_k.active_page(active_tab);
+                    highlight_row(&page.list, &page.scroll, &page.scroller, next, true);
                     update_backdrop(&st_k.borrow(), &ui_k.gallery);
                     glib::Propagation::Stop
                 }
                 Key::Page_Down | Key::ChannelDown => {
-                    let next = {
+                    let (active_tab, next) = {
                         let mut st = st_k.borrow_mut();
-                        let len = st.visible_items.len();
+                        let tab = st.active_tab;
+                        let len = st.active_items().len();
                         if len > 0 {
-                            st.focused_idx = (st.focused_idx + 6) % len;
+                            let f = st.active_focused_mut();
+                            *f = (*f + 6) % len;
                         }
-                        st.focused_idx
+                        (tab, st.active_focused())
                     };
-                    highlight_row(&ui_k.list, &ui_k.scroll, &ui_k.scroller, next, true);
+                    let page = ui_k.active_page(active_tab);
+                    highlight_row(&page.list, &page.scroll, &page.scroller, next, true);
                     update_backdrop(&st_k.borrow(), &ui_k.gallery);
                     glib::Propagation::Stop
                 }

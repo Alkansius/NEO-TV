@@ -197,6 +197,10 @@ impl Default for ArtistBackdrop {
 }
 
 impl ArtistBackdrop {
+    pub fn gallery_len(&self) -> usize {
+        self.imp().gallery.borrow().len()
+    }
+
     pub fn set_playing(&self, playing: bool) {
         let imp = self.imp();
         if imp.playing.replace(playing) != playing {

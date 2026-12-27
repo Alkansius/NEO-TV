@@ -332,7 +332,16 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
     let tiles_vec: Rc<RefCell<Vec<Button>>> = Rc::new(RefCell::new(Vec::with_capacity(PANELS.len())));
 
     for (panel_idx, &spec) in PANELS.iter().enumerate() {
-        let icon = Image::from_icon_name(spec.icon);
+        let icon = if spec.id == "myphone" {
+            const PHONE_SAILFISH_PNG: &[u8] = include_bytes!("../assets/phone-sailfish.png");
+            let bytes = gtk4::glib::Bytes::from_static(PHONE_SAILFISH_PNG);
+            match gtk4::gdk::Texture::from_bytes(&bytes) {
+                Ok(tex) => Image::from_paintable(Some(&tex)),
+                Err(_) => Image::from_icon_name(spec.icon),
+            }
+        } else {
+            Image::from_icon_name(spec.icon)
+        };
         icon.set_pixel_size(54);
         icon.set_halign(Align::Center);
         icon.set_valign(Align::Center);

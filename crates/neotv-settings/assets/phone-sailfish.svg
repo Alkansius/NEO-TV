@@ -1,0 +1,26 @@
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="screen" x1="29.049" x2="29.049" y1="3.457" y2="40.296" gradientTransform="matrix(1.1333 0 0 1.0345 -4.267 -1.103)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#4285db" offset="0"/>
+      <stop stop-color="#42b9db" offset="1"/>
+    </linearGradient>
+    <linearGradient id="sailfishLeaf" x1="16" y1="16" x2="88" y2="88" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7ef2ff" stop-opacity="0.48" offset="0"/>
+      <stop stop-color="#3cd7ef" stop-opacity="0.34" offset="1"/>
+    </linearGradient>
+  </defs>
+  <rect x="13" width="38" height="64" rx="5" ry="5" fill="#4d4d4d"/>
+  <rect x="15" y="2" width="34" height="60" rx="3" ry="3" fill="url(#screen)"/>
+  <circle cx="32" cy="6" r="1" fill="#333"/>
+  <g transform="translate(19.5 19.5) scale(0.25)">
+    <path d="M50 8 H92 V50 C92 75 75 92 50 92 H8 V50 C8 25 25 8 50 8 Z" fill="url(#sailfishLeaf)" stroke="#ffffff" stroke-opacity="0.35" stroke-width="2.5"/>
+    <g fill="none" stroke="#ffffff" stroke-opacity="0.92" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M24 83 C40 81 51 67 51 54 C51 44 37 40 37 30 C37 22 46 17 59 15"/>
+      <path d="M24 83 C36 79 44 69 44 59 C44 51 32 45 32 34 C32 23 43 16 59 15"/>
+      <path d="M59 15 C54 20 51 25 51 30"/>
+      <path d="M40 37 C46 31 53 29 58 29 C62 29 66 32 72 32 C76 32 79 31 82 29"/>
+      <path d="M47 47 C55 41 66 34 82 29"/>
+    </g>
+  </g>
+  <rect x="23" y="58" width="18" height="1" rx=".5" ry=".5" fill="#fff" opacity=".5"/>
+</svg>

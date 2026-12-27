@@ -248,4 +248,21 @@ if command -v udiskie >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x udiskie >/dev/
     udiskie --no-tray --automount --no-notify >/dev/null 2>&1 &
 fi
 
+# Apply saved display configuration, or default to 125% scaling on enabled outputs.
+apply_display_scale() {
+    displays_cfg="${XDG_CONFIG_HOME:-${HOME}/.config}/eon-de/displays.sh"
+    if [ -f "$displays_cfg" ]; then
+        sh "$displays_cfg" >/dev/null 2>&1 || true
+        return 0
+    fi
+    command -v wlr-randr >/dev/null 2>&1 || return 1
+    found=0
+    for out in $(wlr-randr 2>/dev/null | awk '/^[^[:space:]]/ { out=$1 } /^[[:space:]]+Enabled:[[:space:]]+yes/ && out { print out; out="" }'); do
+        wlr-randr --output "$out" --scale 1.25 >/dev/null 2>&1 || true
+        found=1
+    done
+    [ "$found" -eq 1 ]
+}
+apply_display_scale || (sleep 2; apply_display_scale) >/dev/null 2>&1 &
+
 launch_mod neotv-shell

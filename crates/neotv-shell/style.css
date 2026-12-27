@@ -295,3 +295,46 @@ button.neotv-ctx-row:hover {
     margin-left: 6px;
     text-shadow: 0 2px 12px rgba(0, 0, 0, 0.55);
 }
+
+/* Top-centered horizontal volume OSD pill (Layer::Overlay) */
+window.neotv-volume-osd-window {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    font-family: "Inter", "DejaVu Sans", sans-serif;
+}
+
+.neotv-vol-osd-outer {
+    background-color: transparent;
+    padding: 20px 28px 28px 28px;
+}
+
+.neotv-vol-pill {
+    min-width: 360px;
+    padding: 12px 22px;
+    border-radius: 999px;
+    background-color: rgba(16, 21, 29, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
+}
+
+.neotv-vol-icon {
+    color: #f8fafc;
+    -gtk-icon-style: symbolic;
+}
+
+.neotv-vol-pill.is-muted .neotv-vol-icon {
+    color: #f87171;
+}
+
+.neotv-vol-pct {
+    font-size: 16px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: rgba(248, 250, 252, 0.95);
+}
+
+.neotv-vol-pill.is-muted .neotv-vol-pct {
+    color: rgba(248, 113, 113, 0.92);
+}

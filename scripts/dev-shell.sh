@@ -67,9 +67,9 @@ elif [ -d "${HOME}/Music" ]; then
 fi
 
 if [ -d "${HOME}/Відео" ]; then
-    ARGS+=(-v "${HOME}/Відео:/mnt/hdd/Media/Video:ro")
+    ARGS+=(-v "${HOME}/Відео:/mnt/hdd/Media/Videos:ro")
 elif [ -d "${HOME}/Videos" ]; then
-    ARGS+=(-v "${HOME}/Videos:/mnt/hdd/Media/Video:ro")
+    ARGS+=(-v "${HOME}/Videos:/mnt/hdd/Media/Videos:ro")
 fi
 
 if [ -d "${HOME}/Зображення" ]; then

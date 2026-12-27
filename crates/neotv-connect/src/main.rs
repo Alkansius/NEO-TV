@@ -721,31 +721,53 @@ fn is_proc_running(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn spawn_shell_volume_cmd(flag: &str) -> bool {
+    for bin in ["neotv-shell", "/workspace/build/bin/neotv-shell"] {
+        if Command::new(bin)
+            .arg(flag)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn handle_media_cmd(action: &str) {
     match action {
         "volume_up" => {
-            let _ = Command::new("sh")
-                .args(["-c", "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ || pactl set-sink-volume @DEFAULT_SINK@ +5%"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            if !spawn_shell_volume_cmd("--volume-up") {
+                let _ = Command::new("sh")
+                    .args(["-c", "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ || pactl set-sink-volume @DEFAULT_SINK@ +5%"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
         }
         "volume_down" => {
-            let _ = Command::new("sh")
-                .args(["-c", "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- || pactl set-sink-volume @DEFAULT_SINK@ -5%"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            if !spawn_shell_volume_cmd("--volume-down") {
+                let _ = Command::new("sh")
+                    .args(["-c", "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- || pactl set-sink-volume @DEFAULT_SINK@ -5%"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
         }
         "mute" => {
-            let _ = Command::new("sh")
-                .args(["-c", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle || pactl set-sink-mute @DEFAULT_SINK@ toggle"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            if !spawn_shell_volume_cmd("--volume-mute") {
+                let _ = Command::new("sh")
+                    .args(["-c", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle || pactl set-sink-mute @DEFAULT_SINK@ toggle"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
         }
         "play_pause" | "next" | "previous" => {
             let neotv_cmd = match action {

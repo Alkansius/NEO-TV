@@ -9,6 +9,7 @@
 
 mod context_menu;
 mod power_menu;
+mod volume_osd;
 mod wallpaper_rotator;
 mod widgets;
 
@@ -1588,6 +1589,20 @@ fn build_ui(app: &adw::Application) {
         sync_labwc_accent(palette);
     });
 
+    let volume_osd = volume_osd::VolumeOsd::new(app, monitors.first());
+    let vol_ipc = volume_osd.clone();
+    neotv_core::ipc::listen(neotv_core::ipc::SOCK_SHELL, move |msg| {
+        if let Some(rest) = msg.strip_prefix("osd:volume:") {
+            let mut parts = rest.split(':');
+            if let Some(pct_s) = parts.next()
+                && let Ok(pct) = pct_s.parse::<u8>()
+            {
+                let muted = parts.next().is_some_and(|v| v == "1" || v == "true");
+                vol_ipc.show(pct.min(100), muted);
+            }
+        }
+    });
+
     // Background telemetry polling every 2 seconds (clock, date, Wi-Fi, Bluetooth).
     if let Some(ui) = primary_ui.borrow().clone() {
         let initial = TelemetrySnapshot::collect_dock();
@@ -1665,6 +1680,33 @@ fn build_ui(app: &adw::Application) {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(cmd) = args.first().map(String::as_str) {
+        match cmd {
+            "--volume-up" => {
+                telemetry::step_volume(5);
+                return;
+            }
+            "--volume-down" => {
+                telemetry::step_volume(-5);
+                return;
+            }
+            "--volume-mute" => {
+                let _ = telemetry::toggle_mute_and_read();
+                return;
+            }
+            "--volume-osd" if args.len() >= 2 => {
+                let pct = args[1].parse::<u8>().unwrap_or(50).min(100);
+                let muted = args
+                    .get(2)
+                    .is_some_and(|v| v == "1" || v == "mute" || v == "true");
+                telemetry::notify_volume_osd(pct, muted);
+                return;
+            }
+            _ => {}
+        }
+    }
+
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_activate(build_ui);
     app.run();
