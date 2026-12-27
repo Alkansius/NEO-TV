@@ -8,9 +8,16 @@ window.eon-settings-window {
 }
 
 .eon-settings-frame {
-    background-color: rgba(12, 16, 22, 0.72);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background-color: rgba(10, 14, 20, 0.90);
+    background-image: linear-gradient(
+        155deg,
+        rgba(255, 255, 255, 0.045) 0%,
+        rgba(8, 12, 18, 0.12) 48%,
+        rgba(4, 7, 12, 0.24) 100%
+    );
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 18px;
+    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.52);
 }
 
 .eon-settings-scroll,
@@ -19,9 +26,9 @@ window.eon-settings-window {
     background-image: none;
 }
 
-/* HeaderBar — translucent dark glass over wallpaper */
+/* HeaderBar — deeper frosted dark glass over wallpaper */
 .eon-settings-header {
-    background-color: rgba(12, 16, 22, 0.44);
+    background-color: rgba(10, 14, 20, 0.78);
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 18px 18px 0 0;
     padding: 12px 24px;
@@ -75,9 +82,9 @@ entry.eon-settings-search:focus-within {
     border-color: #4bc3f2;
 }
 
-/* Unified single-canvas 11-tile TV Settings grid */
+/* Unified single-canvas TV Settings grid + bottom OneOS resource strip */
 .eon-settings-home {
-    padding: 36px 40px 44px 40px;
+    padding: 22px 40px 22px 40px;
     background-color: transparent;
 }
 
@@ -87,8 +94,8 @@ entry.eon-settings-search:focus-within {
 
 button.eon-cat-tile {
     min-width: 196px;
-    min-height: 134px;
-    padding: 20px 16px;
+    min-height: 118px;
+    padding: 16px 14px;
     border-radius: 16px;
     background-color: rgba(255, 255, 255, 0.04);
     background-image: none;
@@ -138,7 +145,7 @@ button.eon-cat-tile.is-focused .eon-cat-tile-label {
 }
 
 .eon-card {
-    background-color: rgba(20, 27, 36, 0.72);
+    background-color: rgba(18, 25, 34, 0.86);
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 14px;
     padding: 4px 0;
@@ -441,4 +448,80 @@ scale.is-remote-focused slider {
     min-height: 20px;
     border-color: #67e8f9;
     box-shadow: 0 0 16px rgba(75, 195, 242, 0.72);
+}
+
+/* OneOS-style bottom system resource monitor strip */
+.eon-sysmon-strip {
+    padding: 12px 20px;
+    border-radius: 14px;
+    background-color: rgba(8, 13, 19, 0.56);
+    background-image: linear-gradient(
+        135deg,
+        rgba(255, 255, 255, 0.045) 0%,
+        rgba(6, 11, 17, 0.16) 100%
+    );
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.30);
+}
+
+.eon-sysmon-sep {
+    min-width: 1px;
+    background-color: rgba(255, 255, 255, 0.09);
+}
+
+.eon-sysmon-title {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: rgba(241, 245, 249, 0.90);
+    letter-spacing: 0.02em;
+}
+
+.eon-sysmon-kv {
+    font-size: 10px;
+    font-weight: 500;
+    color: rgba(226, 232, 240, 0.84);
+    font-feature-settings: "tnum";
+}
+
+.eon-sysmon-pct {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #f8fafc;
+    font-feature-settings: "tnum";
+    letter-spacing: -0.02em;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
+}
+
+.eon-sysmon-pct-inline {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: @eon_accent_bright;
+    font-feature-settings: "tnum";
+}
+
+.eon-sysmon-sub {
+    font-size: 9.5px;
+    font-weight: 500;
+    color: rgba(148, 163, 184, 0.88);
+    font-feature-settings: "tnum";
+}
+
+.eon-sysmon-legend-dot {
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 999px;
+}
+
+.eon-sysmon-legend-dot.is-used {
+    background-color: @eon_accent_bright;
+}
+
+.eon-sysmon-legend-dot.is-free {
+    background-color: rgba(148, 163, 184, 0.48);
+}
+
+.eon-sysmon-legend-text {
+    font-size: 9px;
+    font-weight: 500;
+    color: rgba(148, 163, 184, 0.80);
 }

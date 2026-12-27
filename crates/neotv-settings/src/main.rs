@@ -3,6 +3,7 @@
 mod i18n;
 mod nav;
 mod panels;
+mod sysmon;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -379,6 +380,9 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
         focused_pos.get(),
     );
 
+    let sysmon_strip = sysmon::SystemMonitorStrip::new();
+    sysmon_strip.start_polling(&stack);
+
     let home_box = GtkBox::new(Orientation::Vertical, 0);
     home_box.add_css_class("eon-settings-home");
     home_box.set_hexpand(true);
@@ -386,6 +390,7 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
     home_box.set_halign(Align::Center);
     home_box.set_valign(Align::Center);
     home_box.append(&grid);
+    home_box.append(sysmon_strip.widget());
 
     let home_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
