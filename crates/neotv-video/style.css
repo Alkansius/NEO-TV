@@ -13,15 +13,15 @@ artistbackdrop.is-fallback-blur {
 .neotv-video-scrim {
     background-image: linear-gradient(
         90deg,
-        rgba(5, 7, 10, 0.84) 0%,
-        rgba(5, 7, 10, 0.72) 52%,
-        rgba(5, 7, 10, 0.58) 100%
+        rgba(4, 7, 11, 0.86) 0%,
+        rgba(4, 7, 11, 0.66) 50%,
+        rgba(4, 7, 11, 0.42) 100%
     );
 }
 
 .neotv-v-tabs-row {
-    margin-left: 152px;
-    margin-top: 8px;
+    margin-left: 88px;
+    margin-top: 6px;
     margin-bottom: 10px;
 }
 
@@ -34,7 +34,8 @@ button.neotv-v-tab-btn {
     outline: none;
     font-size: 34px;
     font-weight: 300;
-    color: rgba(248, 250, 252, 0.90);
+    color: rgba(248, 250, 252, 0.88);
+    letter-spacing: -0.02em;
     transition: color 140ms ease;
 }
 
@@ -54,14 +55,14 @@ button.neotv-v-tab-btn.is-active {
 }
 
 .neotv-video-header {
-    padding: 28px 36px 8px 34px;
+    padding: 28px 44px 10px 44px;
 }
 
 .neotv-video-header-title {
     font-size: 38px;
-    font-weight: 400;
+    font-weight: 500;
     color: #4bc3f2;
-    letter-spacing: -0.01em;
+    letter-spacing: -0.015em;
 }
 
 .neotv-v-status {
@@ -81,23 +82,26 @@ list.neotv-video-list {
 }
 
 list.neotv-video-list {
-    padding: 12px 64px 72px 186px;
+    padding: 8px 64px 120px 116px;
 }
 
 row.neotv-video-row {
     background-color: transparent;
     background-image: none;
-    border: none;
-    margin: 10px 0;
     padding: 0;
+    margin: 5px 0;
+    border-radius: 10px;
+    border: 2px solid transparent;
+    transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 row.neotv-video-row.is-focused {
-    background-color: transparent;
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: rgba(75, 195, 242, 0.65);
 }
 
 .neotv-video-row-inner {
-    padding: 2px 0;
+    padding: 8px 16px;
 }
 
 .neotv-video-icon {
@@ -105,16 +109,16 @@ row.neotv-video-row.is-focused {
 }
 
 .neotv-video-title {
-    font-size: 24px;
-    font-weight: 300;
-    color: rgba(248, 250, 252, 0.90);
+    font-size: 25px;
+    font-weight: 400;
+    color: rgba(248, 250, 252, 0.94);
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65);
     transition: color 140ms ease, text-shadow 140ms ease;
 }
 
 row.neotv-video-row.is-focused .neotv-video-title {
     color: #56d7f7;
-    font-weight: 400;
-    text-shadow: 0 0 18px rgba(75, 195, 242, 0.72);
+    text-shadow: 0 0 18px rgba(75, 195, 242, 0.55);
 }
 
 .neotv-v-empty {

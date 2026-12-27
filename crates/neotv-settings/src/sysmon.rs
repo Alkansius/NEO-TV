@@ -600,6 +600,7 @@ fn draw_cpu_multicore_chart(cr: &Context, w: f64, h: f64, histories: &[VecDeque<
 
 #[derive(Clone)]
 struct DiskSlotUi {
+    col: gtk4::Box,
     area: DrawingArea,
     title_lbl: Label,
     pct_lbl: Label,
@@ -662,6 +663,7 @@ impl DiskSlotUi {
         col.append(&sub_lbl);
 
         let slot = Self {
+            col,
             area,
             title_lbl,
             pct_lbl,
@@ -697,10 +699,6 @@ impl DiskSlotUi {
                 "Non monté",
             ));
         }
-    }
-
-    fn parent_col(&self) -> Option<gtk4::Widget> {
-        self.title_lbl.parent()
     }
 }
 
@@ -877,9 +875,7 @@ impl SystemMonitorStrip {
         let mut initial_slots = Vec::with_capacity(initial_disks.len());
         for snap in &initial_disks {
             let slot = DiskSlotUi::new(snap, lang);
-            if let Some(col) = slot.parent_col() {
-                disks_box.append(&col);
-            }
+            disks_box.append(&slot.col);
             initial_slots.push(slot);
         }
         let disk_slots = Rc::new(RefCell::new(initial_slots));
@@ -1103,9 +1099,7 @@ impl SystemMonitorStrip {
             let mut next_slots = Vec::with_capacity(disk_count);
             for snap in &st.disks {
                 let slot = DiskSlotUi::new(snap, self.lang);
-                if let Some(col) = slot.parent_col() {
-                    self.disks_box.append(&col);
-                }
+                self.disks_box.append(&slot.col);
                 next_slots.push(slot);
             }
             *self.disk_slots.borrow_mut() = next_slots;

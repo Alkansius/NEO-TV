@@ -888,7 +888,7 @@ fn rebuild_library_list(
             text_col.append(&sub_lbl);
         }
 
-        let hbox = gtk4::Box::new(Orientation::Horizontal, 28);
+        let hbox = gtk4::Box::new(Orientation::Horizontal, 24);
         hbox.add_css_class("neotv-lib-row-inner");
         if !is_artist_list {
             let art = make_cover_widget(art_path.as_deref(), 76, circular);
@@ -1094,13 +1094,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
     lib_scrim.set_vexpand(true);
     lib_scrim.set_can_target(false);
 
-    // Top-left hamburger menu button
-    let menu_btn = Button::from_icon_name("format-justify-fill-symbolic");
-    menu_btn.add_css_class("neotv-menu-btn");
-    menu_btn.set_has_frame(false);
-    menu_btn.set_can_focus(false);
-    menu_btn.set_halign(Align::Start);
-
+    // Title-anchored library menu popover (matches Video layout; opens via Menu key or clicking title)
     let menu_box = gtk4::Box::new(Orientation::Vertical, 6);
     menu_box.add_css_class("neotv-pop-box");
     let pick_folder_btn = Button::with_label(pick(
@@ -1153,28 +1147,35 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         }
     };
 
-    let menu_pop = Popover::new();
-    menu_pop.set_parent(&menu_btn);
-    menu_pop.set_child(Some(&menu_box));
-    menu_pop.add_css_class("neotv-popover");
-
-    {
-        let pop_c = menu_pop.clone();
-        let pf_c = pop_focus.clone();
-        let pb_c = pop_buttons.clone();
-        menu_btn.connect_clicked(move |_| {
-            pf_c.set(0);
-            apply_pop_focus(&pb_c, 0);
-            pop_c.popup();
-        });
-    }
-
     let title_lbl = Label::new(Some(pick(lang, "Music", "Музика", "Muzyka", "Musik", "Musique")));
     title_lbl.add_css_class("neotv-music-title");
     title_lbl.set_halign(Align::Start);
 
+    let menu_pop = Popover::new();
+    menu_pop.set_parent(&title_lbl);
+    menu_pop.set_child(Some(&menu_box));
+    menu_pop.add_css_class("neotv-popover");
+
+    {
+        let click = gtk4::GestureClick::new();
+        click.set_button(1);
+        let pop_c = menu_pop.clone();
+        let pf_c = pop_focus.clone();
+        let pb_c = pop_buttons.clone();
+        click.connect_released(move |_, _, _, _| {
+            if pop_c.is_visible() {
+                pop_c.popdown();
+            } else {
+                pf_c.set(0);
+                apply_pop_focus(&pb_c, 0);
+                pop_c.popup();
+            }
+        });
+        title_lbl.add_controller(click);
+    }
+
     let mut tab_btns = Vec::new();
-    let tabs_row = gtk4::Box::new(Orientation::Horizontal, 32);
+    let tabs_row = gtk4::Box::new(Orientation::Horizontal, 36);
     tabs_row.add_css_class("neotv-tabs-row");
     for tab in LibraryTab::ALL {
         let btn = Button::with_label(tab.label(lang));
@@ -1234,9 +1235,8 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
     empty_label.set_vexpand(true);
     empty_label.set_visible(false);
 
-    let header_col = gtk4::Box::new(Orientation::Vertical, 6);
+    let header_col = gtk4::Box::new(Orientation::Vertical, 10);
     header_col.add_css_class("neotv-lib-header");
-    header_col.append(&menu_btn);
     header_col.append(&title_lbl);
     header_col.append(&tabs_row);
     header_col.append(&drill_header);

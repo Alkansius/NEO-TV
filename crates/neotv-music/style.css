@@ -13,13 +13,13 @@ artistbackdrop.is-fallback-blur {
     background-image: linear-gradient(
         90deg,
         rgba(4, 7, 11, 0.86) 0%,
-        rgba(4, 7, 11, 0.62) 48%,
-        rgba(4, 7, 11, 0.36) 100%
+        rgba(4, 7, 11, 0.66) 50%,
+        rgba(4, 7, 11, 0.42) 100%
     );
 }
 
 .neotv-lib-header {
-    padding: 18px 40px 10px 32px;
+    padding: 28px 44px 10px 44px;
 }
 
 button.neotv-menu-btn {
@@ -42,11 +42,12 @@ button.neotv-menu-btn:hover {
     font-weight: 500;
     color: #4bc3f2;
     letter-spacing: -0.015em;
-    margin-top: 2px;
+    margin-top: 0;
 }
 
 .neotv-tabs-row {
-    margin-top: 4px;
+    margin-left: 88px;
+    margin-top: 6px;
     margin-bottom: 10px;
 }
 
@@ -57,9 +58,9 @@ button.neotv-tab-btn {
     border: none;
     box-shadow: none;
     outline: none;
-    font-size: 40px;
+    font-size: 34px;
     font-weight: 300;
-    color: rgba(248, 250, 252, 0.86);
+    color: rgba(248, 250, 252, 0.88);
     letter-spacing: -0.02em;
     transition: color 140ms ease;
 }
@@ -82,8 +83,9 @@ button.neotv-tab-btn.neotv-np-tab:hover {
 }
 
 .neotv-drill-header {
+    margin-left: 88px;
     margin-top: 4px;
-    margin-bottom: 8px;
+    margin-bottom: 6px;
 }
 
 .neotv-drill-title {
@@ -100,7 +102,7 @@ list.neotv-lib-list {
 }
 
 list.neotv-lib-list {
-    padding: 4px 40px 220px 64px;
+    padding: 8px 64px 120px 116px;
 }
 
 row.neotv-list-row {
@@ -116,6 +118,11 @@ row.neotv-list-row {
 row.neotv-list-row.is-focused {
     background-color: rgba(255, 255, 255, 0.08);
     border-color: rgba(75, 195, 242, 0.65);
+}
+
+row.neotv-list-row.is-focused .neotv-row-title {
+    color: #56d7f7;
+    text-shadow: 0 0 18px rgba(75, 195, 242, 0.55);
 }
 
 .neotv-lib-row-inner {
@@ -144,10 +151,11 @@ row.neotv-list-row.is-focused {
 }
 
 .neotv-row-title {
-    font-size: 26px;
+    font-size: 25px;
     font-weight: 400;
-    color: rgba(248, 250, 252, 0.95);
+    color: rgba(248, 250, 252, 0.94);
     text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65);
+    transition: color 140ms ease, text-shadow 140ms ease;
 }
 
 .neotv-row-sub {

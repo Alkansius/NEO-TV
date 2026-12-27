@@ -1269,7 +1269,7 @@ fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
         title.set_hexpand(true);
         title.add_css_class("neotv-video-title");
 
-        let hbox = gtk4::Box::new(Orientation::Horizontal, 28);
+        let hbox = gtk4::Box::new(Orientation::Horizontal, 24);
         hbox.add_css_class("neotv-video-row-inner");
         hbox.append(&poster_box);
         hbox.append(&title);
@@ -1760,6 +1760,26 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                 gtk4::prelude::GtkWindowExt::set_focus(&win_cl, None::<&gtk4::Widget>);
             }
         });
+    }
+
+    {
+        let click = GestureClick::new();
+        click.set_button(1);
+        let pop_c = pop.clone();
+        let pf_c = vpop_focus.clone();
+        let pb_c = vpop_btns.clone();
+        let url_c = url_entry.clone();
+        let win_c = window.clone();
+        click.connect_released(move |_, _, _, _| {
+            if pop_c.is_visible() {
+                pop_c.popdown();
+            } else {
+                pf_c.set(0);
+                apply_vpop_focus(&pb_c, &url_c, &win_c, 0);
+                pop_c.popup();
+            }
+        });
+        title_lbl.add_controller(click);
     }
 
     let tabs_row = gtk4::Box::new(Orientation::Horizontal, 36);
