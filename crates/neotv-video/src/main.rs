@@ -140,6 +140,8 @@ struct AppState {
     settings_open: bool,
     settings_focused: usize,
     transient_msg: Option<(String, Instant)>,
+    current_item: Option<VideoItem>,
+    is_playing: bool,
 }
 
 #[derive(Clone)]
@@ -705,7 +707,34 @@ fn highlight_row(
     }
 }
 
+fn publish_video_now_playing(state: &AppState) {
+    if state.is_playing
+        && let Some(ref it) = state.current_item
+    {
+        let plain_roots: Vec<PathBuf> = state.roots.iter().map(|r| r.path.clone()).collect();
+        let np = neotv_core::now_playing::NowPlayingState {
+            kind: "video".to_string(),
+            playing: true,
+            pid: std::process::id(),
+            key: it.query_key.clone(),
+            photo_dirs: metadata::video_photo_dirs(it.is_music_video(), &it.query_key, &plain_roots),
+            fallback_image: it.poster_path.clone(),
+        };
+        neotv_core::now_playing::write_state(&np);
+    } else {
+        neotv_core::now_playing::clear_if_owner();
+    }
+}
+
 fn update_backdrop(state: &AppState, gallery: &GalleryLoader) {
+    if neotv_core::now_playing::sync_backdrop_enabled()
+        && state.is_playing
+        && let Some(ref it) = state.current_item
+    {
+        let plain_roots: Vec<PathBuf> = state.roots.iter().map(|r| r.path.clone()).collect();
+        gallery.request(it.is_music_video(), it.query_key.clone(), plain_roots);
+        return;
+    }
     if let Some(&item_idx) = state.visible_items.get(state.focused_idx)
         && let Some(item) = state.all_items.get(item_idx)
     {
@@ -727,6 +756,7 @@ struct PlayerUi {
     stack: Stack,
     backend: VideoBackend,
     player_gallery: GalleryLoader,
+    lib_gallery: GalleryLoader,
     osd_layer: Overlay,
     osd_visible: Rc<Cell<bool>>,
     last_osd_activity: Rc<Cell<Instant>>,
@@ -822,6 +852,23 @@ impl PlayerUi {
 
     fn refresh_hud(&self, state: &Rc<RefCell<AppState>>) {
         let snap = self.backend.poll_state();
+        if self.backend.is_live() {
+            let changed = {
+                let mut st = state.borrow_mut();
+                let want = !snap.paused;
+                if st.current_item.is_some() && st.is_playing != want {
+                    st.is_playing = want;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                let st = state.borrow();
+                publish_video_now_playing(&st);
+                update_backdrop(&st, &self.lib_gallery);
+            }
+        }
         self.btn_play.set_icon_name(if snap.paused {
             "media-playback-start-symbolic"
         } else {
@@ -912,9 +959,19 @@ impl PlayerUi {
 
     fn open_target(&self, state: &Rc<RefCell<AppState>>, target: &str, item: Option<&VideoItem>) {
         let plain_roots: Vec<PathBuf> = state.borrow().roots.iter().map(|r| r.path.clone()).collect();
+        {
+            let mut st = state.borrow_mut();
+            st.current_item = item.cloned();
+            st.is_playing = true;
+        }
         if let Some(it) = item {
             self.player_gallery
                 .request(it.is_music_video(), it.query_key.clone(), plain_roots);
+        }
+        {
+            let st = state.borrow();
+            publish_video_now_playing(&st);
+            update_backdrop(&st, &self.lib_gallery);
         }
         let fallback_title = item.map_or_else(
             || {
@@ -945,6 +1002,13 @@ impl PlayerUi {
 
     fn close_player(&self, state: &Rc<RefCell<AppState>>) {
         self.backend.stop();
+        {
+            let mut st = state.borrow_mut();
+            st.is_playing = false;
+            st.current_item = None;
+        }
+        neotv_core::now_playing::clear_if_owner();
+        update_backdrop(&state.borrow(), &self.lib_gallery);
         self.set_settings_open(state, false);
         self.stack.set_visible_child_name("library");
         self.wake_osd();
@@ -987,6 +1051,15 @@ impl PlayerUi {
 
     fn toggle_pause(&self, state: &Rc<RefCell<AppState>>) {
         let paused = self.backend.toggle_pause();
+        {
+            let mut st = state.borrow_mut();
+            st.is_playing = !paused;
+        }
+        {
+            let st = state.borrow();
+            publish_video_now_playing(&st);
+            update_backdrop(&st, &self.lib_gallery);
+        }
         pulse_wheel_btn(&self.btn_play);
         self.wake_osd();
         let lang = state.borrow().lang;
@@ -1229,6 +1302,7 @@ fn build_player_ui(
     state: &Rc<RefCell<AppState>>,
     stack: &Stack,
     lang: Lang,
+    lib_gallery: &GalleryLoader,
 ) -> (Overlay, PlayerUi) {
     let (backend, gl_area) = VideoBackend::new();
 
@@ -1416,6 +1490,7 @@ fn build_player_ui(
         stack: stack.clone(),
         backend,
         player_gallery,
+        lib_gallery: lib_gallery.clone(),
         osd_layer,
         osd_visible: Rc::new(Cell::new(true)),
         last_osd_activity: Rc::new(Cell::new(Instant::now())),
@@ -1550,6 +1625,8 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         settings_open: false,
         settings_focused: 0,
         transient_msg: None,
+        current_item: None,
+        is_playing: false,
     }));
 
     let window = adw::ApplicationWindow::builder()
@@ -1574,13 +1651,13 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
     stack.set_hexpand(true);
     stack.set_vexpand(true);
 
-    let (player_root, player_ui) = build_player_ui(&state, &stack, lang);
-
     let bd_widget = ArtistBackdrop::default();
     bd_widget.set_hexpand(true);
     bd_widget.set_vexpand(true);
     bd_widget.set_playing(true);
     let gallery = GalleryLoader::new(bd_widget);
+
+    let (player_root, player_ui) = build_player_ui(&state, &stack, lang, &gallery);
 
     let scrim = gtk4::Box::new(Orientation::Vertical, 0);
     scrim.add_css_class("neotv-video-scrim");
@@ -2228,6 +2305,11 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
             win_r.present();
         })
     };
+
+    window.connect_close_request(|_| {
+        neotv_core::now_playing::clear_if_owner();
+        glib::Propagation::Proceed
+    });
 
     window.present();
     reveal_fn

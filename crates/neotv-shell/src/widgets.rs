@@ -1,7 +1,8 @@
 //! Minimalist floating right-side Monthly Calendar & bottom-right Weather widgets for NeoTV Shell.
 //!
-//! Weather uses keyless Open-Meteo + IP geolocation (`ipwho.is`), or manual override in
-//! `~/.config/neotv/weather.conf` (`city=...`, `lat=...`, `lon=...`).
+//! Weather uses keyless Open-Meteo + multi-provider IP geolocation (`ip-api.com`, `ipapi.co`,
+//! `geojs.io`, `ipwho.is`), timezone fallback, or manual override in
+//! `~/.config/neotv/weather.conf` (`city=...`, optional `lat=...`, `lon=...`).
 
 use std::cell::Cell;
 use std::fs;
@@ -20,6 +21,8 @@ use serde_json::Value;
 
 const USER_AGENT: &str = "NeoTV-Shell/0.1 (https://github.com/alkansius/NeoTV)";
 const WEATHER_REFRESH_SECS: u64 = 1200; // 20 minutes
+const WEATHER_RETRY_SECS: u64 = 15;
+const WEATHER_POLL_SECS: u64 = 3;
 
 const MONTHS_UK: &[&str] = &[
     "Січень", "Лютий", "Березень", "Квітень", "Травень", "Червень",
@@ -306,13 +309,21 @@ fn weather_conf_path() -> PathBuf {
     base.join("neotv").join("weather.conf")
 }
 
-fn read_weather_override() -> Option<(f64, f64, String)> {
+enum WeatherOverride {
+    Coords(f64, f64, String),
+    CityOnly(String),
+}
+
+fn read_weather_override() -> Option<WeatherOverride> {
     let text = fs::read_to_string(weather_conf_path()).ok()?;
     let mut lat = None;
     let mut lon = None;
     let mut city = String::new();
     for raw in text.lines() {
         let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         if let Some((k, v)) = line.split_once('=') {
             match k.trim() {
                 "lat" => lat = v.trim().parse::<f64>().ok(),
@@ -322,12 +333,51 @@ fn read_weather_override() -> Option<(f64, f64, String)> {
             }
         }
     }
-    Some((lat?, lon?, city))
+    if let (Some(la), Some(lo)) = (lat, lon) {
+        let name = if city.is_empty() {
+            "Local".to_string()
+        } else {
+            city
+        };
+        return Some(WeatherOverride::Coords(la, lo, name));
+    }
+    if !city.is_empty() {
+        return Some(WeatherOverride::CityOnly(city));
+    }
+    None
 }
 
-fn curl_json(url: &str) -> Option<Value> {
+fn weather_conf_snapshot() -> String {
+    fs::read_to_string(weather_conf_path()).unwrap_or_default()
+}
+
+fn lang_code() -> &'static str {
+    match neotv_core::i18n::current_lang() {
+        Lang::Uk => "uk",
+        Lang::Pl => "pl",
+        Lang::De => "de",
+        Lang::Fr => "fr",
+        Lang::En => "en",
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn curl_json_timeout(url: &str, timeout_secs: u32) -> Option<Value> {
+    let t = timeout_secs.to_string();
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "8", "-A", USER_AGENT, url])
+        .args(["-fsSL", "--max-time", &t, "-A", USER_AGENT, url])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -336,6 +386,119 @@ fn curl_json(url: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&out.stdout).ok()
+}
+
+fn parse_coord(v: Option<&Value>) -> Option<f64> {
+    let val = v?;
+    val.as_f64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|n| n.is_finite())
+}
+
+fn valid_geo(la: f64, lo: f64, city: &str) -> Option<(f64, f64, String)> {
+    let c = city.trim();
+    if c.is_empty() || (la.abs() <= 0.001 && lo.abs() <= 0.001) {
+        return None;
+    }
+    if !(-90.0..=90.0).contains(&la) || !(-180.0..=180.0).contains(&lo) {
+        return None;
+    }
+    Some((la, lo, c.to_string()))
+}
+
+fn geocode_city(city: &str, lang: &str) -> Option<(f64, f64, String)> {
+    let url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language={lang}&format=json",
+        percent_encode(city)
+    );
+    let json = curl_json_timeout(&url, 6)?;
+    let first = json.get("results")?.as_array()?.first()?;
+    let la = parse_coord(first.get("latitude"))?;
+    let lo = parse_coord(first.get("longitude"))?;
+    let name = first
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(city);
+    valid_geo(la, lo, name)
+}
+
+fn detect_ip_location(lang: &str) -> Option<(f64, f64, String)> {
+    // 1. ip-api.com (high ISP-level city accuracy across Europe/Ukraine/Poland)
+    let ip_api_url = format!(
+        "http://ip-api.com/json/?fields=status,city,lat,lon,timezone&lang={lang}"
+    );
+    if let Some(geo) = curl_json_timeout(&ip_api_url, 5)
+        && geo.get("status").and_then(Value::as_str) == Some("success")
+        && let (Some(la), Some(lo), Some(city)) = (
+            parse_coord(geo.get("lat")),
+            parse_coord(geo.get("lon")),
+            geo.get("city").and_then(Value::as_str),
+        )
+        && let Some(res) = valid_geo(la, lo, city)
+    {
+        return Some(res);
+    }
+
+    // 2. ipapi.co
+    if let Some(geo) = curl_json_timeout("https://ipapi.co/json/", 5)
+        && let (Some(la), Some(lo), Some(city)) = (
+            parse_coord(geo.get("latitude")),
+            parse_coord(geo.get("longitude")),
+            geo.get("city").and_then(Value::as_str),
+        )
+        && let Some(res) = valid_geo(la, lo, city)
+    {
+        return Some(res);
+    }
+
+    // 3. geojs.io (coordinates returned as strings)
+    if let Some(geo) = curl_json_timeout("https://get.geojs.io/v1/ip/geo.json", 5)
+        && let (Some(la), Some(lo), Some(city)) = (
+            parse_coord(geo.get("latitude")),
+            parse_coord(geo.get("longitude")),
+            geo.get("city").and_then(Value::as_str),
+        )
+        && let Some(res) = valid_geo(la, lo, city)
+    {
+        return Some(res);
+    }
+
+    // 4. ipwho.is
+    if let Some(geo) = curl_json_timeout("https://ipwho.is/", 5)
+        && geo.get("success").and_then(Value::as_bool).unwrap_or(true)
+        && let (Some(la), Some(lo), Some(city)) = (
+            parse_coord(geo.get("latitude")),
+            parse_coord(geo.get("longitude")),
+            geo.get("city").and_then(Value::as_str),
+        )
+        && let Some(res) = valid_geo(la, lo, city)
+    {
+        return Some(res);
+    }
+
+    None
+}
+
+fn infer_location_from_tz() -> (f64, f64, String) {
+    let tz = fs::read_link("/etc/localtime")
+        .ok()
+        .and_then(|p| p.to_str().map(ToString::to_string))
+        .and_then(|s| s.split("zoneinfo/").nth(1).map(ToString::to_string))
+        .or_else(|| std::env::var("TZ").ok())
+        .unwrap_or_default();
+    match tz.trim() {
+        "Europe/Warsaw" => (52.2297, 21.0122, "Warsaw".to_string()),
+        "Europe/Berlin" => (52.5200, 13.4050, "Berlin".to_string()),
+        "Europe/Paris" => (48.8566, 2.3522, "Paris".to_string()),
+        "Europe/London" => (51.5072, -0.1276, "London".to_string()),
+        "Europe/Prague" => (50.0755, 14.4378, "Prague".to_string()),
+        "Europe/Budapest" => (47.4979, 19.0402, "Budapest".to_string()),
+        "Europe/Bucharest" => (44.4268, 26.1025, "Bucharest".to_string()),
+        "Europe/Stockholm" => (59.3293, 18.0686, "Stockholm".to_string()),
+        "Europe/Helsinki" => (60.1699, 24.9384, "Helsinki".to_string()),
+        "America/New_York" => (40.7128, -74.0060, "New York".to_string()),
+        _ => (50.4501, 30.5234, "Kyiv".to_string()),
+    }
 }
 
 fn wmo_icon_name(code: i64, is_day: bool) -> &'static str {
@@ -364,29 +527,19 @@ fn wmo_icon_name(code: i64, is_day: bool) -> &'static str {
 }
 
 fn fetch_weather() -> Option<WeatherData> {
-    let (lat, lon, city) = if let Some(ov) = read_weather_override() {
-        ov
-    } else if let Some(geo) = curl_json("https://ipwho.is/")
-        && geo.get("success").and_then(Value::as_bool).unwrap_or(true)
-        && let (Some(la), Some(lo)) = (
-            geo.get("latitude").and_then(Value::as_f64),
-            geo.get("longitude").and_then(Value::as_f64),
-        )
-    {
-        let c = geo
-            .get("city")
-            .and_then(Value::as_str)
-            .unwrap_or("Kyiv")
-            .to_string();
-        (la, lo, c)
-    } else {
-        (50.4501, 30.5234, "Kyiv".to_string())
+    let lang = lang_code();
+    let (lat, lon, city) = match read_weather_override() {
+        Some(WeatherOverride::Coords(la, lo, c)) => (la, lo, c),
+        Some(WeatherOverride::CityOnly(c)) => geocode_city(&c, lang)
+            .or_else(|| detect_ip_location(lang))
+            .unwrap_or_else(infer_location_from_tz),
+        None => detect_ip_location(lang).unwrap_or_else(infer_location_from_tz),
     };
 
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,weather_code,is_day&timezone=auto"
     );
-    let data = curl_json(&url)?;
+    let data = curl_json_timeout(&url, 8)?;
     let cur = data.get("current")?;
     let temp = cur.get("temperature_2m")?.as_f64()?.round() as i32;
     let code = cur.get("weather_code").and_then(Value::as_i64).unwrap_or(1);
@@ -403,13 +556,31 @@ pub fn spawn_weather_poller() -> Receiver<WeatherData> {
     let (tx, rx) = mpsc::channel::<WeatherData>();
     thread::Builder::new()
         .name("neotv-weather".into())
-        .spawn(move || loop {
-            if let Some(data) = fetch_weather()
-                && tx.send(data).is_err()
-            {
-                break;
+        .spawn(move || {
+            let mut last_conf = weather_conf_snapshot();
+            let mut next_fetch = std::time::Instant::now();
+            loop {
+                let cur_conf = weather_conf_snapshot();
+                let conf_changed = cur_conf != last_conf;
+                if conf_changed {
+                    last_conf = cur_conf;
+                    next_fetch = std::time::Instant::now();
+                }
+
+                if std::time::Instant::now() >= next_fetch {
+                    if let Some(data) = fetch_weather() {
+                        if tx.send(data).is_err() {
+                            break;
+                        }
+                        next_fetch =
+                            std::time::Instant::now() + Duration::from_secs(WEATHER_REFRESH_SECS);
+                    } else {
+                        next_fetch =
+                            std::time::Instant::now() + Duration::from_secs(WEATHER_RETRY_SECS);
+                    }
+                }
+                thread::sleep(Duration::from_secs(WEATHER_POLL_SECS));
             }
-            thread::sleep(Duration::from_secs(WEATHER_REFRESH_SECS));
         })
         .ok();
     rx

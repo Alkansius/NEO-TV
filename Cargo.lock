@@ -709,6 +709,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "neotv-cast"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "neotv-connect"
 version = "0.1.0"
 dependencies = [
@@ -724,6 +731,7 @@ dependencies = [
  "gtk4",
  "libadwaita",
  "libc",
+ "serde_json",
  "wayland-client",
  "wayland-protocols-wlr",
 ]

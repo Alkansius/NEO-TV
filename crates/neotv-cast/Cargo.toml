@@ -1,0 +1,9 @@
+[package]
+name = "neotv-cast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GNOME Network Displays (MS-MICE / _display._tcp) wireless screen receiver for NeoTV"
+
+[dependencies]
+libc.workspace = true

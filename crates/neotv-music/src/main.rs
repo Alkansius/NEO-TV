@@ -596,6 +596,8 @@ fn sync_now_playing_ui(state: &PlayerState, w: &Widgets) {
         w.np_status_hint.set_visible(false);
     }
 
+    publish_music_now_playing(state);
+    update_backdrop_from_row(state, w);
     update_seek_ui(state, w);
 }
 
@@ -679,7 +681,40 @@ fn highlight_library_row(w: &Widgets, focused: usize, center_scroll: bool) {
     }
 }
 
+fn publish_music_now_playing(state: &PlayerState) {
+    if state.queue_pos.is_some()
+        && !state.paused
+        && let Some(track) = state.current_track()
+    {
+        let np = neotv_core::now_playing::NowPlayingState {
+            kind: "music".to_string(),
+            playing: true,
+            pid: std::process::id(),
+            key: metadata::primary_artist(&track.artist),
+            photo_dirs: metadata::artist_photo_dirs(&track.artist, &state.library.roots),
+            fallback_image: track.backdrop_path.clone().or_else(|| track.cover_path.clone()),
+        };
+        neotv_core::now_playing::write_state(&np);
+    } else {
+        neotv_core::now_playing::clear_if_owner();
+    }
+}
+
 fn update_backdrop_from_row(state: &PlayerState, w: &Widgets) {
+    if neotv_core::now_playing::sync_backdrop_enabled()
+        && state.queue_pos.is_some()
+        && !state.paused
+        && let Some(track) = state.current_track()
+    {
+        w.lib_backdrop.request(
+            track.artist.clone(),
+            Some(track.path.clone()),
+            track.backdrop_path.clone().or_else(|| track.cover_path.clone()),
+            state.library.roots.clone(),
+            0,
+        );
+        return;
+    }
     let req: Option<(String, Option<PathBuf>, Option<PathBuf>)> = match state.rows.get(state.focused_row) {
         Some(RowAction::Group(g)) => {
             let first_track = g.tracks.first().and_then(|&ti| state.library.tracks.get(ti));
@@ -1531,6 +1566,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                 win.minimize();
                 return glib::Propagation::Stop;
             }
+            neotv_core::now_playing::clear_if_owner();
             eng_c.quit();
             glib::Propagation::Proceed
         });
@@ -1930,6 +1966,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                     if playing {
                         w_k.window.minimize();
                     } else {
+                        neotv_core::now_playing::clear_if_owner();
                         fq_k.set(true);
                         eng_k.quit();
                         w_k.window.close();
@@ -2265,6 +2302,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                         reveal_cmd(false, Vec::new());
                     }
                     "quit" => {
+                        neotv_core::now_playing::clear_if_owner();
                         fq_cmd.set(true);
                         eng_cmd.quit();
                         win_cmd.close();

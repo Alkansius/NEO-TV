@@ -21,9 +21,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 const ROTATE_INTERVAL_SECS: u64 = 300; // 5 minutes
-const POLL_INTERVAL_SECS: u64 = 2;
+const PLAYING_ROTATE_INTERVAL_SECS: u64 = 12;
+const POLL_INTERVAL_SECS: u64 = 1;
 const MAX_CACHED_PER_MODE: usize = 20;
 const USER_AGENT: &str = "NeoTV-Shell/0.1 (https://github.com/alkansius/NeoTV)";
+
+pub enum WallpaperUpdate {
+    Path(PathBuf),
+    RestoreStatic,
+}
 
 // Keyless high-res 1920px landscape Unsplash photo IDs (fallback when no API key is configured,
 // since legacy `source.unsplash.com` was discontinued).
@@ -391,8 +397,8 @@ pub fn trigger_next_wallpaper() {
     let _ = fs::write(&path, format!("{}\n", stamp()));
 }
 
-pub fn spawn_wallpaper_rotator() -> Receiver<PathBuf> {
-    let (tx, rx) = mpsc::channel::<PathBuf>();
+pub fn spawn_wallpaper_rotator() -> Receiver<WallpaperUpdate> {
+    let (tx, rx) = mpsc::channel::<WallpaperUpdate>();
     thread::Builder::new()
         .name("neotv-wp-rotator".into())
         .spawn(move || {
@@ -400,6 +406,13 @@ pub fn spawn_wallpaper_rotator() -> Receiver<PathBuf> {
             let mut last_refresh = read_refresh_token();
             let mut cursor: usize = (stamp() as usize) % 16;
             let mut last_switch = Instant::now() - Duration::from_secs(ROTATE_INTERVAL_SECS + 1);
+
+            let mut was_playing_override = false;
+            let mut active_key = String::new();
+            let mut last_photo_count: usize = 0;
+            let mut media_cursor: usize = 0;
+            let mut last_media_switch =
+                Instant::now() - Duration::from_secs(PLAYING_ROTATE_INTERVAL_SECS + 1);
 
             loop {
                 let mode = read_mode();
@@ -409,6 +422,55 @@ pub fn spawn_wallpaper_rotator() -> Receiver<PathBuf> {
                 last_mode = mode;
                 last_refresh = refresh;
 
+                if neotv_core::now_playing::sync_backdrop_enabled()
+                    && let Some(active) = neotv_core::now_playing::read_active()
+                {
+                    let photos = neotv_core::now_playing::collect_photos(&active);
+                    let key_changed = !was_playing_override || active.key != active_key;
+                    let grew_gallery = last_photo_count <= 1 && photos.len() > 1;
+                    let due = photos.len() > 1
+                        && last_media_switch.elapsed()
+                            >= Duration::from_secs(PLAYING_ROTATE_INTERVAL_SECS);
+                    if key_changed {
+                        media_cursor = 0;
+                        active_key = active.key.clone();
+                    }
+                    if !photos.is_empty() && (key_changed || force_next || grew_gallery || due) {
+                        let chosen = photos[media_cursor % photos.len()].clone();
+                        if tx.send(WallpaperUpdate::Path(chosen)).is_err() {
+                            break;
+                        }
+                        media_cursor = media_cursor.wrapping_add(1);
+                        last_media_switch = Instant::now();
+                    }
+                    last_photo_count = photos.len();
+                    was_playing_override = true;
+                    thread::sleep(Duration::from_secs(POLL_INTERVAL_SECS));
+                    continue;
+                }
+
+                if was_playing_override {
+                    was_playing_override = false;
+                    active_key.clear();
+                    last_photo_count = 0;
+                    if mode == WpMode::Static {
+                        if tx.send(WallpaperUpdate::RestoreStatic).is_err() {
+                            break;
+                        }
+                        last_switch = Instant::now();
+                        thread::sleep(Duration::from_secs(POLL_INTERVAL_SECS));
+                        continue;
+                    } else if let Some(path) = next_photo_for_mode(mode, cursor) {
+                        if tx.send(WallpaperUpdate::Path(path)).is_err() {
+                            break;
+                        }
+                        cursor = cursor.wrapping_add(1);
+                        last_switch = Instant::now();
+                        thread::sleep(Duration::from_secs(POLL_INTERVAL_SECS));
+                        continue;
+                    }
+                }
+
                 let chosen_mode = if force_next && mode == WpMode::Static {
                     let mut locals = Vec::new();
                     list_images_recursive(Path::new("/usr/share/backgrounds/neotv"), &mut locals, 2);
@@ -416,7 +478,7 @@ pub fn spawn_wallpaper_rotator() -> Receiver<PathBuf> {
                     if locals.len() > 1 {
                         locals.sort();
                         let next_wp = locals[cursor % locals.len()].clone();
-                        if tx.send(next_wp).is_err() {
+                        if tx.send(WallpaperUpdate::Path(next_wp)).is_err() {
                             break;
                         }
                         cursor = cursor.wrapping_add(1);
@@ -435,7 +497,7 @@ pub fn spawn_wallpaper_rotator() -> Receiver<PathBuf> {
                         || last_switch.elapsed() >= Duration::from_secs(ROTATE_INTERVAL_SECS))
                 {
                     if let Some(path) = next_photo_for_mode(chosen_mode, cursor) {
-                        if tx.send(path).is_err() {
+                        if tx.send(WallpaperUpdate::Path(path)).is_err() {
                             break;
                         }
                     }

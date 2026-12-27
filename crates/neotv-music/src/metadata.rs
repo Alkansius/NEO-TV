@@ -141,6 +141,25 @@ pub fn artist_cache_dir(artist: &str) -> PathBuf {
         .join(sanitize_dir_name(&primary_artist(artist)))
 }
 
+pub fn artist_photo_dirs(artist_raw: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let artist = primary_artist(artist_raw);
+    if !is_usable_name(&artist) {
+        return Vec::new();
+    }
+    let sanitized = sanitize_dir_name(&artist);
+    let mut dirs = Vec::new();
+    for root in roots {
+        dirs.push(
+            root.join(".neotv-meta")
+                .join("music")
+                .join("artists")
+                .join(&sanitized),
+        );
+    }
+    dirs.push(artist_cache_dir(&artist));
+    dirs
+}
+
 pub fn album_cache_dir(artist: &str, album: &str) -> PathBuf {
     let key = format!(
         "{} - {}",

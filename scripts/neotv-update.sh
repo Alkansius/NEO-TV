@@ -127,14 +127,18 @@ load_state
 REMOTE_SHA="$(fetch_repo_sha || true)"
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
-    if [ -z "$REMOTE_SHA" ]; then
-        log "GitHub unreachable (${REPO_SLUG}@${BRANCH}); Alpine updates checked automatically by background OTA."
-        exit 0
+    UPGRADABLE_PKGS=0
+    if [ -x "$APK_BIN" ]; then
+        UPGRADABLE_PKGS="$("$APK_BIN" list --upgradable 2>/dev/null | awk 'NF{c++} END{print c+0}')"
     fi
-    if [ "$REMOTE_SHA" = "$NEOTV_REPO_SHA" ] && [ -n "$NEOTV_REPO_SHA" ]; then
-        log "Up to date (${REPO_SLUG}@${BRANCH} ${REMOTE_SHA})."
-    else
+    if [ -n "$REMOTE_SHA" ] && [ "$REMOTE_SHA" != "$NEOTV_REPO_SHA" ]; then
         log "Update available: ${NEOTV_REPO_SHA:-none} -> ${REMOTE_SHA}"
+    elif [ "$UPGRADABLE_PKGS" -gt 0 ]; then
+        log "Update available: ${UPGRADABLE_PKGS} Alpine package(s)"
+    elif [ -z "$REMOTE_SHA" ]; then
+        log "GitHub unreachable (${REPO_SLUG}@${BRANCH}); Alpine updates checked automatically by background OTA."
+    else
+        log "Up to date (${REPO_SLUG}@${BRANCH} ${REMOTE_SHA})."
     fi
     exit 0
 fi
@@ -180,7 +184,7 @@ if [ "$SKIP_BINS" -eq 0 ]; then
     fi
 
     if [ -n "$BIN_SRC" ]; then
-        for b in neotv-shell neotv-settings neotv-music neotv-video neotv-connect labwc; do
+        for b in neotv-shell neotv-settings neotv-music neotv-video neotv-connect neotv-cast labwc; do
             if [ -f "${BIN_SRC}/${b}" ] && atomic_install_bin "${BIN_SRC}/${b}" "/usr/bin/${b}"; then
                 [ "$b" = "neotv-shell" ] && NEED_RELOAD=1
                 log "Updated binary: ${b}"
@@ -207,6 +211,8 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$REMOTE_SHA" != "$NEOTV_RE
         [ -d "${SRC}/config/epiphany" ] && mkdir -p /etc/neotv/epiphany && cp -af "${SRC}/config/epiphany/." /etc/neotv/epiphany/
         [ -d "${SRC}/config/network" ] && mkdir -p /etc/NetworkManager/conf.d && cp -af "${SRC}/config/network/." /etc/NetworkManager/conf.d/
         [ -d "${SRC}/share/applications" ] && cp -af "${SRC}/share/applications/." /usr/share/applications/
+        [ -f "${SRC}/config/polkit/org.neotv.update.policy" ] && install -m 0644 "${SRC}/config/polkit/org.neotv.update.policy" /usr/share/polkit-1/actions/org.neotv.update.policy
+        [ -f "${SRC}/config/polkit/53-neotv-update.rules" ] && install -m 0644 "${SRC}/config/polkit/53-neotv-update.rules" /etc/polkit-1/rules.d/53-neotv-update.rules
 
         if [ -f "${SRC}/assets/plymouth/neotv/logo.png" ]; then
             new_hash="$(sha256sum "${SRC}/assets/plymouth/neotv/logo.png" | awk '{print $1}')"

@@ -679,6 +679,14 @@ pub fn build_personalization_panel() -> GtkBox {
             Some("Fetch and display the next background image"),
             &next_btn,
         ),
+        make_switch_row(
+            "Playing Media Backdrop",
+            Some("Show only the currently playing artist or video backdrop on the desktop and in media libraries"),
+            neotv_core::now_playing::sync_backdrop_enabled(),
+            |on| {
+                neotv_core::now_playing::set_sync_backdrop_enabled(on);
+            },
+        ),
     ];
     page.append(&make_card(live_rows));
 

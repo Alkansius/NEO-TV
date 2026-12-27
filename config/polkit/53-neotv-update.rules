@@ -1,0 +1,9 @@
+/* Allow the unprivileged local NeoTV user `home` to run /usr/bin/neotv-update without password prompts. */
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.neotv.update.run" &&
+        subject.user === "home" &&
+        subject.local &&
+        subject.active) {
+        return polkit.Result.YES;
+    }
+});

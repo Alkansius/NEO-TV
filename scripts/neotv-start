@@ -71,6 +71,14 @@ if command -v neotv-connect >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x neotv-co
     /usr/bin/neotv-connect >/dev/null 2>&1 &
 fi
 
+# Start GNOME Network Displays (MS-MICE) receiver if enabled in System Settings.
+NET_DISP_FLAG="${XDG_CONFIG_HOME:-${HOME}/.config}/neotv/network-display-enabled"
+if [ -r "$NET_DISP_FLAG" ] && [ "$(tr -d ' \t\r\n' < "$NET_DISP_FLAG" 2>/dev/null)" = "1" ] \
+    && command -v neotv-cast >/dev/null 2>&1 \
+    && ! pgrep -u "$(id -u)" -x neotv-cast >/dev/null 2>&1; then
+    /usr/bin/neotv-cast >/dev/null 2>&1 &
+fi
+
 # Auto-mount external USB/HDD drives for Nautilus, Music, Video, and Shotwell.
 if command -v udiskie >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x udiskie >/dev/null 2>&1; then
     udiskie --no-tray --automount --no-notify >/dev/null 2>&1 &

@@ -149,6 +149,24 @@ fn item_cache_dir(is_music_video: bool, key: &str) -> PathBuf {
     cache_neotv().join("video").join(item_rel_dir(is_music_video, key))
 }
 
+pub fn video_photo_dirs(is_music_video: bool, key: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let rel = item_rel_dir(is_music_video, key);
+    let mut dirs = Vec::new();
+    for root in roots {
+        dirs.push(root.join(".neotv-meta").join("video").join(&rel));
+    }
+    dirs.push(item_cache_dir(is_music_video, key));
+    if is_music_video {
+        dirs.push(
+            cache_neotv()
+                .join("music")
+                .join("artists")
+                .join(sanitize_dir_name(key)),
+        );
+    }
+    dirs
+}
+
 fn mirror_to_writable_root(roots: &[PathBuf], rel: &Path, src_file: &Path) {
     let Some(file_name) = src_file.file_name() else {
         return;

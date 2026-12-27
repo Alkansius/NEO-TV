@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>NeoTV</vendor>
+  <vendor_url>https://github.com/Alkansius/NEO-TV</vendor_url>
+
+  <action id="org.neotv.update.run">
+    <description>Update NeoTV system and Alpine packages</description>
+    <description xml:lang="uk">Оновити систему NeoTV та пакунки Alpine</description>
+    <message>Administrator privileges are required to install NeoTV updates</message>
+    <message xml:lang="uk">Потрібні права адміністратора для встановлення оновлень NeoTV</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/neotv-update</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">false</annotate>
+  </action>
+</policyconfig>

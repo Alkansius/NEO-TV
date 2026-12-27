@@ -2,6 +2,7 @@ pub mod accent;
 pub mod i18n;
 pub mod ipc;
 pub mod menu;
+pub mod now_playing;
 pub mod pins;
 pub mod remote;
 pub mod telemetry;

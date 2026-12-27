@@ -14,7 +14,7 @@ source "${SCRIPT_DIR}/lib/common.sh"
 
 require_root "$@"
 
-for req_bin in neotv-shell neotv-settings neotv-music neotv-video neotv-connect; do
+for req_bin in neotv-shell neotv-settings neotv-music neotv-video neotv-connect neotv-cast; do
     [ -x "${PROJECT_DIR}/build/bin/${req_bin}" ] || die \
         "Missing built NeoTV binary: ${PROJECT_DIR}/build/bin/${req_bin}. Build first with ./scripts/build-shell.sh --release"
 done
@@ -106,7 +106,10 @@ chroot_exec apk add --no-cache \
     glycin-heif \
     glycin-jxl \
     ffmpegthumbnailer \
-    bubblewrap
+    bubblewrap \
+    avahi \
+    avahi-openrc \
+    avahi-tools
 
 # Keep only the 5 NeoTV-supported locales to keep the ISO compact.
 if [ -d "${ROOTFS}/usr/share/locale" ]; then
@@ -145,7 +148,7 @@ mkdir -p \
     "${ROOTFS}/etc/init.d" \
     "${ROOTFS}/etc/conf.d"
 
-for bin in neotv-shell neotv-settings neotv-music neotv-video neotv-connect; do
+for bin in neotv-shell neotv-settings neotv-music neotv-video neotv-connect neotv-cast; do
     install -m 0755 "${PROJECT_DIR}/build/bin/${bin}" "${ROOTFS}/usr/bin/${bin}"
 done
 
@@ -226,6 +229,8 @@ install -m 0755 "${INSTALLER_SRC}/neotv-install-backend" "${ROOTFS}/usr/libexec/
 install -m 0755 "${INSTALLER_SRC}/neotv-installer-session" "${ROOTFS}/usr/libexec/neotv-installer-session"
 install -m 0644 "${INSTALLER_SRC}/org.neotv.installer.policy" "${ROOTFS}/usr/share/polkit-1/actions/org.neotv.installer.policy"
 install -m 0644 "${INSTALLER_SRC}/52-neotv-installer.rules" "${ROOTFS}/etc/polkit-1/rules.d/52-neotv-installer.rules"
+install -m 0644 "${PROJECT_DIR}/config/polkit/org.neotv.update.policy" "${ROOTFS}/usr/share/polkit-1/actions/org.neotv.update.policy"
+install -m 0644 "${PROJECT_DIR}/config/polkit/53-neotv-update.rules" "${ROOTFS}/etc/polkit-1/rules.d/53-neotv-update.rules"
 
 # On USB boot, greetd launches ONLY neotv-installer-session.
 # During installation, neotv-install-backend rewrites this to /usr/libexec/neotv-start.
@@ -256,6 +261,7 @@ del_rc_service greetd
 del_rc_service gdm
 del_rc_service seatd
 
+add_rc_service avahi-daemon default
 add_rc_service openrc-settingsd default
 add_rc_service neotv-hdd-automount default
 add_rc_service neotv-greeter default

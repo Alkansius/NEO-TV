@@ -1529,6 +1529,7 @@ fn build_ui(app: &adw::Application) {
     }
 
     // Watch wallpaper changes from NeoTV Settings.
+    let bg_settings_wp = bg_settings.clone();
     if let Some(gs) = bg_settings {
         let pics_c = pictures.clone();
         let gs_c = gs.clone();
@@ -1546,18 +1547,29 @@ fn build_ui(app: &adw::Application) {
         std::mem::forget(gs);
     }
 
-    // Dynamic 5-minute screensaver / wallpaper rotator (Unsplash, Movies, Music Artists).
+    // Dynamic wallpaper / screensaver rotator + active playing-media backdrop override.
     {
         let wp_rx = wallpaper_rotator::spawn_wallpaper_rotator();
         let pics_rot = pictures.clone();
-        glib::timeout_add_local(Duration::from_millis(500), move || {
+        glib::timeout_add_local(Duration::from_millis(400), move || {
             let mut latest = None;
-            while let Ok(p) = wp_rx.try_recv() {
-                latest = Some(p);
+            while let Ok(upd) = wp_rx.try_recv() {
+                latest = Some(upd);
             }
-            if let Some(path) = latest {
-                for pic in pics_rot.borrow().iter() {
-                    pic.set_filename(Some(&path));
+            if let Some(upd) = latest {
+                match upd {
+                    wallpaper_rotator::WallpaperUpdate::Path(path) => {
+                        for pic in pics_rot.borrow().iter() {
+                            pic.set_filename(Some(&path));
+                        }
+                    }
+                    wallpaper_rotator::WallpaperUpdate::RestoreStatic => {
+                        if let Some(wp) = resolve_wallpaper(bg_settings_wp.as_ref()) {
+                            for pic in pics_rot.borrow().iter() {
+                                pic.set_filename(Some(&wp));
+                            }
+                        }
+                    }
                 }
             }
             glib::ControlFlow::Continue
