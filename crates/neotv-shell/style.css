@@ -161,6 +161,74 @@ button.neotv-power-item.is-danger.is-focused {
     -gtk-icon-style: symbolic;
 }
 
+/* Centered shutdown confirmation dialog */
+.neotv-confirm-backdrop {
+    background-color: rgba(4, 7, 12, 0.64);
+}
+
+.neotv-confirm-card {
+    min-width: 480px;
+    padding: 34px 40px 32px 40px;
+    border-radius: 22px;
+    background-color: rgba(14, 19, 27, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+}
+
+.neotv-confirm-icon {
+    color: #f87171;
+    -gtk-icon-style: symbolic;
+}
+
+.neotv-confirm-title {
+    font-size: 28px;
+    font-weight: 600;
+    color: #f8fafc;
+    letter-spacing: -0.01em;
+}
+
+.neotv-confirm-sub {
+    font-size: 16px;
+    color: rgba(203, 213, 225, 0.85);
+}
+
+button.neotv-confirm-btn {
+    min-width: 190px;
+    min-height: 62px;
+    padding: 12px 28px;
+    border-radius: 14px;
+    background-color: rgba(255, 255, 255, 0.08);
+    background-image: none;
+    border: 2px solid rgba(255, 255, 255, 0.12);
+    box-shadow: none;
+    color: #f8fafc;
+    font-size: 20px;
+    font-weight: 600;
+    transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease, color 140ms ease;
+}
+
+button.neotv-confirm-btn:hover,
+button.neotv-confirm-btn.is-focused {
+    background-color: @eon_accent_muted;
+    border-color: @eon_accent_bright;
+    box-shadow: 0 0 22px @eon_accent_muted;
+    color: #ffffff;
+}
+
+button.neotv-confirm-btn.is-danger {
+    background-color: rgba(185, 28, 28, 0.24);
+    border-color: rgba(248, 113, 113, 0.28);
+    color: #fecaca;
+}
+
+button.neotv-confirm-btn.is-danger:hover,
+button.neotv-confirm-btn.is-danger.is-focused {
+    background-color: rgba(220, 38, 38, 0.72);
+    border-color: #f87171;
+    box-shadow: 0 0 26px rgba(239, 68, 68, 0.48);
+    color: #ffffff;
+}
+
 /* Thematic dark-glass context menu anchored beside the dock */
 .neotv-ctx-wrap {
     background-color: transparent;

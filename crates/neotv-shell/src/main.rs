@@ -1184,6 +1184,7 @@ fn build_launcher_ui(
     root_overlay.add_overlay(&status_box);
     root_overlay.add_overlay(calendar.widget());
     root_overlay.add_overlay(weather.widget());
+    root_overlay.add_overlay(power_menu.confirm_widget());
 
     let root = gtk4::Box::new(Orientation::Vertical, 0);
     root.set_hexpand(true);
@@ -1280,6 +1281,35 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
     ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let ui_c = ui.clone();
     ctrl.connect_key_pressed(move |_, key, _, _| {
+        if ui_c.power_menu.is_confirm_open() {
+            match key {
+                Key::Left | Key::KP_Left | Key::h => {
+                    ui_c.power_menu.set_confirm_choice(false);
+                    return glib::Propagation::Stop;
+                }
+                Key::Right | Key::KP_Right | Key::l => {
+                    ui_c.power_menu.set_confirm_choice(true);
+                    return glib::Propagation::Stop;
+                }
+                Key::Tab | Key::ISO_Left_Tab => {
+                    ui_c.power_menu.toggle_confirm_choice();
+                    return glib::Propagation::Stop;
+                }
+                Key::Return | Key::KP_Enter | Key::Select | Key::space => {
+                    ui_c.power_menu.activate_confirm();
+                    return glib::Propagation::Stop;
+                }
+                Key::Escape | Key::BackSpace | Key::Back | Key::Menu => {
+                    ui_c.power_menu.close_confirm();
+                    return glib::Propagation::Stop;
+                }
+                Key::Up | Key::KP_Up | Key::Down | Key::KP_Down => {
+                    return glib::Propagation::Stop;
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+        }
+
         if ui_c.power_menu.is_revealed() {
             match key {
                 Key::Up | Key::KP_Up | Key::k => {
