@@ -406,3 +406,39 @@ switch {
 switch:checked {
     background-color: @eon_accent;
 }
+
+/* High-visibility TV-remote focus highlight inside detail panels */
+.eon-row.is-row-focused {
+    background-color: rgba(75, 195, 242, 0.10);
+    border-radius: 10px;
+}
+
+button.eon-btn.is-remote-focused,
+button.eon-btn-primary.is-remote-focused,
+button.eon-btn-danger.is-remote-focused,
+button.eon-seg-btn.is-remote-focused,
+button.eon-swatch.is-remote-focused,
+button.eon-wp-card.is-remote-focused,
+button.eon-icon-card.is-remote-focused,
+button.eon-monitor-box.is-remote-focused,
+switch.is-remote-focused,
+checkbutton.is-remote-focused,
+entry.is-remote-focused,
+passwordentry.is-remote-focused,
+dropdown.is-remote-focused > button {
+    outline: 2px solid #4bc3f2;
+    outline-offset: 2px;
+    box-shadow: 0 0 16px rgba(75, 195, 242, 0.40);
+}
+
+scale.is-remote-focused trough {
+    background-color: rgba(75, 195, 242, 0.34);
+    min-height: 7px;
+}
+
+scale.is-remote-focused slider {
+    min-width: 20px;
+    min-height: 20px;
+    border-color: #67e8f9;
+    box-shadow: 0 0 16px rgba(75, 195, 242, 0.72);
+}

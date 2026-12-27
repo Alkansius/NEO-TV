@@ -144,13 +144,20 @@ button.neotv-v-pop-item {
     font-size: 15px;
 }
 
-button.neotv-v-pop-item:hover {
-    background-color: rgba(75, 195, 242, 0.22);
+button.neotv-v-pop-item:hover,
+button.neotv-v-pop-item.is-focused {
+    background-color: rgba(75, 195, 242, 0.28);
+    outline: 1.5px solid #4bc3f2;
 }
 
 entry.neotv-url-entry {
     margin-top: 4px;
     border-radius: 8px;
+}
+
+entry.neotv-url-entry.is-focused {
+    outline: 2px solid #4bc3f2;
+    box-shadow: 0 0 12px rgba(75, 195, 242, 0.45);
 }
 
 /* ============================================================================

@@ -123,6 +123,7 @@ struct PlayerState {
     rows: Vec<RowAction>,
     focused_row: usize,
     np_focus: usize,
+    last_np_btn: usize,
     queue_focus: usize,
 
     queue: Vec<usize>,
@@ -644,6 +645,7 @@ fn rebuild_queue_list(state: &PlayerState, w: &Widgets, state_rc: &Rc<RefCell<Pl
         let row = ListBoxRow::new();
         row.set_child(Some(&box_row));
         row.add_css_class("neotv-list-row");
+        row.set_can_focus(false);
 
         let click = gtk4::GestureClick::new();
         let st_c = state_rc.clone();
@@ -1110,6 +1112,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         "Choisir le dossier musical...",
     ));
     pick_folder_btn.add_css_class("neotv-pop-item");
+    pick_folder_btn.set_can_focus(false);
     let rescan_btn = Button::with_label(pick(
         lang,
         "Rescan Library",
@@ -1119,6 +1122,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         "Actualiser la bibliothèque",
     ));
     rescan_btn.add_css_class("neotv-pop-item");
+    rescan_btn.set_can_focus(false);
     let fetch_meta_btn = Button::with_label(pick(
         lang,
         "Fetch Tags & Covers (MusicBrainz / Last.fm)",
@@ -1128,17 +1132,42 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         "Récupérer tags et pochettes (MusicBrainz / Last.fm)",
     ));
     fetch_meta_btn.add_css_class("neotv-pop-item");
+    fetch_meta_btn.set_can_focus(false);
     menu_box.append(&pick_folder_btn);
     menu_box.append(&rescan_btn);
     menu_box.append(&fetch_meta_btn);
+
+    let pop_focus = Rc::new(Cell::new(0usize));
+    let pop_buttons = Rc::new([
+        pick_folder_btn.clone(),
+        rescan_btn.clone(),
+        fetch_meta_btn.clone(),
+    ]);
+    let apply_pop_focus = |btns: &[Button; 3], focused: usize| {
+        for (i, b) in btns.iter().enumerate() {
+            if i == focused {
+                b.add_css_class("is-focused");
+            } else {
+                b.remove_css_class("is-focused");
+            }
+        }
+    };
 
     let menu_pop = Popover::new();
     menu_pop.set_parent(&menu_btn);
     menu_pop.set_child(Some(&menu_box));
     menu_pop.add_css_class("neotv-popover");
 
-    let pop_c = menu_pop.clone();
-    menu_btn.connect_clicked(move |_| pop_c.popup());
+    {
+        let pop_c = menu_pop.clone();
+        let pf_c = pop_focus.clone();
+        let pb_c = pop_buttons.clone();
+        menu_btn.connect_clicked(move |_| {
+            pf_c.set(0);
+            apply_pop_focus(&pb_c, 0);
+            pop_c.popup();
+        });
+    }
 
     let title_lbl = Label::new(Some(pick(lang, "Music", "Музика", "Muzyka", "Musik", "Musique")));
     title_lbl.add_css_class("neotv-music-title");
@@ -1491,6 +1520,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         rows: Vec::new(),
         focused_row: 0,
         np_focus: 2,
+        last_np_btn: 2,
         queue_focus: 0,
         queue: Vec::new(),
         queue_pos: None,
@@ -1893,12 +1923,46 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
     let eng_k = engine.clone();
     let poke_k = poke_idle.clone();
     let fq_k = force_quit.clone();
+    let menu_pop_k = menu_pop.clone();
+    let pop_focus_k = pop_focus.clone();
+    let pop_btns_k = pop_buttons.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
         let on_np = w_k.stack.visible_child_name().as_deref() == Some("now-playing");
         if on_np {
             poke_k();
         }
+        if menu_pop_k.is_visible() {
+            match key {
+                Key::Up | Key::KP_Up | Key::k => {
+                    let next = (pop_focus_k.get() + 3 - 1) % 3;
+                    pop_focus_k.set(next);
+                    apply_pop_focus(&pop_btns_k, next);
+                    return glib::Propagation::Stop;
+                }
+                Key::Down | Key::KP_Down | Key::j => {
+                    let next = (pop_focus_k.get() + 1) % 3;
+                    pop_focus_k.set(next);
+                    apply_pop_focus(&pop_btns_k, next);
+                    return glib::Propagation::Stop;
+                }
+                Key::Return | Key::KP_Enter | Key::Select | Key::space => {
+                    pop_btns_k[pop_focus_k.get().min(2)].emit_clicked();
+                    return glib::Propagation::Stop;
+                }
+                Key::Escape | Key::Back | Key::BackSpace | Key::Menu | Key::Left | Key::KP_Left => {
+                    menu_pop_k.popdown();
+                    return glib::Propagation::Stop;
+                }
+                _ => return glib::Propagation::Stop,
+            }
+        }
         match key {
+            Key::Menu | Key::m if !on_np => {
+                pop_focus_k.set(0);
+                apply_pop_focus(&pop_btns_k, 0);
+                menu_pop_k.popup();
+                glib::Propagation::Stop
+            }
             Key::space | Key::AudioPlay | Key::AudioPause => {
                 toggle_play_pause(&st_k, &w_k, &eng_k);
                 glib::Propagation::Stop
@@ -1984,7 +2048,11 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                             eng_k.seek_rel(-10.0);
                         } else {
                             let next = (focus as i32 - 1).rem_euclid(6) as usize;
-                            st_k.borrow_mut().np_focus = next;
+                            {
+                                let mut st = st_k.borrow_mut();
+                                st.np_focus = next;
+                                st.last_np_btn = next;
+                            }
                             apply_np_focus(&w_k, next);
                         }
                     }
@@ -2020,7 +2088,11 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                             eng_k.seek_rel(10.0);
                         } else {
                             let next = (focus + 1) % 6;
-                            st_k.borrow_mut().np_focus = next;
+                            {
+                                let mut st = st_k.borrow_mut();
+                                st.np_focus = next;
+                                st.last_np_btn = next;
+                            }
                             apply_np_focus(&w_k, next);
                         }
                     }
@@ -2062,8 +2134,19 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                         };
                         highlight_queue_row(&w_k, qf, true);
                     } else {
-                        st_k.borrow_mut().np_focus = 6;
-                        apply_np_focus(&w_k, 6);
+                        let next = {
+                            let mut st = st_k.borrow_mut();
+                            if st.np_focus == 6 {
+                                st.np_focus = st.last_np_btn.min(5);
+                            } else {
+                                if st.np_focus < 6 {
+                                    st.last_np_btn = st.np_focus;
+                                }
+                                st.np_focus = 6;
+                            }
+                            st.np_focus
+                        };
+                        apply_np_focus(&w_k, next);
                     }
                 } else {
                     let next_idx = {
@@ -2091,9 +2174,20 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                             st.queue_focus
                         };
                         highlight_queue_row(&w_k, qf, true);
-                    } else if st_k.borrow().np_focus == 6 {
-                        st_k.borrow_mut().np_focus = 2;
-                        apply_np_focus(&w_k, 2);
+                    } else {
+                        let next = {
+                            let mut st = st_k.borrow_mut();
+                            if st.np_focus == 6 {
+                                st.np_focus = st.last_np_btn.min(5);
+                            } else {
+                                if st.np_focus < 6 {
+                                    st.last_np_btn = st.np_focus;
+                                }
+                                st.np_focus = 6;
+                            }
+                            st.np_focus
+                        };
+                        apply_np_focus(&w_k, next);
                     }
                 } else {
                     let next_idx = {
@@ -2107,6 +2201,33 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                     highlight_library_row(&w_k, next_idx, true);
                     update_backdrop_from_row(&st_k.borrow(), &w_k);
                 }
+                glib::Propagation::Stop
+            }
+            Key::Page_Up | Key::ChannelUp if !on_np => {
+                let next_idx = {
+                    let mut st = st_k.borrow_mut();
+                    let len = st.rows.len();
+                    if len > 0 {
+                        let step = 6.min(len);
+                        st.focused_row = (st.focused_row + len - step) % len;
+                    }
+                    st.focused_row
+                };
+                highlight_library_row(&w_k, next_idx, true);
+                update_backdrop_from_row(&st_k.borrow(), &w_k);
+                glib::Propagation::Stop
+            }
+            Key::Page_Down | Key::ChannelDown if !on_np => {
+                let next_idx = {
+                    let mut st = st_k.borrow_mut();
+                    let len = st.rows.len();
+                    if len > 0 {
+                        st.focused_row = (st.focused_row + 6) % len;
+                    }
+                    st.focused_row
+                };
+                highlight_library_row(&w_k, next_idx, true);
+                update_backdrop_from_row(&st_k.borrow(), &w_k);
                 glib::Propagation::Stop
             }
             Key::Return | Key::KP_Enter | Key::Select => {

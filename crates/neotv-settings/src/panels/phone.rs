@@ -1,6 +1,7 @@
 //! My Phone panel — EON Connect synchronization & playback remote for Sailfish OS smartphones.
 //! Lives inside Settings only (no separate dialer icon on the NeoTV launcher dock).
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -13,10 +14,14 @@ use serde_json::Value;
 use crate::i18n::tr;
 use super::{make_card, make_group_title, make_page_container, make_row_with_widget, make_switch_row};
 
-fn read_connect_snapshot() -> Option<Value> {
+fn read_connect_raw() -> Option<String> {
     let rt = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     let path = PathBuf::from(rt).join("eon-connect-state.json");
-    let raw = fs::read_to_string(path).ok()?;
+    fs::read_to_string(path).ok()
+}
+
+fn read_connect_snapshot() -> Option<Value> {
+    let raw = read_connect_raw()?;
     serde_json::from_str(&raw).ok()
 }
 
@@ -87,11 +92,18 @@ pub fn build_myphone_panel() -> GtkBox {
 
     let devices_ref = devices_container.clone();
     let status_ref = status_lbl.clone();
-    let render_devices: Rc<dyn Fn()> = Rc::new(move || {
+    let last_raw: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let last_raw_c = Rc::clone(&last_raw);
+    let render_devices: Rc<dyn Fn(bool)> = Rc::new(move |force: bool| {
+        let raw_opt = read_connect_raw();
+        if !force && *last_raw_c.borrow() == raw_opt {
+            return;
+        }
+        *last_raw_c.borrow_mut() = raw_opt.clone();
         while let Some(c) = devices_ref.first_child() {
             devices_ref.remove(&c);
         }
-        let Some(snap) = read_connect_snapshot() else {
+        let Some(snap) = raw_opt.as_deref().and_then(|r| serde_json::from_str::<Value>(r).ok()) else {
             let empty = Label::new(Some(
                 "neotv-connect daemon is starting...",
             ));
@@ -254,7 +266,7 @@ pub fn build_myphone_panel() -> GtkBox {
             send_connect_ipc("scan");
             st_scan.set_text("Broadcasted LAN discovery beacon on UDP 17170...");
             let r = Rc::clone(&render_scan);
-            glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || r());
+            glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || r(true));
         });
     }
 
@@ -268,12 +280,18 @@ pub fn build_myphone_panel() -> GtkBox {
                 send_connect_ipc(&format!("connect_ip:{ip}:17171"));
                 st_ip.set_text(&format!("Connecting to {ip}:17171..."));
                 let r = Rc::clone(&render_ip);
-                glib::timeout_add_local_once(std::time::Duration::from_millis(900), move || r());
+                glib::timeout_add_local_once(std::time::Duration::from_millis(900), move || r(true));
             }
         });
     }
+    {
+        let btn_act = ip_btn.clone();
+        ip_entry.connect_activate(move |_| {
+            btn_act.emit_clicked();
+        });
+    }
 
-    render_devices();
+    render_devices(true);
 
     let page_weak = page.downgrade();
     let render_poll = Rc::clone(&render_devices);
@@ -282,7 +300,7 @@ pub fn build_myphone_panel() -> GtkBox {
             return glib::ControlFlow::Break;
         };
         if p.is_mapped() {
-            render_poll();
+            render_poll(false);
         }
         glib::ControlFlow::Continue
     });

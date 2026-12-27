@@ -247,12 +247,17 @@ fn sync_desktop_remote_focus(ui: &LauncherUi, has_visible_app: bool) {
     ui.desktop_focused.set(want_desktop);
     if gtk4_layer_shell::is_supported() {
         if has_visible_app {
+            ui.power_menu.close();
+            ui.context_menu.close();
             ui.shell_win.set_layer(Layer::Background);
             ui.shell_win.set_keyboard_mode(KeyboardMode::None);
         } else {
             ui.shell_win.set_layer(Layer::Top);
             ui.shell_win.set_keyboard_mode(KeyboardMode::Exclusive);
         }
+    } else if has_visible_app {
+        ui.power_menu.close();
+        ui.context_menu.close();
     }
 }
 
@@ -1270,6 +1275,7 @@ fn build_launcher_ui(
 
 fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
     let ctrl = EventControllerKey::new();
+    ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let ui_c = ui.clone();
     ctrl.connect_key_pressed(move |_, key, _, _| {
         if ui_c.power_menu.is_revealed() {
@@ -1286,7 +1292,7 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
                     ui_c.power_menu.activate_focused();
                     return glib::Propagation::Stop;
                 }
-                Key::Left | Key::KP_Left | Key::Escape | Key::BackSpace | Key::Back => {
+                Key::Left | Key::KP_Left | Key::Escape | Key::BackSpace | Key::Back | Key::Menu => {
                     ui_c.power_menu.close();
                     return glib::Propagation::Stop;
                 }
@@ -1308,7 +1314,7 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
                     ui_c.context_menu.activate_focused();
                     return glib::Propagation::Stop;
                 }
-                Key::Left | Key::KP_Left | Key::Escape | Key::BackSpace | Key::Back => {
+                Key::Left | Key::KP_Left | Key::Escape | Key::BackSpace | Key::Back | Key::Menu => {
                     ui_c.context_menu.close();
                     return glib::Propagation::Stop;
                 }

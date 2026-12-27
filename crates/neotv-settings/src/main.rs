@@ -1,6 +1,7 @@
 //! NeoTV Settings — Unified 11-tile translucent TV-remote settings grid.
 
 mod i18n;
+mod nav;
 mod panels;
 
 use std::cell::{Cell, RefCell};
@@ -151,6 +152,33 @@ fn apply_tile_focus(tiles: &[Button], visible: &[usize], focused_pos: usize) {
     }
 }
 
+fn scroll_tile_into_view(scroll: &ScrolledWindow, tiles: &[Button], visible: &[usize], focused_pos: usize) {
+    let Some(&idx) = visible.get(focused_pos) else {
+        return;
+    };
+    let Some(btn) = tiles.get(idx) else {
+        return;
+    };
+    let adj = scroll.vadjustment();
+    let page = adj.page_size();
+    if page <= 0.0 {
+        return;
+    }
+    let Some(child) = scroll.child() else {
+        return;
+    };
+    let Some(rect) = btn.compute_bounds(&child) else {
+        return;
+    };
+    let y0 = rect.y() as f64;
+    let y1 = (rect.y() + rect.height()) as f64;
+    let max_v = (adj.upper() - page).max(0.0);
+    if y0 < adj.value() + 24.0 || y1 > adj.value() + page - 24.0 {
+        let center = (y0 + y1) * 0.5;
+        adj.set_value((center - page * 0.5).clamp(0.0, max_v));
+    }
+}
+
 fn rebuild_grid(
     grid: &Grid,
     tiles: &[Button],
@@ -239,13 +267,28 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
         .build();
     detail_scroll.add_css_class("eon-settings-scroll");
 
+    let detail_nav = nav::DetailNav::new();
+    {
+        let stack_f = stack.clone();
+        let slot_f = detail_slot.clone();
+        let nav_f = detail_nav.clone();
+        window.connect_focus_widget_notify(move |win| {
+            if stack_f.visible_child_name().as_deref() == Some("detail") {
+                nav_f.sync_from_window(win, slot_f.upcast_ref());
+            }
+        });
+    }
+
     let open_panel: Rc<dyn Fn(PanelSpec)> = {
         let stack = stack.clone();
         let detail_slot = detail_slot.clone();
+        let detail_scroll = detail_scroll.clone();
+        let nav_open = detail_nav.clone();
         let back_btn = back_btn.clone();
         let header_title = header_title.clone();
         let search_entry = search_entry.clone();
         Rc::new(move |spec: PanelSpec| {
+            nav_open.clear_highlight();
             while let Some(child) = detail_slot.first_child() {
                 detail_slot.remove(&child);
             }
@@ -259,7 +302,15 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
             header_title.set_text(tr(spec.title));
             back_btn.set_visible(true);
             search_entry.set_visible(false);
+            detail_scroll.vadjustment().set_value(0.0);
             stack.set_visible_child_name("detail");
+
+            let nav_idle = nav_open.clone();
+            let slot_idle = detail_slot.clone();
+            let scroll_idle = detail_scroll.clone();
+            glib::idle_add_local_once(move || {
+                nav_idle.focus_first(slot_idle.upcast_ref(), &scroll_idle);
+            });
         })
     };
 
@@ -358,12 +409,18 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
         let tiles_c = Rc::clone(&tiles_vec);
         let vis_c = Rc::clone(&visible_indices);
         let foc_c = Rc::clone(&focused_pos);
+        let nav_h = detail_nav.clone();
+        let win_home = window.clone();
+        let home_scroll_h = home_scroll.clone();
         Rc::new(move || {
+            nav_h.clear_highlight();
+            gtk4::prelude::GtkWindowExt::set_focus(&win_home, None::<&gtk4::Widget>);
             header_title.set_text(tr("Settings"));
             back_btn.set_visible(false);
             search_entry.set_visible(true);
             stack.set_visible_child_name("home");
             apply_tile_focus(&tiles_c.borrow(), &vis_c.borrow(), foc_c.get());
+            scroll_tile_into_view(&home_scroll_h, &tiles_c.borrow(), &vis_c.borrow(), foc_c.get());
         })
     };
 
@@ -382,13 +439,17 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
         let foc_k = Rc::clone(&focused_pos);
         let tiles_k = Rc::clone(&tiles_vec);
         let win_k = window.clone();
+        let nav_k = detail_nav.clone();
+        let detail_slot_k = detail_slot.clone();
+        let detail_scroll_k = detail_scroll.clone();
+        let home_scroll_k = home_scroll.clone();
 
         keys.connect_key_pressed(move |_, key, _, mods| {
             let in_detail = stack_k.visible_child_name().as_deref() == Some("detail");
 
             if search_k.has_focus() {
                 match key {
-                    Key::Escape => {
+                    Key::Escape | Key::Back => {
                         if !search_k.text().is_empty() {
                             search_k.set_text("");
                         }
@@ -404,41 +465,41 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
             }
 
             if in_detail {
-                let text_focused = gtk4::prelude::GtkWindowExt::focus(&win_k).is_some_and(|w| {
-                    w.downcast_ref::<Entry>().is_some()
-                        || w.downcast_ref::<gtk4::PasswordEntry>().is_some()
-                        || w.downcast_ref::<gtk4::Editable>().is_some()
-                });
-                let go_back = key == Key::Escape
-                    || key == Key::Back
-                    || (key == Key::BackSpace && !text_focused)
-                    || (key == Key::Left && mods.contains(gtk4::gdk::ModifierType::ALT_MASK));
-                if go_back {
-                    go_home_k();
-                    return glib::Propagation::Stop;
-                }
-                return glib::Propagation::Proceed;
+                return nav_k.handle_detail_key(
+                    &win_k,
+                    detail_slot_k.upcast_ref(),
+                    &detail_scroll_k,
+                    key,
+                    mods,
+                    &*go_home_k,
+                );
             }
 
-            // Home unified 11-tile grid navigation
+            // Home unified tile grid navigation
             let len = vis_k.borrow().len();
-            if len == 0 && !matches!(key, Key::Escape | Key::Back | Key::BackSpace) {
+            if len == 0 && !matches!(key, Key::Escape | Key::Back | Key::BackSpace | Key::slash | Key::Search) {
                 return glib::Propagation::Proceed;
             }
             let cur = foc_k.get().min(len.saturating_sub(1));
             let cols = GRID_COLUMNS as usize;
 
             match key {
+                Key::slash | Key::Search => {
+                    search_k.grab_focus();
+                    glib::Propagation::Stop
+                }
                 Key::Left | Key::KP_Left => {
                     let next = (cur + len - 1) % len;
                     foc_k.set(next);
                     apply_tile_focus(&tiles_k.borrow(), &vis_k.borrow(), next);
+                    scroll_tile_into_view(&home_scroll_k, &tiles_k.borrow(), &vis_k.borrow(), next);
                     glib::Propagation::Stop
                 }
                 Key::Right | Key::KP_Right => {
                     let next = (cur + 1) % len;
                     foc_k.set(next);
                     apply_tile_focus(&tiles_k.borrow(), &vis_k.borrow(), next);
+                    scroll_tile_into_view(&home_scroll_k, &tiles_k.borrow(), &vis_k.borrow(), next);
                     glib::Propagation::Stop
                 }
                 Key::Up | Key::KP_Up => {
@@ -452,6 +513,7 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
                     };
                     foc_k.set(next);
                     apply_tile_focus(&tiles_k.borrow(), &vis_k.borrow(), next);
+                    scroll_tile_into_view(&home_scroll_k, &tiles_k.borrow(), &vis_k.borrow(), next);
                     glib::Propagation::Stop
                 }
                 Key::Down | Key::KP_Down => {
@@ -462,6 +524,7 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
                     };
                     foc_k.set(next);
                     apply_tile_focus(&tiles_k.borrow(), &vis_k.borrow(), next);
+                    scroll_tile_into_view(&home_scroll_k, &tiles_k.borrow(), &vis_k.borrow(), next);
                     glib::Propagation::Stop
                 }
                 Key::Return | Key::KP_Enter | Key::Select | Key::space => {
@@ -527,13 +590,22 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
 
     window.set_content(Some(&root));
 
-    if let Some(arg) = initial_panel
+    let opened_initial = if let Some(arg) = initial_panel
         && let Some(spec) = find_panel_spec(&arg)
     {
         open_panel(spec);
-    }
+        true
+    } else {
+        false
+    };
 
     window.present();
+    if !opened_initial {
+        let win_unfocus = window.clone();
+        glib::idle_add_local_once(move || {
+            gtk4::prelude::GtkWindowExt::set_focus(&win_unfocus, None::<&gtk4::Widget>);
+        });
+    }
     open_panel
 }
 

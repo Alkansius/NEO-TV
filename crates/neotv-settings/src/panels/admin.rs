@@ -351,6 +351,12 @@ pub fn build_datetime_panel() -> GtkBox {
         });
     }
 
+    {
+        let save_act = save_city_btn.clone();
+        city_entry.connect_activate(move |_| {
+            save_act.emit_clicked();
+        });
+    }
     let wx_ctrl = GtkBox::new(Orientation::Horizontal, 8);
     wx_ctrl.append(&city_entry);
     wx_ctrl.append(&save_city_btn);

@@ -394,6 +394,8 @@ button.neotv-pop-item {
     font-size: 15px;
 }
 
-button.neotv-pop-item:hover {
-    background-color: rgba(75, 195, 242, 0.22);
+button.neotv-pop-item:hover,
+button.neotv-pop-item.is-focused {
+    background-color: rgba(75, 195, 242, 0.28);
+    outline: 1.5px solid #4bc3f2;
 }

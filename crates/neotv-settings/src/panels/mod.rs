@@ -147,7 +147,7 @@ pub fn make_info_row(title: &str, value: &str) -> GtkBox {
     let val = Label::new(Some(value));
     val.add_css_class("eon-row-sub");
     val.set_halign(Align::End);
-    val.set_selectable(true);
+    val.set_can_focus(false);
     make_row_with_widget(title, None, &val)
 }
 

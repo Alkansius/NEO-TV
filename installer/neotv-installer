@@ -249,6 +249,15 @@ button.neotv-secondary-btn {
     background-color: transparent;
     color: #cbd5e1;
 }
+.is-remote-focused,
+button.neotv-primary-btn:focus-visible,
+button.neotv-danger-btn:focus-visible,
+button.neotv-secondary-btn:focus-visible,
+row.is-remote-focused {
+    outline: 2.5px solid #4bc3f2;
+    outline-offset: 2px;
+    box-shadow: 0 0 18px rgba(75, 195, 242, 0.48);
+}
 """
 
 
@@ -395,12 +404,14 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         self.selected_disk: dict | None = None
         self.installing = False
         self.timezones = list_timezones()
+        self._last_remote_widget: Gtk.Widget | None = None
 
         self.set_default_size(960, 680)
         self.set_size_request(760, 560)
         self.add_css_class("neotv-installer-window")
 
         self._build_ui()
+        self._install_remote_nav()
         self._apply_language_selection(self.lang_idx, sync_region=True)
         self._go_to_step(0)
 
@@ -897,6 +908,256 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         else:
             self.stack.set_visible_child_name("done")
         self._update_nav_buttons()
+        GLib.idle_add(self._focus_step_default, step)
+
+    def _install_remote_nav(self):
+        ctrl = Gtk.EventControllerKey()
+        ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        ctrl.connect("key-pressed", self._on_remote_key)
+        self.add_controller(ctrl)
+        self.connect("notify::focus-widget", self._on_focus_widget_changed)
+
+    def _set_remote_highlight(self, widget: Gtk.Widget | None):
+        if self._last_remote_widget is not None:
+            self._last_remote_widget.remove_css_class("is-remote-focused")
+        self._last_remote_widget = widget
+        if widget is not None:
+            widget.add_css_class("is-remote-focused")
+
+    def _on_focus_widget_changed(self, *_args):
+        focus = self.get_focus()
+        if focus is None:
+            self._set_remote_highlight(None)
+            return
+        if focus.get_ancestor(Gtk.Popover.__gtype__) is not None:
+            return
+        rows = self._collect_remote_rows()
+        pos = self._find_current_leaf(rows, focus)
+        if pos is not None:
+            r_idx, c_idx = pos
+            self._set_remote_highlight(rows[r_idx][c_idx][0])
+        else:
+            self._set_remote_highlight(None)
+
+    @staticmethod
+    def _is_remote_leaf(w: Gtk.Widget) -> bool:
+        if isinstance(w, (Gtk.DropDown, Adw.ComboRow, Adw.SwitchRow, Gtk.CheckButton, Gtk.Button, Gtk.Expander)):
+            return True
+        if isinstance(w, Adw.ActionRow):
+            return bool(w.get_activatable())
+        return False
+
+    def _collect_leaves_in(self, w: Gtk.Widget, out: list[tuple[Gtk.Widget, Graphene.Rect]]):
+        if not (w.get_visible() and w.get_sensitive() and w.get_mapped()):
+            return
+        if self._is_remote_leaf(w):
+            ok, rect = w.compute_bounds(self)
+            if ok and rect.get_width() > 0.0 and rect.get_height() > 0.0:
+                out.append((w, rect))
+            return
+        child = w.get_first_child()
+        while child is not None:
+            self._collect_leaves_in(child, out)
+            child = child.get_next_sibling()
+
+    def _collect_remote_rows(self) -> list[list[tuple[Gtk.Widget, Graphene.Rect]]]:
+        leaves: list[tuple[Gtk.Widget, Graphene.Rect]] = []
+        page = self.stack.get_visible_child()
+        if page is not None:
+            self._collect_leaves_in(page, leaves)
+        if self.footer.get_visible():
+            self._collect_leaves_in(self.footer, leaves)
+        if not leaves:
+            return []
+
+        leaves.sort(key=lambda item: (item[1].get_y() + item[1].get_height() * 0.5, item[1].get_x()))
+        rows: list[list[tuple[Gtk.Widget, Graphene.Rect]]] = []
+        for item in leaves:
+            iy0 = item[1].get_y()
+            iy1 = iy0 + item[1].get_height()
+            icy = (iy0 + iy1) * 0.5
+            join = False
+            if rows:
+                cur_row = rows[-1]
+                min_y = min(r.get_y() for _, r in cur_row)
+                max_y = max(r.get_y() + r.get_height() for _, r in cur_row)
+                row_cy = sum(r.get_y() + r.get_height() * 0.5 for _, r in cur_row) / len(cur_row)
+                overlap = max(0.0, min(max_y, iy1) - max(min_y, iy0))
+                min_h = max(1.0, min(max_y - min_y, item[1].get_height()))
+                if overlap >= min_h * 0.2 or abs(icy - row_cy) <= 14.0:
+                    join = True
+            if join:
+                rows[-1].append(item)
+            else:
+                rows.append([item])
+
+        for row in rows:
+            row.sort(key=lambda item: item[1].get_x())
+        return rows
+
+    @staticmethod
+    def _find_current_leaf(rows, focus: Gtk.Widget) -> tuple[int, int] | None:
+        for r_idx, row in enumerate(rows):
+            for c_idx, (leaf, _) in enumerate(row):
+                if focus == leaf or focus.is_ancestor(leaf):
+                    return (r_idx, c_idx)
+        return None
+
+    @staticmethod
+    def _closest_in_row(row, target_cx: float) -> int:
+        return min(
+            range(len(row)),
+            key=lambda i: abs((row[i][1].get_x() + row[i][1].get_width() * 0.5) - target_cx),
+        )
+
+    def _scroll_remote_widget(self, target: Gtk.Widget):
+        page = self.stack.get_visible_child()
+        if not isinstance(page, Gtk.ScrolledWindow):
+            return
+        if target.is_ancestor(self.footer):
+            return
+        adj = page.get_vadjustment()
+        page_sz = adj.get_page_size()
+        if page_sz <= 0.0:
+            return
+        ok, rect = target.compute_bounds(page)
+        if not ok:
+            return
+        y0 = rect.get_y()
+        y1 = y0 + rect.get_height()
+        max_v = max(0.0, adj.get_upper() - page_sz)
+        if y0 < 36.0:
+            adj.set_value(max(0.0, adj.get_value() + y0 - 48.0))
+        elif y1 > page_sz - 36.0:
+            adj.set_value(min(max_v, adj.get_value() + (y1 - page_sz) + 48.0))
+
+    def _focus_remote_widget(self, widget: Gtk.Widget):
+        widget.grab_focus()
+        self._set_remote_highlight(widget)
+        self._scroll_remote_widget(widget)
+
+    def _focus_step_default(self, step: int) -> bool:
+        target: Gtk.Widget | None = None
+        if step == 0:
+            target = self.start_install_btn
+        elif step == 1:
+            target = self.tz_row
+        elif step == 2:
+            first_row = self.disk_list_box.get_first_child()
+            target = first_row if (first_row is not None and self.disk_list_box.get_visible()) else self.refresh_disk_btn
+        elif step == 3:
+            target = self.wipe_switch
+        elif step == 5:
+            target = self.reboot_btn
+        elif step == 4 and self.fail_banner.get_visible():
+            target = self.back_btn
+
+        if target is not None and target.get_visible() and target.get_sensitive():
+            self._focus_remote_widget(target)
+        else:
+            rows = self._collect_remote_rows()
+            if rows:
+                self._focus_remote_widget(rows[0][0][0])
+            else:
+                self._set_remote_highlight(None)
+        return False
+
+    @staticmethod
+    def _activate_remote_leaf(w: Gtk.Widget):
+        if isinstance(w, Adw.SwitchRow):
+            w.set_active(not w.get_active())
+        elif isinstance(w, Gtk.CheckButton):
+            w.set_active(not w.get_active())
+        elif isinstance(w, Gtk.Expander):
+            w.set_expanded(not w.get_expanded())
+        elif isinstance(w, Gtk.Button):
+            w.emit("clicked")
+        elif isinstance(w, (Adw.ComboRow, Gtk.DropDown, Adw.ActionRow)):
+            w.activate()
+
+    def _on_remote_key(self, _ctrl, keyval: int, _keycode: int, _state) -> bool:
+        focus = self.get_focus()
+        if focus is not None:
+            popover = focus.get_ancestor(Gtk.Popover.__gtype__)
+            if isinstance(popover, Gtk.Popover):
+                if keyval in (Gdk.KEY_Escape, Gdk.KEY_Back):
+                    popover.popdown()
+                    return True
+                if keyval == Gdk.KEY_Select:
+                    focus.activate()
+                    return True
+                return False
+
+        if keyval in (Gdk.KEY_Escape, Gdk.KEY_Back):
+            if not self.installing and self.current_step > 0 and self.current_step <= 4:
+                self._on_back()
+                return True
+            return False
+
+        rows = self._collect_remote_rows()
+        if not rows:
+            return False
+
+        pos = self._find_current_leaf(rows, focus) if focus is not None else None
+        if pos is None:
+            if keyval in (Gdk.KEY_Up, Gdk.KEY_KP_Up, Gdk.KEY_Left, Gdk.KEY_KP_Left):
+                self._focus_remote_widget(rows[-1][-1][0])
+                return True
+            if keyval in (
+                Gdk.KEY_Down,
+                Gdk.KEY_KP_Down,
+                Gdk.KEY_Right,
+                Gdk.KEY_KP_Right,
+                Gdk.KEY_Return,
+                Gdk.KEY_KP_Enter,
+                Gdk.KEY_Select,
+            ):
+                self._focus_remote_widget(rows[0][0][0])
+                return True
+            return False
+
+        r, c = pos
+        cur, cur_rect = rows[r][c]
+        cur_cx = cur_rect.get_x() + cur_rect.get_width() * 0.5
+
+        if keyval in (Gdk.KEY_Up, Gdk.KEY_KP_Up):
+            next_r = (r - 1) % len(rows)
+            next_c = self._closest_in_row(rows[next_r], cur_cx)
+            self._focus_remote_widget(rows[next_r][next_c][0])
+            return True
+        if keyval in (Gdk.KEY_Down, Gdk.KEY_KP_Down):
+            next_r = (r + 1) % len(rows)
+            next_c = self._closest_in_row(rows[next_r], cur_cx)
+            self._focus_remote_widget(rows[next_r][next_c][0])
+            return True
+        if keyval in (Gdk.KEY_Page_Up,):
+            next_r = max(0, r - 4)
+            next_c = self._closest_in_row(rows[next_r], cur_cx)
+            self._focus_remote_widget(rows[next_r][next_c][0])
+            return True
+        if keyval in (Gdk.KEY_Page_Down,):
+            next_r = min(len(rows) - 1, r + 4)
+            next_c = self._closest_in_row(rows[next_r], cur_cx)
+            self._focus_remote_widget(rows[next_r][next_c][0])
+            return True
+        if keyval in (Gdk.KEY_Left, Gdk.KEY_KP_Left):
+            if len(rows[r]) > 1:
+                next_c = (c - 1) % len(rows[r])
+                self._focus_remote_widget(rows[r][next_c][0])
+            elif isinstance(cur, Adw.SwitchRow) and cur.get_active():
+                cur.set_active(False)
+            return True
+        if keyval in (Gdk.KEY_Right, Gdk.KEY_KP_Right):
+            if len(rows[r]) > 1:
+                next_c = (c + 1) % len(rows[r])
+                self._focus_remote_widget(rows[r][next_c][0])
+            elif isinstance(cur, Adw.SwitchRow) and not cur.get_active():
+                cur.set_active(True)
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_Select, Gdk.KEY_space):
+            self._activate_remote_leaf(cur)
+            return True
+        return False
 
     def _on_back(self, *_args):
         if self.installing:

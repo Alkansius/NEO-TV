@@ -1676,6 +1676,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         "Choisir le dossier vidéo...",
     ));
     pick_btn.add_css_class("neotv-v-pop-item");
+    pick_btn.set_can_focus(false);
     let rescan_btn = Button::with_label(pick(
         lang,
         "Rescan Folder",
@@ -1685,6 +1686,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         "Actualiser le dossier",
     ));
     rescan_btn.add_css_class("neotv-v-pop-item");
+    rescan_btn.set_can_focus(false);
     let fetch_meta_btn = Button::with_label(pick(
         lang,
         "Fetch Video Metadata",
@@ -1694,8 +1696,10 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         "Récupérer les métadonnées vidéo",
     ));
     fetch_meta_btn.add_css_class("neotv-v-pop-item");
+    fetch_meta_btn.set_can_focus(false);
     let hw_btn = Button::with_label("VA-API: auto-safe");
     hw_btn.add_css_class("neotv-v-pop-item");
+    hw_btn.set_can_focus(false);
     let url_entry = Entry::builder()
         .placeholder_text(pick(
             lang,
@@ -1707,6 +1711,31 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         ))
         .build();
     url_entry.add_css_class("neotv-url-entry");
+
+    let vpop_focus = Rc::new(Cell::new(0usize));
+    let vpop_btns = Rc::new([
+        pick_btn.clone(),
+        rescan_btn.clone(),
+        fetch_meta_btn.clone(),
+        hw_btn.clone(),
+    ]);
+    let apply_vpop_focus =
+        |btns: &[Button; 4], url: &Entry, win: &adw::ApplicationWindow, focus: usize| {
+            for (i, b) in btns.iter().enumerate() {
+                if i == focus {
+                    b.add_css_class("is-focused");
+                } else {
+                    b.remove_css_class("is-focused");
+                }
+            }
+            if focus == 4 {
+                url.add_css_class("is-focused");
+                url.grab_focus();
+            } else {
+                url.remove_css_class("is-focused");
+                gtk4::prelude::GtkWindowExt::set_focus(win, None::<&gtk4::Widget>);
+            }
+        };
 
     menu_box.append(&pick_btn);
     menu_box.append(&rescan_btn);
@@ -1722,6 +1751,16 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
     pop.set_parent(&title_lbl);
     pop.set_child(Some(&menu_box));
     pop.add_css_class("neotv-v-popover");
+    {
+        let win_cl = window.clone();
+        let url_cl = url_entry.clone();
+        pop.connect_closed(move |_| {
+            url_cl.remove_css_class("is-focused");
+            if url_cl.has_focus() {
+                gtk4::prelude::GtkWindowExt::set_focus(&win_cl, None::<&gtk4::Widget>);
+            }
+        });
+    }
 
     let tabs_row = gtk4::Box::new(Orientation::Horizontal, 36);
     tabs_row.add_css_class("neotv-v-tabs-row");
@@ -1955,11 +1994,9 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
     let win_k = window.clone();
     let url_k = url_entry.clone();
     let pop_k = pop.clone();
+    let vpop_focus_k = vpop_focus.clone();
+    let vpop_btns_k = vpop_btns.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
-        if url_k.has_focus() {
-            return glib::Propagation::Proceed;
-        }
-
         // Global media volume keys work everywhere
         match key {
             Key::AudioRaiseVolume => {
@@ -1979,6 +2016,57 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                 return glib::Propagation::Stop;
             }
             _ => {}
+        }
+
+        if pop_k.is_visible() {
+            let cur = vpop_focus_k.get().min(4);
+            if cur == 4 {
+                return match key {
+                    Key::Up | Key::KP_Up => {
+                        vpop_focus_k.set(3);
+                        apply_vpop_focus(&vpop_btns_k, &url_k, &win_k, 3);
+                        glib::Propagation::Stop
+                    }
+                    Key::Down | Key::KP_Down => {
+                        vpop_focus_k.set(0);
+                        apply_vpop_focus(&vpop_btns_k, &url_k, &win_k, 0);
+                        glib::Propagation::Stop
+                    }
+                    Key::Escape | Key::Back | Key::Menu => {
+                        pop_k.popdown();
+                        gtk4::prelude::GtkWindowExt::set_focus(&win_k, None::<&gtk4::Widget>);
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Proceed,
+                };
+            }
+            return match key {
+                Key::Up | Key::KP_Up | Key::k => {
+                    let next = (cur + 5 - 1) % 5;
+                    vpop_focus_k.set(next);
+                    apply_vpop_focus(&vpop_btns_k, &url_k, &win_k, next);
+                    glib::Propagation::Stop
+                }
+                Key::Down | Key::KP_Down | Key::j => {
+                    let next = (cur + 1) % 5;
+                    vpop_focus_k.set(next);
+                    apply_vpop_focus(&vpop_btns_k, &url_k, &win_k, next);
+                    glib::Propagation::Stop
+                }
+                Key::Return | Key::KP_Enter | Key::Select | Key::space => {
+                    vpop_btns_k[cur].emit_clicked();
+                    glib::Propagation::Stop
+                }
+                Key::Escape | Key::Back | Key::BackSpace | Key::Menu | Key::Left | Key::KP_Left => {
+                    pop_k.popdown();
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Stop,
+            };
+        }
+
+        if url_k.has_focus() {
+            return glib::Propagation::Proceed;
         }
 
         let in_player = ui_k.player.stack.visible_child_name().as_deref() == Some("player");
@@ -2139,10 +2227,39 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                     }
                     glib::Propagation::Stop
                 }
+                Key::Page_Up | Key::ChannelUp => {
+                    let next = {
+                        let mut st = st_k.borrow_mut();
+                        let len = st.visible_items.len();
+                        if len > 0 {
+                            let step = 6.min(len);
+                            st.focused_idx = (st.focused_idx + len - step) % len;
+                        }
+                        st.focused_idx
+                    };
+                    highlight_row(&ui_k.list, &ui_k.scroll, &ui_k.scroller, next, true);
+                    update_backdrop(&st_k.borrow(), &ui_k.gallery);
+                    glib::Propagation::Stop
+                }
+                Key::Page_Down | Key::ChannelDown => {
+                    let next = {
+                        let mut st = st_k.borrow_mut();
+                        let len = st.visible_items.len();
+                        if len > 0 {
+                            st.focused_idx = (st.focused_idx + 6) % len;
+                        }
+                        st.focused_idx
+                    };
+                    highlight_row(&ui_k.list, &ui_k.scroll, &ui_k.scroller, next, true);
+                    update_backdrop(&st_k.borrow(), &ui_k.gallery);
+                    glib::Propagation::Stop
+                }
                 Key::Menu | Key::Tab | Key::m | Key::s | Key::i => {
                     if pop_k.is_visible() {
                         pop_k.popdown();
                     } else {
+                        vpop_focus_k.set(0);
+                        apply_vpop_focus(&vpop_btns_k, &url_k, &win_k, 0);
                         pop_k.popup();
                     }
                     glib::Propagation::Stop
