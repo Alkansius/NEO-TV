@@ -1,0 +1,66 @@
+Window.SetBackgroundTopColor(0.0, 0.0, 0.0);
+Window.SetBackgroundBottomColor(0.0, 0.0, 0.0);
+
+logo.raw = Image("logo.png");
+raw_w = logo.raw.GetWidth();
+raw_h = logo.raw.GetHeight();
+logo.sprite = Sprite();
+logo.sprite.SetZ(100);
+logo.sprite.SetOpacity(1);
+
+last_w = -1;
+last_h = -1;
+last_x = -1;
+last_y = -1;
+
+fun layout_logo()
+{
+    cur_w = Window.GetWidth();
+    cur_h = Window.GetHeight();
+    cur_x = Window.GetX();
+    cur_y = Window.GetY();
+
+    if (cur_w <= 0 || cur_h <= 0 || raw_w <= 0 || raw_h <= 0)
+        return;
+
+    if (cur_w != last_w || cur_h != last_h || cur_x != last_x || cur_y != last_y)
+    {
+        scale_w = cur_w / raw_w;
+        scale_h = cur_h / raw_h;
+        if (scale_w < scale_h)
+            scale = scale_w;
+        else
+            scale = scale_h;
+
+        target_w = Math.Int(raw_w * scale);
+        target_h = Math.Int(raw_h * scale);
+        if (target_w < 1) target_w = 1;
+        if (target_h < 1) target_h = 1;
+
+        logo.img = logo.raw.Scale(target_w, target_h);
+        logo.sprite.SetImage(logo.img);
+        logo.sprite.SetX(cur_x + Math.Int((cur_w - logo.img.GetWidth()) / 2));
+        logo.sprite.SetY(cur_y + Math.Int((cur_h - logo.img.GetHeight()) / 2));
+        logo.sprite.SetZ(100);
+        logo.sprite.SetOpacity(1);
+
+        last_w = cur_w;
+        last_h = cur_h;
+        last_x = cur_x;
+        last_y = cur_y;
+    }
+}
+
+layout_logo();
+
+fun refresh_callback()
+{
+    layout_logo();
+}
+Plymouth.SetRefreshFunction(refresh_callback);
+
+fun quit_callback()
+{
+    logo.sprite.SetOpacity(1);
+}
+Plymouth.SetQuitFunction(quit_callback);

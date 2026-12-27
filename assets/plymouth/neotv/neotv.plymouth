@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=NeoTV
+Description=NeoTV silent boot & shutdown splash
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/neotv
+ScriptFile=/usr/share/plymouth/themes/neotv/neotv.script

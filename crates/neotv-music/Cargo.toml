@@ -1,0 +1,12 @@
+[package]
+name = "neotv-music"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NeoTV 10-foot music player backed by mpv JSON IPC"
+
+[dependencies]
+gtk4.workspace = true
+libadwaita.workspace = true
+neotv-core.workspace = true
+serde_json.workspace = true

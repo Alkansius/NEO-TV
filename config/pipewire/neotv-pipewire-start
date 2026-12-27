@@ -1,0 +1,31 @@
+#!/bin/sh
+# Ordered PipeWire + pipewire-pulse + WirePlumber startup for NeoTV (OpenRC sessions).
+
+set -eu
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    export XDG_RUNTIME_DIR
+fi
+
+if [ ! -d "$XDG_RUNTIME_DIR" ]; then
+    exit 0
+fi
+
+if ! pgrep -u "$(id -u)" -x pipewire >/dev/null 2>&1; then
+    /usr/bin/pipewire >/dev/null 2>&1 &
+fi
+
+i=0
+while [ ! -S "${XDG_RUNTIME_DIR}/pipewire-0" ] && [ "$i" -lt 30 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+
+if ! pgrep -u "$(id -u)" -x pipewire-pulse >/dev/null 2>&1; then
+    /usr/bin/pipewire-pulse >/dev/null 2>&1 &
+fi
+
+if ! pgrep -u "$(id -u)" -x wireplumber >/dev/null 2>&1; then
+    /usr/bin/wireplumber >/dev/null 2>&1 &
+fi

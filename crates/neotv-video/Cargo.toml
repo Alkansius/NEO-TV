@@ -1,0 +1,13 @@
+[package]
+name = "neotv-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NeoTV 10-foot video player wrapper launching fullscreen mpv with Wayland, PipeWire & VA-API"
+
+[dependencies]
+gtk4.workspace = true
+libadwaita.workspace = true
+libc.workspace = true
+neotv-core.workspace = true
+serde_json.workspace = true

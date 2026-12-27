@@ -1,0 +1,2189 @@
+//! NeoTV Music — 10-foot TV music player matching the Figma mockups, backed by `mpv` JSON IPC.
+//!
+//! Views:
+//! - Library view: full-bleed artist/album backdrop, `Music` header, horizontal tabs
+//!   (`Artist`, `Albums`, `Songs`, `Genres`, `Year`), circular artist avatars / square covers,
+//!   and floating bottom-right mini-player.
+//! - Now Playing view: full-bleed artwork, top-left circular Back (`<`), Artist & Track,
+//!   right-aligned album cover, full-width thin cyan seek bar, bottom circular transport row,
+//!   and slide-out Queue overlay.
+
+mod artist_backdrop;
+mod library;
+mod metadata;
+mod mpv;
+mod tags;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use gtk4::gdk::{Key, Texture};
+use gtk4::gdk_pixbuf::{InterpType, Pixbuf};
+use gtk4::gio::prelude::FileExt;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{
+    Align, Button, CenterBox, EventControllerKey, EventControllerMotion, FileDialog, Image, Label,
+    ListBox, ListBoxRow, Orientation, Overlay, Overflow, PolicyType, Popover, PropagationPhase,
+    Range, Revealer, RevealerTransitionType, Scale, ScrolledWindow, SelectionMode, Stack,
+    StackTransitionType, gio, pango,
+};
+use libadwaita as adw;
+use libadwaita::prelude::AdwApplicationWindowExt;
+use neotv_core::telemetry;
+
+use artist_backdrop::ArtistBackdrop;
+use library::{GroupEntry, MusicLibrary, Track};
+use mpv::{MpvEngine, MpvEvent};
+
+const APP_ID: &str = "org.neotv.Music";
+const MUSIC_CSS: &str = include_str!("../style.css");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryTab {
+    Artist,
+    Albums,
+    Songs,
+    Genres,
+}
+
+impl LibraryTab {
+    const ALL: [Self; 4] = [
+        Self::Artist,
+        Self::Albums,
+        Self::Songs,
+        Self::Genres,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Artist => 0,
+            Self::Albums => 1,
+            Self::Songs => 2,
+            Self::Genres => 3,
+        }
+    }
+
+    fn label(self, uk: bool) -> &'static str {
+        match (self, uk) {
+            (Self::Artist, false) => "Artist",
+            (Self::Albums, false) => "Albums",
+            (Self::Songs, false) => "Songs",
+            (Self::Genres, false) => "Genres",
+            (Self::Artist, true) => "Виконавці",
+            (Self::Albums, true) => "Альбоми",
+            (Self::Songs, true) => "Пісні",
+            (Self::Genres, true) => "Жанри",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    fn icon_name(self) -> &'static str {
+        match self {
+            Self::One => "media-playlist-repeat-song-symbolic",
+            _ => "media-playlist-repeat-symbolic",
+        }
+    }
+}
+
+#[derive(Clone)]
+enum DrillState {
+    None,
+    Tracks { title: String, tracks: Vec<usize> },
+}
+
+#[derive(Clone)]
+enum RowAction {
+    Group(GroupEntry),
+    PlayTrack { queue: Vec<usize>, queue_pos: usize },
+}
+
+struct PlayerState {
+    library: MusicLibrary,
+    active_tab: LibraryTab,
+    drill: DrillState,
+    rows: Vec<RowAction>,
+    focused_row: usize,
+    np_focus: usize,
+    queue_focus: usize,
+
+    queue: Vec<usize>,
+    queue_pos: Option<usize>,
+    paused: bool,
+    position: f64,
+    duration: f64,
+    shuffle: bool,
+    repeat: RepeatMode,
+    shuffle_seed: u64,
+    mpv_unavailable: Option<String>,
+    seeking_guard: bool,
+    uk: bool,
+}
+
+impl PlayerState {
+    fn current_track(&self) -> Option<&Track> {
+        let pos = self.queue_pos?;
+        let idx = *self.queue.get(pos)?;
+        self.library.tracks.get(idx)
+    }
+
+    fn next_seed(&mut self) -> u64 {
+        // Simple deterministic xorshift64 PRNG for lightweight shuffle without extra crates.
+        let mut x = self.shuffle_seed;
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.shuffle_seed = x;
+        x
+    }
+}
+
+#[derive(Clone)]
+struct SmoothScroller {
+    adj: gtk4::Adjustment,
+    target: Rc<Cell<Option<f64>>>,
+    running: Rc<Cell<bool>>,
+}
+
+impl SmoothScroller {
+    fn new(adj: gtk4::Adjustment) -> Self {
+        Self {
+            adj,
+            target: Rc::new(Cell::new(None)),
+            running: Rc::new(Cell::new(false)),
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        self.running.get()
+    }
+
+    fn reset(&self) {
+        self.target.set(None);
+        self.running.set(false);
+        self.adj.set_value(0.0);
+    }
+
+    fn scroll_to(&self, raw_target: f64) {
+        let max_val = (self.adj.upper() - self.adj.page_size()).max(0.0);
+        let clamped = raw_target.clamp(0.0, max_val);
+        self.target.set(Some(clamped));
+        if self.running.get() {
+            return;
+        }
+        self.running.set(true);
+        let adj = self.adj.clone();
+        let target = self.target.clone();
+        let running = self.running.clone();
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            let Some(tgt) = target.get() else {
+                running.set(false);
+                return glib::ControlFlow::Break;
+            };
+            let max_v = (adj.upper() - adj.page_size()).max(0.0);
+            let tgt = tgt.clamp(0.0, max_v);
+            let cur = adj.value();
+            let diff = tgt - cur;
+            if diff.abs() < 0.75 {
+                adj.set_value(tgt);
+                target.set(None);
+                running.set(false);
+                return glib::ControlFlow::Break;
+            }
+            adj.set_value(cur + diff * 0.24);
+            glib::ControlFlow::Continue
+        });
+    }
+}
+
+#[derive(Clone)]
+struct GalleryLoader {
+    backdrop: ArtistBackdrop,
+    tx: mpsc::Sender<(u64, PathBuf, bool)>,
+    generation: Rc<Cell<u64>>,
+    current_artist: Rc<RefCell<String>>,
+}
+
+impl GalleryLoader {
+    fn new(backdrop: ArtistBackdrop) -> Self {
+        let (tx, rx) = mpsc::channel::<(u64, PathBuf, bool)>();
+        let generation = Rc::new(Cell::new(0u64));
+        let first_for_ticket = Rc::new(Cell::new(0u64));
+        let bd_c = backdrop.clone();
+        let gen_c = generation.clone();
+        glib::timeout_add_local(Duration::from_millis(120), move || {
+            let cur_gen = gen_c.get();
+            while let Ok((ticket, path, is_artist)) = rx.try_recv() {
+                if ticket != cur_gen {
+                    continue;
+                }
+                if first_for_ticket.get() != ticket {
+                    first_for_ticket.set(ticket);
+                    bd_c.set_first_photo(&path, is_artist);
+                } else if is_artist {
+                    bd_c.push_gallery_photo(&path);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+        Self {
+            backdrop,
+            tx,
+            generation,
+            current_artist: Rc::new(RefCell::new(String::new())),
+        }
+    }
+
+    fn widget(&self) -> &ArtistBackdrop {
+        &self.backdrop
+    }
+
+    fn set_playing(&self, playing: bool) {
+        self.backdrop.set_playing(playing);
+    }
+
+    fn request(
+        &self,
+        artist: String,
+        song_path: Option<PathBuf>,
+        cover_fallback: Option<PathBuf>,
+        roots: Vec<PathBuf>,
+        debounce_ms: u64,
+    ) {
+        if artist.is_empty() || *self.current_artist.borrow() == artist {
+            return;
+        }
+        *self.current_artist.borrow_mut() = artist.clone();
+        let ticket = self.generation.get().wrapping_add(1);
+        self.generation.set(ticket);
+
+        let tx = self.tx.clone();
+        let gen_c = self.generation.clone();
+        let run_fetch = move || {
+            if gen_c.get() != ticket {
+                return;
+            }
+            thread::Builder::new()
+                .name("neotv-artist-art".into())
+                .spawn(move || {
+                    metadata::resolve_artist_gallery(
+                        &artist,
+                        song_path.as_deref(),
+                        cover_fallback.as_deref(),
+                        &roots,
+                        |path, is_artist| {
+                            let _ = tx.send((ticket, path, is_artist));
+                        },
+                    );
+                })
+                .ok();
+        };
+
+        if debounce_ms == 0 {
+            run_fetch();
+        } else {
+            glib::timeout_add_local_once(Duration::from_millis(debounce_ms), run_fetch);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Widgets {
+    window: adw::ApplicationWindow,
+    stack: Stack,
+    lib_backdrop: GalleryLoader,
+    np_backdrop: GalleryLoader,
+
+    tab_buttons: Rc<Vec<Button>>,
+    now_playing_tab_btn: Button,
+    drill_header: gtk4::Box,
+    drill_title: Label,
+    list_box: ListBox,
+    lib_scroll: ScrolledWindow,
+    lib_scroller: SmoothScroller,
+    last_mouse_move: Rc<Cell<Option<Instant>>>,
+    empty_label: Label,
+
+    np_cover: Image,
+    np_cover_fallback: Image,
+    np_artist: Label,
+    np_title: Label,
+    np_time_cur: Label,
+    np_time_tot: Label,
+    np_seek: Scale,
+    np_play_icon: Image,
+    np_shuffle_btn: Button,
+    np_repeat_btn: Button,
+    np_repeat_icon: Image,
+    np_transport_btns: Rc<[Button; 6]>,
+    np_status_hint: Label,
+
+    queue_revealer: Revealer,
+    queue_scroll: ScrolledWindow,
+    queue_scroller: SmoothScroller,
+    queue_list: ListBox,
+}
+
+fn is_ukrainian() -> bool {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_ascii_lowercase().starts_with("uk");
+            }
+        }
+    }
+    false
+}
+
+fn format_time(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0:00".to_string();
+    }
+    let total = secs.floor() as u64;
+    let m = total / 60;
+    let s = total % 60;
+    if m >= 60 {
+        format!("{}:{:02}:{:02}", m / 60, m % 60, s)
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn register_icon_paths() {
+    if let Some(display) = gtk4::gdk::Display::default() {
+        let theme = gtk4::IconTheme::for_display(&display);
+        for dir in [
+            "/workspace/build/share/icons",
+            "/workspace/share/icons",
+            "/usr/share/icons",
+        ] {
+            let p = Path::new(dir);
+            if p.is_dir() {
+                theme.add_search_path(p);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static THUMB_CACHE: RefCell<HashMap<(PathBuf, i32), Texture>> = RefCell::new(HashMap::new());
+}
+
+fn load_square_texture(path: &Path, size: i32) -> Option<Texture> {
+    let key = (path.to_path_buf(), size);
+    if let Some(tex) = THUMB_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(tex);
+    }
+    let pb = Pixbuf::from_file(path).ok()?;
+    let w = pb.width();
+    let h = pb.height();
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let side = w.min(h);
+    let ox = (w - side) / 2;
+    let oy = (h - side) / 2;
+    let cropped = pb.new_subpixbuf(ox, oy, side, side);
+    let scaled = cropped.scale_simple(size, size, InterpType::Bilinear)?;
+    #[allow(deprecated)]
+    let tex = Texture::for_pixbuf(&scaled);
+    THUMB_CACHE.with(|c| {
+        c.borrow_mut().insert(key, tex.clone());
+    });
+    Some(tex)
+}
+
+fn make_cover_widget(path: Option<&Path>, size: i32, circular: bool) -> gtk4::Box {
+    let frame = gtk4::Box::new(Orientation::Vertical, 0);
+    frame.set_size_request(size, size);
+    frame.set_halign(Align::Center);
+    frame.set_valign(Align::Center);
+    frame.set_hexpand(false);
+    frame.set_vexpand(false);
+    frame.set_overflow(Overflow::Hidden);
+    frame.add_css_class(if circular {
+        "neotv-avatar-clip"
+    } else {
+        "neotv-cover-clip"
+    });
+
+    if let Some(p) = path
+        && let Some(tex) = load_square_texture(p, size)
+    {
+        let img = Image::from_paintable(Some(&tex));
+        img.set_pixel_size(size);
+        img.set_size_request(size, size);
+        img.set_halign(Align::Center);
+        img.set_valign(Align::Center);
+        img.set_hexpand(false);
+        img.set_vexpand(false);
+        frame.append(&img);
+    } else {
+        let icon = Image::from_icon_name(if circular {
+            "avatar-default-symbolic"
+        } else {
+            "audio-x-generic-symbolic"
+        });
+        icon.set_pixel_size((size / 2).max(20));
+        icon.set_halign(Align::Center);
+        icon.set_valign(Align::Center);
+        icon.set_hexpand(true);
+        icon.set_vexpand(true);
+        icon.add_css_class("neotv-placeholder-icon");
+        frame.append(&icon);
+    }
+
+    frame
+}
+
+fn make_round_btn(icon_name: &str, size: i32, icon_size: i32, extra_class: &str) -> (Button, Image) {
+    let icon = Image::from_icon_name(icon_name);
+    icon.set_pixel_size(icon_size);
+    icon.set_halign(Align::Center);
+    icon.set_valign(Align::Center);
+    icon.add_css_class("neotv-transport-icon");
+
+    let btn = Button::builder()
+        .child(&icon)
+        .has_frame(false)
+        .can_focus(false)
+        .halign(Align::Center)
+        .valign(Align::Center)
+        .build();
+    btn.set_size_request(size, size);
+    btn.add_css_class("neotv-round-btn");
+    if !extra_class.is_empty() {
+        btn.add_css_class(extra_class);
+    }
+    (btn, icon)
+}
+
+fn set_cover_image(img: &Image, fallback: &Image, path: Option<&Path>, size: i32) {
+    if let Some(p) = path
+        && let Some(tex) = load_square_texture(p, size)
+    {
+        img.set_paintable(Some(&tex));
+        img.set_pixel_size(size);
+        img.set_visible(true);
+        fallback.set_visible(false);
+    } else {
+        img.set_paintable(None::<&Texture>);
+        img.set_visible(false);
+        fallback.set_visible(true);
+    }
+}
+
+fn apply_np_focus(w: &Widgets, focus: usize) {
+    for (i, btn) in w.np_transport_btns.iter().enumerate() {
+        if i == focus {
+            btn.add_css_class("is-focused");
+        } else {
+            btn.remove_css_class("is-focused");
+        }
+    }
+    if focus == 6 {
+        w.np_seek.add_css_class("is-focused");
+    } else {
+        w.np_seek.remove_css_class("is-focused");
+    }
+}
+
+fn highlight_queue_row(w: &Widgets, focused: usize, center_scroll: bool) {
+    let mut i = 0usize;
+    let mut child = w.queue_list.first_child();
+    while let Some(node) = child {
+        if let Some(row) = node.downcast_ref::<ListBoxRow>() {
+            if let Some(inner) = row.child() {
+                if i == focused {
+                    inner.add_css_class("is-focused");
+                    if center_scroll
+                        && let Some(bounds) = row.compute_bounds(&w.queue_list)
+                    {
+                        let row_center = bounds.y() as f64 + bounds.height() as f64 * 0.5;
+                        let target = row_center - w.queue_scroll.vadjustment().page_size() * 0.45;
+                        w.queue_scroller.scroll_to(target);
+                    }
+                } else {
+                    inner.remove_css_class("is-focused");
+                }
+            }
+            i += 1;
+        }
+        child = node.next_sibling();
+    }
+}
+
+fn sync_now_playing_ui(state: &PlayerState, w: &Widgets) {
+    let play_icon = if state.paused {
+        "media-playback-start-symbolic"
+    } else {
+        "media-playback-pause-symbolic"
+    };
+    w.np_play_icon.set_icon_name(Some(play_icon));
+
+    if state.shuffle {
+        w.np_shuffle_btn.add_css_class("is-active");
+    } else {
+        w.np_shuffle_btn.remove_css_class("is-active");
+    }
+    w.np_repeat_icon.set_icon_name(Some(state.repeat.icon_name()));
+    if state.repeat != RepeatMode::Off {
+        w.np_repeat_btn.add_css_class("is-active");
+    } else {
+        w.np_repeat_btn.remove_css_class("is-active");
+    }
+
+    let has_active_playback = state.queue_pos.is_some();
+    w.now_playing_tab_btn.set_visible(has_active_playback);
+    if !has_active_playback && w.stack.visible_child_name().as_deref() == Some("now-playing") {
+        w.queue_revealer.set_reveal_child(false);
+        w.stack.set_visible_child_name("library");
+    }
+
+    w.np_backdrop.set_playing(!state.paused);
+    if let Some(track) = state.current_track() {
+        w.np_artist.set_text(&track.artist);
+        w.np_title.set_text(&track.title);
+
+        let cover = track.cover_path.as_deref();
+        let fallback = cover.map(Path::to_path_buf).or_else(|| track.backdrop_path.clone());
+        set_cover_image(&w.np_cover, &w.np_cover_fallback, cover, 158);
+        w.np_backdrop.request(
+            track.artist.clone(),
+            Some(track.path.clone()),
+            fallback,
+            state.library.roots.clone(),
+            0,
+        );
+    } else {
+        let idle_artist = if state.uk { "Не вибрано" } else { "Nothing Playing" };
+        w.np_artist.set_text(idle_artist);
+        w.np_title.set_text(if state.uk {
+            "Виберіть трек у бібліотеці"
+        } else {
+            "Pick a track from your library"
+        });
+        w.np_cover.set_visible(false);
+        w.np_cover_fallback.set_visible(true);
+    }
+
+    if let Some(ref msg) = state.mpv_unavailable {
+        w.np_status_hint.set_text(&if state.uk {
+            format!("mpv не знайдено ({msg})")
+        } else {
+            format!("mpv not available ({msg})")
+        });
+        w.np_status_hint.set_visible(true);
+    } else {
+        w.np_status_hint.set_visible(false);
+    }
+
+    update_seek_ui(state, w);
+}
+
+fn update_seek_ui(state: &PlayerState, w: &Widgets) {
+    w.np_time_cur.set_text(&format_time(state.position));
+    w.np_time_tot.set_text(&format_time(state.duration));
+    if !state.seeking_guard {
+        let frac = if state.duration > 0.0 {
+            (state.position / state.duration).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        w.np_seek.set_value(frac);
+    }
+}
+
+fn rebuild_queue_list(state: &PlayerState, w: &Widgets, state_rc: &Rc<RefCell<PlayerState>>, engine: &Rc<MpvEngine>) {
+    while let Some(child) = w.queue_list.first_child() {
+        w.queue_list.remove(&child);
+    }
+    let active_pos = state.queue_pos;
+    for (q_idx, &t_idx) in state.queue.iter().enumerate() {
+        let Some(track) = state.library.tracks.get(t_idx) else {
+            continue;
+        };
+        let box_row = gtk4::Box::new(Orientation::Vertical, 2);
+        box_row.add_css_class("neotv-queue-item");
+        if Some(q_idx) == active_pos {
+            box_row.add_css_class("is-playing");
+        }
+        let title = Label::new(Some(&track.title));
+        title.set_halign(Align::Start);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        title.add_css_class("neotv-queue-title");
+
+        let sub = Label::new(Some(&format!("{} — {}", track.artist, track.album)));
+        sub.set_halign(Align::Start);
+        sub.set_ellipsize(pango::EllipsizeMode::End);
+        sub.add_css_class("neotv-queue-sub");
+
+        box_row.append(&title);
+        box_row.append(&sub);
+
+        let row = ListBoxRow::new();
+        row.set_child(Some(&box_row));
+        row.add_css_class("neotv-list-row");
+
+        let click = gtk4::GestureClick::new();
+        let st_c = state_rc.clone();
+        let w_c = w.clone();
+        let eng_c = engine.clone();
+        click.connect_released(move |_, _, _, _| {
+            play_queue_index(&st_c, &w_c, &eng_c, q_idx);
+            w_c.queue_revealer.set_reveal_child(false);
+        });
+        row.add_controller(click);
+        w.queue_list.append(&row);
+    }
+}
+
+fn highlight_library_row(w: &Widgets, focused: usize, center_scroll: bool) {
+    let mut i = 0usize;
+    let mut child = w.list_box.first_child();
+    while let Some(node) = child {
+        if let Some(row) = node.downcast_ref::<ListBoxRow>() {
+            if i == focused {
+                row.add_css_class("is-focused");
+                if center_scroll
+                    && let Some(bounds) = row.compute_bounds(&w.list_box)
+                {
+                    let row_center = bounds.y() as f64 + bounds.height() as f64 * 0.5;
+                    let target = row_center - w.lib_scroll.vadjustment().page_size() * 0.45;
+                    w.lib_scroller.scroll_to(target);
+                }
+            } else {
+                row.remove_css_class("is-focused");
+            }
+            i += 1;
+        }
+        child = node.next_sibling();
+    }
+}
+
+fn update_backdrop_from_row(state: &PlayerState, w: &Widgets) {
+    let req: Option<(String, Option<PathBuf>, Option<PathBuf>)> = match state.rows.get(state.focused_row) {
+        Some(RowAction::Group(g)) => {
+            let first_track = g.tracks.first().and_then(|&ti| state.library.tracks.get(ti));
+            let artist_name = match state.active_tab {
+                LibraryTab::Artist => g.title.clone(),
+                LibraryTab::Albums => g.subtitle.clone(),
+                _ => first_track
+                    .map(|t| t.artist.clone())
+                    .unwrap_or_else(|| g.title.clone()),
+            };
+            let song_path = first_track.map(|t| t.path.clone());
+            let fallback = g.backdrop_path.clone().or_else(|| g.image_path.clone());
+            Some((artist_name, song_path, fallback))
+        }
+        Some(RowAction::PlayTrack { queue, queue_pos }) => queue
+            .get(*queue_pos)
+            .and_then(|&ti| state.library.tracks.get(ti))
+            .map(|t| {
+                (
+                    t.artist.clone(),
+                    Some(t.path.clone()),
+                    t.backdrop_path.clone().or_else(|| t.cover_path.clone()),
+                )
+            }),
+        None => state.current_track().map(|t| {
+            (
+                t.artist.clone(),
+                Some(t.path.clone()),
+                t.backdrop_path.clone().or_else(|| t.cover_path.clone()),
+            )
+        }),
+    };
+    if let Some((artist, song_path, fallback)) = req {
+        w.lib_backdrop
+            .request(artist, song_path, fallback, state.library.roots.clone(), 120);
+    }
+}
+
+fn rebuild_library_list(
+    state_rc: &Rc<RefCell<PlayerState>>,
+    w: &Widgets,
+    engine: &Rc<MpvEngine>,
+) {
+    while let Some(child) = w.list_box.first_child() {
+        w.list_box.remove(&child);
+    }
+
+    let (active_tab, drill, uk) = {
+        let st = state_rc.borrow();
+        (st.active_tab, st.drill.clone(), st.uk)
+    };
+
+    for (idx, btn) in w.tab_buttons.iter().enumerate() {
+        if idx == active_tab.index() {
+            btn.add_css_class("is-active");
+        } else {
+            btn.remove_css_class("is-active");
+        }
+    }
+
+    let is_artist_list = active_tab == LibraryTab::Artist && matches!(drill, DrillState::None);
+    let mut actions = Vec::new();
+    let mut circular = false;
+
+    match drill {
+        DrillState::None => {
+            w.drill_header.set_visible(false);
+            let st = state_rc.borrow();
+            match active_tab {
+                LibraryTab::Artist => {
+                    circular = true;
+                    for g in &st.library.artists {
+                        actions.push(RowAction::Group(g.clone()));
+                    }
+                }
+                LibraryTab::Albums => {
+                    for g in &st.library.albums {
+                        actions.push(RowAction::Group(g.clone()));
+                    }
+                }
+                LibraryTab::Genres => {
+                    for g in &st.library.genres {
+                        actions.push(RowAction::Group(g.clone()));
+                    }
+                }
+                LibraryTab::Songs => {
+                    let queue: Vec<usize> = (0..st.library.tracks.len()).collect();
+                    for pos in 0..queue.len() {
+                        actions.push(RowAction::PlayTrack {
+                            queue: queue.clone(),
+                            queue_pos: pos,
+                        });
+                    }
+                }
+            }
+        }
+        DrillState::Tracks { title, tracks } => {
+            w.drill_header.set_visible(true);
+            w.drill_title.set_text(&title);
+            for pos in 0..tracks.len() {
+                actions.push(RowAction::PlayTrack {
+                    queue: tracks.clone(),
+                    queue_pos: pos,
+                });
+            }
+        }
+    }
+
+    let is_empty = actions.is_empty();
+    w.empty_label.set_visible(is_empty);
+    w.lib_scroll.set_visible(!is_empty);
+
+    if is_empty {
+        let root_disp = state_rc
+            .borrow()
+            .library
+            .roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        w.empty_label.set_text(&if uk {
+            format!("Музику не знайдено в {root_disp}\nВідкрийте меню зліва вгорі, щоб вибрати папку")
+        } else {
+            format!("No music found in {root_disp}\nOpen the top-left menu to pick a folder")
+        });
+    }
+
+    for (row_idx, act) in actions.iter().enumerate() {
+        let (title_text, subtitle_text, art_path) = match act {
+            RowAction::Group(g) => {
+                let show_sub = !matches!(active_tab, LibraryTab::Artist | LibraryTab::Albums);
+                let sub = if show_sub {
+                    Some(g.subtitle.clone())
+                } else {
+                    None
+                };
+                (g.title.clone(), sub, g.image_path.clone())
+            }
+            RowAction::PlayTrack { queue, queue_pos } => {
+                let st = state_rc.borrow();
+                if let Some(t) = queue.get(*queue_pos).and_then(|&ti| st.library.tracks.get(ti)) {
+                    let sub = format!("{} — {}", t.artist, t.album);
+                    (t.title.clone(), Some(sub), t.cover_path.clone())
+                } else {
+                    continue;
+                }
+            }
+        };
+
+        let text_col = gtk4::Box::new(Orientation::Vertical, 4);
+        text_col.set_valign(Align::Center);
+        text_col.set_hexpand(true);
+
+        let title_lbl = Label::new(Some(&title_text));
+        title_lbl.set_halign(Align::Start);
+        title_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        title_lbl.add_css_class("neotv-row-title");
+        text_col.append(&title_lbl);
+
+        if let Some(sub) = subtitle_text {
+            let sub_lbl = Label::new(Some(&sub));
+            sub_lbl.set_halign(Align::Start);
+            sub_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            sub_lbl.add_css_class("neotv-row-sub");
+            text_col.append(&sub_lbl);
+        }
+
+        let hbox = gtk4::Box::new(Orientation::Horizontal, 28);
+        hbox.add_css_class("neotv-lib-row-inner");
+        if !is_artist_list {
+            let art = make_cover_widget(art_path.as_deref(), 76, circular);
+            hbox.append(&art);
+        }
+        hbox.append(&text_col);
+
+        let row = ListBoxRow::new();
+        row.set_child(Some(&hbox));
+        row.add_css_class("neotv-list-row");
+        row.set_can_focus(false);
+
+        let click = gtk4::GestureClick::new();
+        let st_c = state_rc.clone();
+        let w_c = w.clone();
+        let eng_c = engine.clone();
+        click.connect_released(move |_, _, _, _| {
+            st_c.borrow_mut().focused_row = row_idx;
+            activate_library_row(&st_c, &w_c, &eng_c, row_idx);
+        });
+        row.add_controller(click);
+
+        let motion = EventControllerMotion::new();
+        let st_m = state_rc.clone();
+        let w_m = w.clone();
+        motion.connect_motion(move |_, _, _| {
+            if w_m.lib_scroller.is_animating() {
+                return;
+            }
+            let recently_moved = w_m
+                .last_mouse_move
+                .get()
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(120));
+            if !recently_moved {
+                return;
+            }
+            let changed = {
+                let mut st = st_m.borrow_mut();
+                if st.focused_row != row_idx {
+                    st.focused_row = row_idx;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                highlight_library_row(&w_m, row_idx, false);
+                update_backdrop_from_row(&st_m.borrow(), &w_m);
+            }
+        });
+        row.add_controller(motion);
+
+        w.list_box.append(&row);
+    }
+
+    {
+        let mut st = state_rc.borrow_mut();
+        st.rows = actions;
+        st.focused_row = 0;
+    }
+    w.lib_scroller.reset();
+    highlight_library_row(w, 0, false);
+    update_backdrop_from_row(&state_rc.borrow(), w);
+}
+
+fn activate_library_row(
+    state_rc: &Rc<RefCell<PlayerState>>,
+    w: &Widgets,
+    engine: &Rc<MpvEngine>,
+    row_idx: usize,
+) {
+    let action = state_rc.borrow().rows.get(row_idx).cloned();
+    match action {
+        Some(RowAction::Group(g)) => {
+            state_rc.borrow_mut().drill = DrillState::Tracks {
+                title: g.title,
+                tracks: g.tracks,
+            };
+            rebuild_library_list(state_rc, w, engine);
+        }
+        Some(RowAction::PlayTrack { queue, queue_pos }) => {
+            state_rc.borrow_mut().queue = queue;
+            play_queue_index(state_rc, w, engine, queue_pos);
+            w.stack.set_visible_child_name("now-playing");
+        }
+        None => {}
+    }
+}
+
+fn play_queue_index(
+    state_rc: &Rc<RefCell<PlayerState>>,
+    w: &Widgets,
+    engine: &Rc<MpvEngine>,
+    queue_pos: usize,
+) {
+    let path_opt = {
+        let mut st = state_rc.borrow_mut();
+        if queue_pos >= st.queue.len() {
+            return;
+        }
+        st.queue_pos = Some(queue_pos);
+        st.paused = false;
+        st.position = 0.0;
+        st.duration = 0.0;
+        st.current_track().map(|t| t.path.clone())
+    };
+    if let Some(p) = path_opt {
+        engine.load(p);
+    }
+    let st = state_rc.borrow();
+    sync_now_playing_ui(&st, w);
+    drop(st);
+    rebuild_queue_list(&state_rc.borrow(), w, state_rc, engine);
+}
+
+fn play_next(
+    state_rc: &Rc<RefCell<PlayerState>>,
+    w: &Widgets,
+    engine: &Rc<MpvEngine>,
+    from_eof: bool,
+) {
+    let next_idx = {
+        let mut st = state_rc.borrow_mut();
+        let len = st.queue.len();
+        if len == 0 {
+            return;
+        }
+        let cur = st.queue_pos.unwrap_or(0);
+        if from_eof && st.repeat == RepeatMode::One {
+            Some(cur)
+        } else if st.shuffle && len > 1 {
+            let r = (st.next_seed() as usize) % (len - 1);
+            Some(if r >= cur { r + 1 } else { r })
+        } else if cur + 1 < len {
+            Some(cur + 1)
+        } else if st.repeat == RepeatMode::All || !from_eof {
+            Some(0)
+        } else {
+            st.paused = true;
+            None
+        }
+    };
+    if let Some(idx) = next_idx {
+        play_queue_index(state_rc, w, engine, idx);
+    } else {
+        engine.stop();
+        sync_now_playing_ui(&state_rc.borrow(), w);
+    }
+}
+
+fn play_prev(state_rc: &Rc<RefCell<PlayerState>>, w: &Widgets, engine: &Rc<MpvEngine>) {
+    let (restart, prev_idx) = {
+        let st = state_rc.borrow();
+        let len = st.queue.len();
+        if len == 0 {
+            return;
+        }
+        if st.position > 4.0 {
+            (true, None)
+        } else {
+            let cur = st.queue_pos.unwrap_or(0);
+            let p = if cur > 0 { cur - 1 } else { len - 1 };
+            (false, Some(p))
+        }
+    };
+    if restart {
+        engine.seek_abs(0.0);
+    } else if let Some(idx) = prev_idx {
+        play_queue_index(state_rc, w, engine, idx);
+    }
+}
+
+fn toggle_play_pause(state_rc: &Rc<RefCell<PlayerState>>, w: &Widgets, engine: &Rc<MpvEngine>) {
+    let has_track = state_rc.borrow().queue_pos.is_some();
+    if !has_track {
+        // Start first track from library if nothing is queued yet.
+        let first_track = if state_rc.borrow().library.tracks.is_empty() {
+            None
+        } else {
+            let q: Vec<usize> = (0..state_rc.borrow().library.tracks.len()).collect();
+            state_rc.borrow_mut().queue = q;
+            Some(0)
+        };
+        if let Some(idx) = first_track {
+            play_queue_index(state_rc, w, engine, idx);
+        }
+        return;
+    }
+    engine.toggle_pause();
+    let mut st = state_rc.borrow_mut();
+    st.paused = !st.paused;
+    sync_now_playing_ui(&st, w);
+}
+
+fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
+    neotv_core::init_dark_theme(MUSIC_CSS);
+    register_icon_paths();
+
+    let uk = is_ukrainian();
+    let unknown_lbl = if uk { "Невідомо" } else { "Unknown" };
+    let music_roots = library::discover_music_roots();
+    let initial_fp = library::library_fingerprint(&music_roots);
+    let lib = library::scan_libraries(&music_roots, unknown_lbl);
+
+    let engine = Rc::new(MpvEngine::spawn());
+
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title(if uk { "NeoTV Музика" } else { "NeoTV Music" })
+        .default_width(1280)
+        .default_height(720)
+        .build();
+    window.add_css_class("neotv-music-window");
+
+    // ── View 1: Library (matches Figma Images 1 & 2) ──────────────────────
+    let lib_bd_widget = ArtistBackdrop::default();
+    lib_bd_widget.set_hexpand(true);
+    lib_bd_widget.set_vexpand(true);
+    lib_bd_widget.set_playing(true);
+    let lib_backdrop = GalleryLoader::new(lib_bd_widget);
+
+    let lib_scrim = gtk4::Box::new(Orientation::Vertical, 0);
+    lib_scrim.add_css_class("neotv-music-scrim");
+    lib_scrim.set_hexpand(true);
+    lib_scrim.set_vexpand(true);
+    lib_scrim.set_can_target(false);
+
+    // Top-left hamburger menu button
+    let menu_btn = Button::from_icon_name("format-justify-fill-symbolic");
+    menu_btn.add_css_class("neotv-menu-btn");
+    menu_btn.set_has_frame(false);
+    menu_btn.set_can_focus(false);
+    menu_btn.set_halign(Align::Start);
+
+    let menu_box = gtk4::Box::new(Orientation::Vertical, 6);
+    menu_box.add_css_class("neotv-pop-box");
+    let pick_folder_btn = Button::with_label(if uk {
+        "Вибрати папку музики..."
+    } else {
+        "Choose Music Folder..."
+    });
+    pick_folder_btn.add_css_class("neotv-pop-item");
+    let rescan_btn = Button::with_label(if uk {
+        "Оновити бібліотеку"
+    } else {
+        "Rescan Library"
+    });
+    rescan_btn.add_css_class("neotv-pop-item");
+    let fetch_meta_btn = Button::with_label(if uk {
+        "Підтягнути теги й обкладинки (MusicBrainz / Last.fm)"
+    } else {
+        "Fetch Tags & Covers (MusicBrainz / Last.fm)"
+    });
+    fetch_meta_btn.add_css_class("neotv-pop-item");
+    menu_box.append(&pick_folder_btn);
+    menu_box.append(&rescan_btn);
+    menu_box.append(&fetch_meta_btn);
+
+    let menu_pop = Popover::new();
+    menu_pop.set_parent(&menu_btn);
+    menu_pop.set_child(Some(&menu_box));
+    menu_pop.add_css_class("neotv-popover");
+
+    let pop_c = menu_pop.clone();
+    menu_btn.connect_clicked(move |_| pop_c.popup());
+
+    let title_lbl = Label::new(Some(if uk { "Музика" } else { "Music" }));
+    title_lbl.add_css_class("neotv-music-title");
+    title_lbl.set_halign(Align::Start);
+
+    let mut tab_btns = Vec::new();
+    let tabs_row = gtk4::Box::new(Orientation::Horizontal, 32);
+    tabs_row.add_css_class("neotv-tabs-row");
+    for tab in LibraryTab::ALL {
+        let btn = Button::with_label(tab.label(uk));
+        btn.add_css_class("neotv-tab-btn");
+        btn.set_has_frame(false);
+        btn.set_can_focus(false);
+        tabs_row.append(&btn);
+        tab_btns.push(btn);
+    }
+    let now_playing_tab_btn = Button::with_label(if uk {
+        "Відтворюється зараз"
+    } else {
+        "Now Playing"
+    });
+    now_playing_tab_btn.add_css_class("neotv-tab-btn");
+    now_playing_tab_btn.add_css_class("neotv-np-tab");
+    now_playing_tab_btn.set_has_frame(false);
+    now_playing_tab_btn.set_can_focus(false);
+    now_playing_tab_btn.set_valign(Align::Center);
+    now_playing_tab_btn.set_visible(false);
+    tabs_row.append(&now_playing_tab_btn);
+    let tab_buttons = Rc::new(tab_btns);
+
+    // Drill-down header (visible only inside Artist/Album/Genre tracks view)
+    let (drill_back_btn, _) = make_round_btn("go-previous-symbolic", 42, 22, "is-small");
+    let drill_title = Label::new(None);
+    drill_title.add_css_class("neotv-drill-title");
+    drill_title.set_halign(Align::Start);
+    let drill_header = gtk4::Box::new(Orientation::Horizontal, 16);
+    drill_header.add_css_class("neotv-drill-header");
+    drill_header.append(&drill_back_btn);
+    drill_header.append(&drill_title);
+    drill_header.set_visible(false);
+
+    let list_box = ListBox::new();
+    list_box.set_selection_mode(SelectionMode::None);
+    list_box.set_can_focus(false);
+    list_box.add_css_class("neotv-lib-list");
+
+    let lib_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .vexpand(true)
+        .hexpand(true)
+        .can_focus(false)
+        .child(&list_box)
+        .build();
+    lib_scroll.add_css_class("neotv-lib-scroll");
+    let lib_scroller = SmoothScroller::new(lib_scroll.vadjustment());
+
+    let empty_label = Label::new(None);
+    empty_label.add_css_class("neotv-empty-label");
+    empty_label.set_justify(gtk4::Justification::Center);
+    empty_label.set_vexpand(true);
+    empty_label.set_visible(false);
+
+    let header_col = gtk4::Box::new(Orientation::Vertical, 6);
+    header_col.add_css_class("neotv-lib-header");
+    header_col.append(&menu_btn);
+    header_col.append(&title_lbl);
+    header_col.append(&tabs_row);
+    header_col.append(&drill_header);
+
+    let lib_content = gtk4::Box::new(Orientation::Vertical, 8);
+    lib_content.set_hexpand(true);
+    lib_content.set_vexpand(true);
+    lib_content.append(&header_col);
+    lib_content.append(&lib_scroll);
+    lib_content.append(&empty_label);
+
+    let lib_overlay = Overlay::new();
+    lib_overlay.set_hexpand(true);
+    lib_overlay.set_vexpand(true);
+    lib_overlay.set_child(Some(lib_backdrop.widget()));
+    lib_overlay.add_overlay(&lib_scrim);
+    lib_overlay.add_overlay(&lib_content);
+
+    // ── View 2: Fullscreen Now Playing (matches Figma Image 3) ────────────
+    let np_bd_widget = ArtistBackdrop::default();
+    np_bd_widget.set_hexpand(true);
+    np_bd_widget.set_vexpand(true);
+    np_bd_widget.set_playing(false);
+    let np_backdrop = GalleryLoader::new(np_bd_widget);
+
+    let np_scrim = gtk4::Box::new(Orientation::Vertical, 0);
+    np_scrim.add_css_class("neotv-np-scrim");
+    np_scrim.set_hexpand(true);
+    np_scrim.set_vexpand(true);
+    np_scrim.set_can_target(false);
+
+    let (np_back_btn, _) = make_round_btn("go-previous-symbolic", 44, 22, "is-np-back");
+    np_back_btn.set_halign(Align::Start);
+    np_back_btn.set_valign(Align::Start);
+
+    let np_status_hint = Label::new(None);
+    np_status_hint.add_css_class("neotv-status-hint");
+    np_status_hint.set_halign(Align::End);
+    np_status_hint.set_visible(false);
+
+    let np_top_bar = CenterBox::new();
+    np_top_bar.add_css_class("neotv-np-top");
+    np_top_bar.add_css_class("neotv-np-chrome");
+    np_top_bar.set_start_widget(Some(&np_back_btn));
+    np_top_bar.set_end_widget(Some(&np_status_hint));
+
+    let np_artist = Label::new(Some(if uk { "Не вибрано" } else { "Nothing Playing" }));
+    np_artist.add_css_class("neotv-np-artist");
+    np_artist.set_halign(Align::Start);
+    np_artist.set_ellipsize(pango::EllipsizeMode::End);
+
+    let np_title = Label::new(None);
+    np_title.add_css_class("neotv-np-title");
+    np_title.set_halign(Align::Start);
+    np_title.set_ellipsize(pango::EllipsizeMode::End);
+
+    let np_time_cur = Label::new(Some("0:00"));
+    np_time_cur.add_css_class("neotv-np-time");
+    let np_time_sep = Label::new(Some(" / "));
+    np_time_sep.add_css_class("neotv-np-time");
+    let np_time_tot = Label::new(Some("0:00"));
+    np_time_tot.add_css_class("neotv-np-time");
+    let np_times = gtk4::Box::new(Orientation::Horizontal, 0);
+    np_times.set_margin_top(6);
+    np_times.append(&np_time_cur);
+    np_times.append(&np_time_sep);
+    np_times.append(&np_time_tot);
+
+    let np_meta_col = gtk4::Box::new(Orientation::Vertical, 4);
+    np_meta_col.set_valign(Align::End);
+    np_meta_col.set_hexpand(true);
+    np_meta_col.append(&np_artist);
+    np_meta_col.append(&np_title);
+    np_meta_col.append(&np_times);
+
+    let np_cover = Image::new();
+    np_cover.set_pixel_size(158);
+    np_cover.set_size_request(158, 158);
+    np_cover.set_halign(Align::Center);
+    np_cover.set_valign(Align::Center);
+    np_cover.set_hexpand(false);
+    np_cover.set_vexpand(false);
+    np_cover.set_visible(false);
+    let np_cover_fallback = Image::from_icon_name("audio-x-generic-symbolic");
+    np_cover_fallback.set_pixel_size(64);
+    np_cover_fallback.set_halign(Align::Center);
+    np_cover_fallback.set_valign(Align::Center);
+    np_cover_fallback.set_hexpand(true);
+    np_cover_fallback.set_vexpand(true);
+    np_cover_fallback.add_css_class("neotv-placeholder-icon");
+    let np_cover_box = gtk4::Box::new(Orientation::Vertical, 0);
+    np_cover_box.set_size_request(158, 158);
+    np_cover_box.set_hexpand(false);
+    np_cover_box.set_vexpand(false);
+    np_cover_box.set_overflow(Overflow::Hidden);
+    np_cover_box.add_css_class("neotv-np-cover");
+    np_cover_box.append(&np_cover);
+    np_cover_box.append(&np_cover_fallback);
+
+    let np_info_row = gtk4::Box::new(Orientation::Horizontal, 28);
+    np_info_row.add_css_class("neotv-np-info");
+    np_info_row.add_css_class("neotv-np-chrome");
+    np_info_row.set_valign(Align::End);
+    np_info_row.append(&np_meta_col);
+    np_info_row.append(&np_cover_box);
+
+    let np_seek = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.001);
+    np_seek.set_draw_value(false);
+    np_seek.set_hexpand(true);
+    np_seek.add_css_class("neotv-np-seek");
+
+    let (np_queue_btn, _) = make_round_btn("view-list-symbolic", 48, 22, "");
+    let (np_prev_btn, _) = make_round_btn("media-skip-backward-symbolic", 50, 22, "");
+    let (np_play_btn, np_play_icon) =
+        make_round_btn("media-playback-start-symbolic", 68, 30, "is-primary");
+    let (np_next_btn, _) = make_round_btn("media-skip-forward-symbolic", 50, 22, "");
+    let (np_shuffle_btn, _) = make_round_btn("media-playlist-shuffle-symbolic", 48, 20, "");
+    let (np_repeat_btn, np_repeat_icon) =
+        make_round_btn("media-playlist-repeat-symbolic", 48, 20, "");
+
+    let np_center_controls = gtk4::Box::new(Orientation::Horizontal, 26);
+    np_center_controls.set_halign(Align::Center);
+    np_center_controls.append(&np_prev_btn);
+    np_center_controls.append(&np_play_btn);
+    np_center_controls.append(&np_next_btn);
+
+    let np_right_controls = gtk4::Box::new(Orientation::Horizontal, 18);
+    np_right_controls.set_halign(Align::End);
+    np_right_controls.append(&np_shuffle_btn);
+    np_right_controls.append(&np_repeat_btn);
+
+    let np_transport = CenterBox::new();
+    np_transport.add_css_class("neotv-np-transport");
+    np_transport.add_css_class("neotv-np-chrome");
+    np_transport.set_start_widget(Some(&np_queue_btn));
+    np_transport.set_center_widget(Some(&np_center_controls));
+    np_transport.set_end_widget(Some(&np_right_controls));
+
+    let np_bottom = gtk4::Box::new(Orientation::Vertical, 18);
+    np_bottom.set_valign(Align::End);
+    np_bottom.append(&np_info_row);
+    np_bottom.append(&np_seek);
+    np_bottom.append(&np_transport);
+
+    let np_main_col = gtk4::Box::new(Orientation::Vertical, 0);
+    np_main_col.set_hexpand(true);
+    np_main_col.set_vexpand(true);
+    let np_spacer = gtk4::Box::new(Orientation::Vertical, 0);
+    np_spacer.set_vexpand(true);
+    np_main_col.append(&np_top_bar);
+    np_main_col.append(&np_spacer);
+    np_main_col.append(&np_bottom);
+
+    // Slide-out frosted Queue overlay
+    let queue_title = Label::new(Some(if uk { "Черга відтворення" } else { "Up Next" }));
+    queue_title.add_css_class("neotv-queue-header");
+    queue_title.set_halign(Align::Start);
+
+    let queue_list = ListBox::new();
+    queue_list.set_selection_mode(SelectionMode::None);
+    queue_list.set_can_focus(false);
+    queue_list.add_css_class("neotv-lib-list");
+    let queue_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .vexpand(true)
+        .can_focus(false)
+        .child(&queue_list)
+        .build();
+    let queue_scroller = SmoothScroller::new(queue_scroll.vadjustment());
+
+    let queue_panel = gtk4::Box::new(Orientation::Vertical, 12);
+    queue_panel.add_css_class("neotv-queue-panel");
+    queue_panel.set_size_request(400, -1);
+    queue_panel.append(&queue_title);
+    queue_panel.append(&queue_scroll);
+
+    let queue_revealer = Revealer::builder()
+        .transition_type(RevealerTransitionType::SlideRight)
+        .transition_duration(200)
+        .reveal_child(false)
+        .halign(Align::Start)
+        .valign(Align::Fill)
+        .child(&queue_panel)
+        .build();
+
+    let np_overlay = Overlay::new();
+    np_overlay.set_hexpand(true);
+    np_overlay.set_vexpand(true);
+    np_overlay.set_child(Some(np_backdrop.widget()));
+    np_overlay.add_overlay(&np_scrim);
+    np_overlay.add_overlay(&np_main_col);
+    np_overlay.add_overlay(&queue_revealer);
+
+    let stack = Stack::new();
+    stack.set_transition_type(StackTransitionType::Crossfade);
+    stack.set_transition_duration(220);
+    stack.add_named(&lib_overlay, Some("library"));
+    stack.add_named(&np_overlay, Some("now-playing"));
+    stack.set_visible_child_name("library");
+
+    // Auto-hide Now Playing controls after 10s of inactivity, leaving only the seek bar visible.
+    let chrome_widgets: Rc<[gtk4::Widget; 3]> = Rc::new([
+        np_top_bar.clone().upcast(),
+        np_info_row.clone().upcast(),
+        np_transport.clone().upcast(),
+    ]);
+    let idle_gen = Rc::new(Cell::new(0u64));
+    let poke_idle = {
+        let chrome = chrome_widgets.clone();
+        let gen_rc = idle_gen.clone();
+        let q_rev = queue_revealer.clone();
+        let stk = stack.clone();
+        Rc::new(move || {
+            for w in chrome.iter() {
+                w.remove_css_class("is-idle");
+            }
+            let ticket = gen_rc.get().wrapping_add(1);
+            gen_rc.set(ticket);
+            if stk.visible_child_name().as_deref() != Some("now-playing") {
+                return;
+            }
+            let chrome_t = chrome.clone();
+            let gen_t = gen_rc.clone();
+            let q_t = q_rev.clone();
+            let stk_t = stk.clone();
+            glib::timeout_add_local_once(Duration::from_secs(10), move || {
+                if gen_t.get() == ticket
+                    && stk_t.visible_child_name().as_deref() == Some("now-playing")
+                    && !q_t.reveals_child()
+                {
+                    for w in chrome_t.iter() {
+                        w.add_css_class("is-idle");
+                    }
+                }
+            });
+        })
+    };
+
+    {
+        let poke = poke_idle.clone();
+        stack.connect_visible_child_name_notify(move |_| {
+            poke();
+        });
+    }
+    {
+        let poke = poke_idle.clone();
+        queue_revealer.connect_reveal_child_notify(move |_| {
+            poke();
+        });
+    }
+    {
+        let motion = EventControllerMotion::new();
+        let poke = poke_idle.clone();
+        motion.connect_motion(move |_, _, _| {
+            poke();
+        });
+        np_overlay.add_controller(motion);
+    }
+    {
+        let click = gtk4::GestureClick::new();
+        let poke = poke_idle.clone();
+        click.connect_pressed(move |_, _, _, _| {
+            poke();
+        });
+        np_overlay.add_controller(click);
+    }
+
+    window.set_content(Some(&stack));
+
+    // Track real pointer movement (>3px delta) so stationary cursors never hijack tab focus.
+    let last_mouse_move: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let last_mouse_pos: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
+    {
+        let win_motion = EventControllerMotion::new();
+        let lm = last_mouse_move.clone();
+        let lp = last_mouse_pos.clone();
+        win_motion.connect_motion(move |_, x, y| {
+            if let Some((px, py)) = lp.get()
+                && (x - px).abs() + (y - py).abs() > 3.0
+            {
+                lm.set(Some(Instant::now()));
+            }
+            lp.set(Some((x, y)));
+        });
+        window.add_controller(win_motion);
+    }
+
+    let state = Rc::new(RefCell::new(PlayerState {
+        library: lib,
+        active_tab: LibraryTab::Albums,
+        drill: DrillState::None,
+        rows: Vec::new(),
+        focused_row: 0,
+        np_focus: 2,
+        queue_focus: 0,
+        queue: Vec::new(),
+        queue_pos: None,
+        paused: true,
+        position: 0.0,
+        duration: 0.0,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        shuffle_seed: 0xC0FF_EE42_1234_5678,
+        mpv_unavailable: None,
+        seeking_guard: false,
+        uk,
+    }));
+
+    let np_transport_btns = Rc::new([
+        np_queue_btn.clone(),
+        np_prev_btn.clone(),
+        np_play_btn.clone(),
+        np_next_btn.clone(),
+        np_shuffle_btn.clone(),
+        np_repeat_btn.clone(),
+    ]);
+
+    let widgets = Widgets {
+        window: window.clone(),
+        stack: stack.clone(),
+        lib_backdrop,
+        np_backdrop,
+        tab_buttons: tab_buttons.clone(),
+        now_playing_tab_btn: now_playing_tab_btn.clone(),
+        drill_header,
+        drill_title,
+        list_box,
+        lib_scroll,
+        lib_scroller,
+        last_mouse_move,
+        empty_label,
+        np_cover,
+        np_cover_fallback,
+        np_artist,
+        np_title,
+        np_time_cur,
+        np_time_tot,
+        np_seek: np_seek.clone(),
+        np_play_icon,
+        np_shuffle_btn: np_shuffle_btn.clone(),
+        np_repeat_btn: np_repeat_btn.clone(),
+        np_repeat_icon,
+        np_transport_btns,
+        np_status_hint,
+        queue_revealer: queue_revealer.clone(),
+        queue_scroll,
+        queue_scroller,
+        queue_list,
+    };
+
+    apply_np_focus(&widgets, 2);
+
+    rebuild_library_list(&state, &widgets, &engine);
+    sync_now_playing_ui(&state.borrow(), &widgets);
+
+    // Optional CLI file playback support
+    if let Some(first_file) = cli_paths.into_iter().find(|p| p.is_file()) {
+        let track = Track {
+            title: first_file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Track")
+                .to_string(),
+            artist: unknown_lbl.to_string(),
+            album: unknown_lbl.to_string(),
+            genre: unknown_lbl.to_string(),
+            year: None,
+            track_number: 1,
+            cover_path: None,
+            backdrop_path: None,
+            path: first_file,
+        };
+        let idx = {
+            let mut st = state.borrow_mut();
+            let i = st.library.tracks.len();
+            st.library.tracks.push(track);
+            st.queue = vec![i];
+            i
+        };
+        play_queue_index(&state, &widgets, &engine, 0.min(idx));
+        widgets.stack.set_visible_child_name("now-playing");
+    }
+
+    // Wire tab clicks
+    for (idx, btn) in tab_buttons.iter().enumerate() {
+        let tab = LibraryTab::ALL[idx];
+        let st_c = state.clone();
+        let w_c = widgets.clone();
+        let eng_c = engine.clone();
+        btn.connect_clicked(move |_| {
+            {
+                let mut st = st_c.borrow_mut();
+                st.active_tab = tab;
+                st.drill = DrillState::None;
+            }
+            rebuild_library_list(&st_c, &w_c, &eng_c);
+        });
+    }
+
+    // Wire drill-down back & Now Playing back
+    {
+        let st_c = state.clone();
+        let w_c = widgets.clone();
+        let eng_c = engine.clone();
+        drill_back_btn.connect_clicked(move |_| {
+            st_c.borrow_mut().drill = DrillState::None;
+            rebuild_library_list(&st_c, &w_c, &eng_c);
+        });
+    }
+    {
+        let w_c = widgets.clone();
+        np_back_btn.connect_clicked(move |_| {
+            w_c.queue_revealer.set_reveal_child(false);
+            w_c.stack.set_visible_child_name("library");
+        });
+    }
+    {
+        let st_c = state.clone();
+        let w_c = widgets.clone();
+        now_playing_tab_btn.connect_clicked(move |_| {
+            st_c.borrow_mut().np_focus = 2;
+            apply_np_focus(&w_c, 2);
+            w_c.stack.set_visible_child_name("now-playing");
+        });
+    }
+    {
+        let st_c = state.clone();
+        let w_c = widgets.clone();
+        let rev = queue_revealer.clone();
+        np_queue_btn.connect_clicked(move |_| {
+            let next_open = !rev.reveals_child();
+            if next_open {
+                let qf = st_c.borrow().queue_pos.unwrap_or(0);
+                st_c.borrow_mut().queue_focus = qf;
+                highlight_queue_row(&w_c, qf, true);
+            }
+            rev.set_reveal_child(next_open);
+        });
+    }
+
+    // Wire Now Playing transport buttons
+    {
+        let st_c = state.clone();
+        let w_c = widgets.clone();
+        let eng_c = engine.clone();
+        np_play_btn.connect_clicked(move |_| toggle_play_pause(&st_c, &w_c, &eng_c));
+    }
+    {
+        let st_c = state.clone();
+        let w_c = widgets.clone();
+        let eng_c = engine.clone();
+        np_next_btn.connect_clicked(move |_| play_next(&st_c, &w_c, &eng_c, false));
+    }
+    {
+        let st_c = state.clone();
+        let w_c = widgets.clone();
+        let eng_c = engine.clone();
+        np_prev_btn.connect_clicked(move |_| play_prev(&st_c, &w_c, &eng_c));
+    }
+    {
+        let st_c = state.clone();
+        let w_c = widgets.clone();
+        np_shuffle_btn.connect_clicked(move |_| {
+            let mut st = st_c.borrow_mut();
+            st.shuffle = !st.shuffle;
+            sync_now_playing_ui(&st, &w_c);
+        });
+    }
+    {
+        let st_c = state.clone();
+        let w_c = widgets.clone();
+        np_repeat_btn.connect_clicked(move |_| {
+            let mut st = st_c.borrow_mut();
+            st.repeat = st.repeat.next();
+            sync_now_playing_ui(&st, &w_c);
+        });
+    }
+
+    // Wire seek bar
+    {
+        let st_c = state.clone();
+        let eng_c = engine.clone();
+        let w_c = widgets.clone();
+        let poke_s = poke_idle.clone();
+        np_seek.connect_change_value(move |_: &Scale, _, val| {
+            poke_s();
+            let dur = st_c.borrow().duration;
+            if dur > 0.0 {
+                let target = (val.clamp(0.0, 1.0)) * dur;
+                st_c.borrow_mut().position = target;
+                eng_c.seek_abs(target);
+                w_c.np_time_cur.set_text(&format_time(target));
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    // Wire hamburger menu actions (rescan, metadata enrichment & choose folder)
+    let spawn_meta_sweep = {
+        let st_s = state.clone();
+        let w_s = widgets.clone();
+        let eng_s = engine.clone();
+        Rc::new(move || {
+            let jobs: Vec<(String, String, bool)> = {
+                let st = st_s.borrow();
+                st.library
+                    .albums
+                    .iter()
+                    .map(|a| (a.subtitle.clone(), a.title.clone(), a.image_path.is_none()))
+                    .collect()
+            };
+            let roots = st_s.borrow().library.roots.clone();
+            let unk = if st_s.borrow().uk { "Невідомо" } else { "Unknown" }.to_string();
+            let (tx, rx) = mpsc::channel::<MusicLibrary>();
+            thread::Builder::new()
+                .name("neotv-music-meta".into())
+                .spawn(move || {
+                    let cfg = metadata::load_config();
+                    let mut any_updated = false;
+                    for (artist, album, need_cover) in jobs {
+                        if metadata::fetch_album_metadata(&artist, &album, need_cover, &roots, &cfg)
+                        {
+                            any_updated = true;
+                        }
+                        thread::sleep(Duration::from_millis(1100));
+                    }
+                    if any_updated {
+                        let _ = tx.send(library::scan_libraries(&roots, &unk));
+                    }
+                })
+                .ok();
+            let st_r = st_s.clone();
+            let w_r = w_s.clone();
+            let eng_r = eng_s.clone();
+            glib::timeout_add_local(Duration::from_millis(800), move || match rx.try_recv() {
+                Ok(new_lib) => {
+                    st_r.borrow_mut().library = new_lib;
+                    rebuild_library_list(&st_r, &w_r, &eng_r);
+                    sync_now_playing_ui(&st_r.borrow(), &w_r);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            });
+        })
+    };
+
+    {
+        let pop_c = menu_pop.clone();
+        let sweep = spawn_meta_sweep.clone();
+        fetch_meta_btn.connect_clicked(move |_| {
+            pop_c.popdown();
+            sweep();
+        });
+    }
+    // Kick off a polite background MusicBrainz/Last.fm sweep automatically on startup.
+    spawn_meta_sweep();
+
+    {
+        let pop_c = menu_pop.clone();
+        let st_c = state.clone();
+        let w_c = widgets.clone();
+        let eng_c = engine.clone();
+        rescan_btn.connect_clicked(move |_| {
+            pop_c.popdown();
+            let roots = library::discover_music_roots();
+            let unk = if st_c.borrow().uk { "Невідомо" } else { "Unknown" };
+            st_c.borrow_mut().library = library::scan_libraries(&roots, unk);
+            st_c.borrow_mut().drill = DrillState::None;
+            rebuild_library_list(&st_c, &w_c, &eng_c);
+        });
+    }
+    {
+        let pop_c = menu_pop.clone();
+        let st_c = state.clone();
+        let w_c = widgets.clone();
+        let eng_c = engine.clone();
+        let win_c = window.clone();
+        pick_folder_btn.connect_clicked(move |_| {
+            pop_c.popdown();
+            let dialog = FileDialog::builder()
+                .title(if st_c.borrow().uk {
+                    "Виберіть папку з музикою"
+                } else {
+                    "Select Music Folder"
+                })
+                .modal(true)
+                .build();
+            let st_d = st_c.clone();
+            let w_d = w_c.clone();
+            let eng_d = eng_c.clone();
+            dialog.select_folder(Some(&win_c), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                {
+                    library::save_music_root(&path);
+                    let roots = library::discover_music_roots();
+                    let unk = if st_d.borrow().uk { "Невідомо" } else { "Unknown" };
+                    st_d.borrow_mut().library = library::scan_libraries(&roots, unk);
+                    st_d.borrow_mut().drill = DrillState::None;
+                    rebuild_library_list(&st_d, &w_d, &eng_d);
+                }
+            });
+        });
+    }
+
+    // Wire TV remote / keyboard controls (Capture phase stops ScrolledWindow from hijacking Up/Down)
+    let keys = EventControllerKey::new();
+    keys.set_propagation_phase(PropagationPhase::Capture);
+    let st_k = state.clone();
+    let w_k = widgets.clone();
+    let eng_k = engine.clone();
+    let poke_k = poke_idle.clone();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        let on_np = w_k.stack.visible_child_name().as_deref() == Some("now-playing");
+        if on_np {
+            poke_k();
+        }
+        match key {
+            Key::space | Key::AudioPlay | Key::AudioPause => {
+                toggle_play_pause(&st_k, &w_k, &eng_k);
+                glib::Propagation::Stop
+            }
+            Key::AudioNext => {
+                play_next(&st_k, &w_k, &eng_k, false);
+                glib::Propagation::Stop
+            }
+            Key::AudioPrev => {
+                play_prev(&st_k, &w_k, &eng_k);
+                glib::Propagation::Stop
+            }
+            Key::AudioRaiseVolume => {
+                thread::spawn(|| {
+                    telemetry::step_volume(5);
+                });
+                glib::Propagation::Stop
+            }
+            Key::AudioLowerVolume => {
+                thread::spawn(|| {
+                    telemetry::step_volume(-5);
+                });
+                glib::Propagation::Stop
+            }
+            Key::AudioMute => {
+                telemetry::toggle_mute();
+                glib::Propagation::Stop
+            }
+            Key::s => {
+                let mut st = st_k.borrow_mut();
+                st.shuffle = !st.shuffle;
+                sync_now_playing_ui(&st, &w_k);
+                glib::Propagation::Stop
+            }
+            Key::r => {
+                let mut st = st_k.borrow_mut();
+                st.repeat = st.repeat.next();
+                sync_now_playing_ui(&st, &w_k);
+                glib::Propagation::Stop
+            }
+            Key::Tab | Key::n => {
+                if on_np {
+                    w_k.queue_revealer.set_reveal_child(false);
+                    w_k.stack.set_visible_child_name("library");
+                } else if st_k.borrow().queue_pos.is_some() {
+                    st_k.borrow_mut().np_focus = 2;
+                    apply_np_focus(&w_k, 2);
+                    w_k.stack.set_visible_child_name("now-playing");
+                }
+                glib::Propagation::Stop
+            }
+            Key::Escape | Key::BackSpace | Key::Back => {
+                if w_k.queue_revealer.reveals_child() {
+                    w_k.queue_revealer.set_reveal_child(false);
+                } else if on_np {
+                    w_k.stack.set_visible_child_name("library");
+                } else if matches!(st_k.borrow().drill, DrillState::Tracks { .. }) {
+                    st_k.borrow_mut().drill = DrillState::None;
+                    rebuild_library_list(&st_k, &w_k, &eng_k);
+                } else {
+                    w_k.window.close();
+                }
+                glib::Propagation::Stop
+            }
+            Key::Left | Key::KP_Left => {
+                if on_np {
+                    if w_k.queue_revealer.reveals_child() {
+                        w_k.queue_revealer.set_reveal_child(false);
+                    } else {
+                        let focus = st_k.borrow().np_focus;
+                        if focus == 6 {
+                            eng_k.seek_rel(-10.0);
+                        } else {
+                            let next = (focus as i32 - 1).rem_euclid(6) as usize;
+                            st_k.borrow_mut().np_focus = next;
+                            apply_np_focus(&w_k, next);
+                        }
+                    }
+                } else {
+                    let open_np = {
+                        let mut st = st_k.borrow_mut();
+                        if matches!(st.drill, DrillState::Tracks { .. }) {
+                            st.drill = DrillState::None;
+                            false
+                        } else if st.active_tab == LibraryTab::Artist && st.queue_pos.is_some() {
+                            st.np_focus = 2;
+                            true
+                        } else {
+                            let i = (st.active_tab.index() as i32 - 1).rem_euclid(4) as usize;
+                            st.active_tab = LibraryTab::ALL[i];
+                            false
+                        }
+                    };
+                    if open_np {
+                        apply_np_focus(&w_k, 2);
+                        w_k.stack.set_visible_child_name("now-playing");
+                    } else {
+                        rebuild_library_list(&st_k, &w_k, &eng_k);
+                    }
+                }
+                glib::Propagation::Stop
+            }
+            Key::Right | Key::KP_Right => {
+                if on_np {
+                    if !w_k.queue_revealer.reveals_child() {
+                        let focus = st_k.borrow().np_focus;
+                        if focus == 6 {
+                            eng_k.seek_rel(10.0);
+                        } else {
+                            let next = (focus + 1) % 6;
+                            st_k.borrow_mut().np_focus = next;
+                            apply_np_focus(&w_k, next);
+                        }
+                    }
+                } else {
+                    let open_np = {
+                        let mut st = st_k.borrow_mut();
+                        if matches!(st.drill, DrillState::None)
+                            && st.active_tab == LibraryTab::Genres
+                            && st.queue_pos.is_some()
+                        {
+                            st.np_focus = 2;
+                            true
+                        } else {
+                            let i = (st.active_tab.index() + 1) % 4;
+                            st.active_tab = LibraryTab::ALL[i];
+                            st.drill = DrillState::None;
+                            false
+                        }
+                    };
+                    if open_np {
+                        apply_np_focus(&w_k, 2);
+                        w_k.stack.set_visible_child_name("now-playing");
+                    } else {
+                        rebuild_library_list(&st_k, &w_k, &eng_k);
+                    }
+                }
+                glib::Propagation::Stop
+            }
+            Key::Up | Key::KP_Up | Key::k => {
+                if on_np {
+                    if w_k.queue_revealer.reveals_child() {
+                        let qf = {
+                            let mut st = st_k.borrow_mut();
+                            let len = st.queue.len();
+                            if len > 0 {
+                                st.queue_focus = (st.queue_focus + len - 1) % len;
+                            }
+                            st.queue_focus
+                        };
+                        highlight_queue_row(&w_k, qf, true);
+                    } else {
+                        st_k.borrow_mut().np_focus = 6;
+                        apply_np_focus(&w_k, 6);
+                    }
+                } else {
+                    let next_idx = {
+                        let mut st = st_k.borrow_mut();
+                        let len = st.rows.len();
+                        if len > 0 {
+                            st.focused_row = (st.focused_row + len - 1) % len;
+                        }
+                        st.focused_row
+                    };
+                    highlight_library_row(&w_k, next_idx, true);
+                    update_backdrop_from_row(&st_k.borrow(), &w_k);
+                }
+                glib::Propagation::Stop
+            }
+            Key::Down | Key::KP_Down | Key::j => {
+                if on_np {
+                    if w_k.queue_revealer.reveals_child() {
+                        let qf = {
+                            let mut st = st_k.borrow_mut();
+                            let len = st.queue.len();
+                            if len > 0 {
+                                st.queue_focus = (st.queue_focus + 1) % len;
+                            }
+                            st.queue_focus
+                        };
+                        highlight_queue_row(&w_k, qf, true);
+                    } else if st_k.borrow().np_focus == 6 {
+                        st_k.borrow_mut().np_focus = 2;
+                        apply_np_focus(&w_k, 2);
+                    }
+                } else {
+                    let next_idx = {
+                        let mut st = st_k.borrow_mut();
+                        let len = st.rows.len();
+                        if len > 0 {
+                            st.focused_row = (st.focused_row + 1) % len;
+                        }
+                        st.focused_row
+                    };
+                    highlight_library_row(&w_k, next_idx, true);
+                    update_backdrop_from_row(&st_k.borrow(), &w_k);
+                }
+                glib::Propagation::Stop
+            }
+            Key::Return | Key::KP_Enter => {
+                if on_np {
+                    if w_k.queue_revealer.reveals_child() {
+                        let qf = st_k.borrow().queue_focus;
+                        play_queue_index(&st_k, &w_k, &eng_k, qf);
+                        w_k.queue_revealer.set_reveal_child(false);
+                    } else {
+                        let focus = st_k.borrow().np_focus;
+                        match focus {
+                            0 => {
+                                let qf = st_k.borrow().queue_pos.unwrap_or(0);
+                                st_k.borrow_mut().queue_focus = qf;
+                                highlight_queue_row(&w_k, qf, true);
+                                w_k.queue_revealer.set_reveal_child(true);
+                            }
+                            1 => play_prev(&st_k, &w_k, &eng_k),
+                            2 | 6 => toggle_play_pause(&st_k, &w_k, &eng_k),
+                            3 => play_next(&st_k, &w_k, &eng_k, false),
+                            4 => {
+                                let mut st = st_k.borrow_mut();
+                                st.shuffle = !st.shuffle;
+                                sync_now_playing_ui(&st, &w_k);
+                            }
+                            5 => {
+                                let mut st = st_k.borrow_mut();
+                                st.repeat = st.repeat.next();
+                                sync_now_playing_ui(&st, &w_k);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    let idx = st_k.borrow().focused_row;
+                    activate_library_row(&st_k, &w_k, &eng_k, idx);
+                }
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    });
+    window.add_controller(keys);
+
+    // Poll mpv IPC events every 150ms for smooth seek bar & automatic track advance.
+    {
+        let st_p = state.clone();
+        let w_p = widgets.clone();
+        let eng_p = engine.clone();
+        glib::timeout_add_local(Duration::from_millis(150), move || {
+            let events = eng_p.poll();
+            if events.is_empty() {
+                return glib::ControlFlow::Continue;
+            }
+            let mut need_next = false;
+            let mut need_sync = false;
+            let mut need_seek = false;
+            for evt in events {
+                match evt {
+                    MpvEvent::Paused(p) => {
+                        let mut st = st_p.borrow_mut();
+                        if st.paused != p {
+                            st.paused = p;
+                            need_sync = true;
+                        }
+                    }
+                    MpvEvent::Position(pos) => {
+                        st_p.borrow_mut().position = pos;
+                        need_seek = true;
+                    }
+                    MpvEvent::Duration(dur) => {
+                        st_p.borrow_mut().duration = dur;
+                        need_seek = true;
+                    }
+                    MpvEvent::TrackEnded => {
+                        need_next = true;
+                    }
+                    MpvEvent::Unavailable(msg) => {
+                        st_p.borrow_mut().mpv_unavailable = Some(msg);
+                        need_sync = true;
+                    }
+                }
+            }
+            if need_sync {
+                sync_now_playing_ui(&st_p.borrow(), &w_p);
+            } else if need_seek {
+                update_seek_ui(&st_p.borrow(), &w_p);
+            }
+            if need_next {
+                play_next(&st_p, &w_p, &eng_p, true);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    // Background auto-discovery & rescan thread (picks up newly mounted HDDs & added files automatically).
+    {
+        let (lib_tx, lib_rx) = mpsc::channel::<MusicLibrary>();
+        let unk_owned = unknown_lbl.to_string();
+        thread::Builder::new()
+            .name("neotv-music-watcher".into())
+            .spawn(move || {
+                let mut last_fp = initial_fp;
+                let mut last_roots = music_roots;
+                loop {
+                    thread::sleep(Duration::from_secs(4));
+                    let roots = library::discover_music_roots();
+                    let fp = library::library_fingerprint(&roots);
+                    if roots != last_roots || fp != last_fp {
+                        let scanned = library::scan_libraries(&roots, &unk_owned);
+                        last_roots = roots;
+                        last_fp = fp;
+                        if lib_tx.send(scanned).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let st_w = state.clone();
+        let w_w = widgets.clone();
+        let eng_w = engine.clone();
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            let mut latest = None;
+            while let Ok(lib) = lib_rx.try_recv() {
+                latest = Some(lib);
+            }
+            if let Some(new_lib) = latest {
+                // Preserve active playback track/queue across live library updates.
+                {
+                    let mut st = st_w.borrow_mut();
+                    let cur_path = st.current_track().map(|t| t.path.clone());
+                    let old_queue_paths: Vec<PathBuf> = st
+                        .queue
+                        .iter()
+                        .filter_map(|&ti| st.library.tracks.get(ti).map(|t| t.path.clone()))
+                        .collect();
+                    let path_to_idx: HashMap<PathBuf, usize> = new_lib
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| (t.path.clone(), i))
+                        .collect();
+                    let new_queue: Vec<usize> = old_queue_paths
+                        .into_iter()
+                        .filter_map(|p| path_to_idx.get(&p).copied())
+                        .collect();
+                    let new_pos = cur_path
+                        .and_then(|cp| path_to_idx.get(&cp).copied())
+                        .and_then(|idx| new_queue.iter().position(|&q| q == idx));
+                    st.library = new_lib;
+                    st.queue = new_queue;
+                    st.queue_pos = new_pos;
+                    if matches!(st.drill, DrillState::Tracks { .. }) {
+                        st.drill = DrillState::None;
+                    }
+                }
+                rebuild_library_list(&st_w, &w_w, &eng_w);
+                sync_now_playing_ui(&st_w.borrow(), &w_w);
+                rebuild_queue_list(&st_w.borrow(), &w_w, &st_w, &eng_w);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    let _ = Range::static_type();
+    window.present();
+}
+
+fn main() {
+    let cli_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.connect_activate(move |app| {
+        if app.windows().is_empty() {
+            build_ui(app, cli_paths.clone());
+        }
+    });
+    app.run();
+}

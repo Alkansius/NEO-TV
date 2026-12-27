@@ -1,0 +1,2198 @@
+//! NeoTV Video — 10-foot Movies & Music Videos library + 3-state fullscreen player
+//! with runtime-embedded `libmpv.so.2` (`GLArea`, Wayland + PipeWire + VA-API),
+//! simplified 5-way remote control wheel, rounded-pill cyan seek bar, vertical poster,
+//! auto-hiding OSD, and frosted-glass Settings panel.
+
+mod artist_backdrop;
+mod metadata;
+mod mpv_embed;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use gtk4::gdk::{Key, Texture};
+use gtk4::gdk_pixbuf::{InterpType, Pixbuf};
+use gtk4::gio::prelude::FileExt;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{
+    Adjustment, Align, Button, Entry, EventControllerKey, EventControllerMotion, FileDialog,
+    GestureClick, Image, Justification, Label, ListBox, ListBoxRow, Orientation, Overlay, Overflow,
+    PolicyType, Popover, PropagationPhase, Revealer, RevealerTransitionType, Scale, ScrolledWindow,
+    SelectionMode, Stack, StackTransitionType, gio, pango,
+};
+use libadwaita as adw;
+use libadwaita::prelude::AdwApplicationWindowExt;
+use neotv_core::telemetry;
+
+use artist_backdrop::ArtistBackdrop;
+use mpv_embed::VideoBackend;
+
+const APP_ID: &str = "org.neotv.Video";
+const VIDEO_CSS: &str = include_str!("../style.css");
+
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "mkv", "avi", "webm", "mov", "m4v", "ts", "mpg", "mpeg", "wmv", "flv",
+];
+
+const MEDIA_DIR_NAMES: &[&str] = &["media", "Media"];
+
+const SPEED_STEPS: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+const HWDEC_MODES: &[&str] = &["auto-safe", "vaapi", "no"];
+const ASPECT_MODES: &[&str] = &["auto", "16:9", "21:9", "4:3"];
+const SETTINGS_ROW_COUNT: usize = 7;
+const OSD_AUTO_HIDE_SECS: u64 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoKind {
+    Movie,
+    MusicVideo,
+    TvShow,
+    Video,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VideoRoot {
+    path: PathBuf,
+    kind: VideoKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoTab {
+    Movies,
+    MusicVideo,
+    TvShow,
+    Videos,
+}
+
+impl VideoTab {
+    const ALL: [Self; 4] = [Self::Movies, Self::MusicVideo, Self::TvShow, Self::Videos];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Movies => 0,
+            Self::MusicVideo => 1,
+            Self::TvShow => 2,
+            Self::Videos => 3,
+        }
+    }
+
+    fn label(self, uk: bool) -> &'static str {
+        match (self, uk) {
+            (Self::Movies, true) => "Фільми",
+            (Self::MusicVideo, true) => "Музичні відео",
+            (Self::TvShow, true) => "Серіали",
+            (Self::Videos, true) => "Відео",
+            (Self::Movies, false) => "Movies",
+            (Self::MusicVideo, false) => "Music video",
+            (Self::TvShow, false) => "TV Show",
+            (Self::Videos, false) => "Videos",
+        }
+    }
+
+    fn matches(self, kind: VideoKind) -> bool {
+        match self {
+            Self::Movies => kind == VideoKind::Movie,
+            Self::MusicVideo => kind == VideoKind::MusicVideo,
+            Self::TvShow => kind == VideoKind::TvShow,
+            Self::Videos => kind == VideoKind::Video,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct VideoItem {
+    path: PathBuf,
+    title: String,
+    query_key: String,
+    folder: String,
+    poster_path: Option<PathBuf>,
+    kind: VideoKind,
+}
+
+impl VideoItem {
+    fn is_music_video(&self) -> bool {
+        self.kind == VideoKind::MusicVideo
+    }
+}
+
+struct AppState {
+    roots: Vec<VideoRoot>,
+    all_items: Vec<VideoItem>,
+    visible_items: Vec<usize>,
+    active_tab: VideoTab,
+    focused_idx: usize,
+    hwdec_idx: usize,
+    aspect_idx: usize,
+    speed_idx: usize,
+    uk: bool,
+    settings_open: bool,
+    settings_focused: usize,
+    transient_msg: Option<(String, Instant)>,
+}
+
+#[derive(Clone)]
+struct SmoothScroller {
+    adj: Adjustment,
+    target: Rc<Cell<Option<f64>>>,
+    running: Rc<Cell<bool>>,
+}
+
+impl SmoothScroller {
+    fn new(adj: Adjustment) -> Self {
+        Self {
+            adj,
+            target: Rc::new(Cell::new(None)),
+            running: Rc::new(Cell::new(false)),
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        self.running.get()
+    }
+
+    fn reset(&self) {
+        self.target.set(None);
+        self.running.set(false);
+        self.adj.set_value(0.0);
+    }
+
+    fn scroll_to(&self, raw_target: f64) {
+        let max_val = (self.adj.upper() - self.adj.page_size()).max(0.0);
+        let clamped = raw_target.clamp(0.0, max_val);
+        self.target.set(Some(clamped));
+        if self.running.get() {
+            return;
+        }
+        self.running.set(true);
+        let adj = self.adj.clone();
+        let target = self.target.clone();
+        let running = self.running.clone();
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            let Some(tgt) = target.get() else {
+                running.set(false);
+                return glib::ControlFlow::Break;
+            };
+            let max_v = (adj.upper() - adj.page_size()).max(0.0);
+            let tgt = tgt.clamp(0.0, max_v);
+            let cur = adj.value();
+            let diff = tgt - cur;
+            if diff.abs() < 0.75 {
+                adj.set_value(tgt);
+                target.set(None);
+                running.set(false);
+                return glib::ControlFlow::Break;
+            }
+            adj.set_value(cur + diff * 0.24);
+            glib::ControlFlow::Continue
+        });
+    }
+}
+
+#[derive(Clone)]
+struct GalleryLoader {
+    backdrop: ArtistBackdrop,
+    tx: mpsc::Sender<(u64, PathBuf, bool)>,
+    generation: Rc<Cell<u64>>,
+    current_key: Rc<RefCell<String>>,
+}
+
+impl GalleryLoader {
+    fn new(backdrop: ArtistBackdrop) -> Self {
+        let (tx, rx) = mpsc::channel::<(u64, PathBuf, bool)>();
+        let generation = Rc::new(Cell::new(0u64));
+        let first_for_ticket = Rc::new(Cell::new(0u64));
+        let bd_c = backdrop.clone();
+        let gen_c = generation.clone();
+        glib::timeout_add_local(Duration::from_millis(120), move || {
+            let cur_gen = gen_c.get();
+            while let Ok((ticket, path, is_bd)) = rx.try_recv() {
+                if ticket != cur_gen {
+                    continue;
+                }
+                if first_for_ticket.get() != ticket {
+                    first_for_ticket.set(ticket);
+                    bd_c.set_first_photo(&path, is_bd);
+                } else if is_bd {
+                    bd_c.push_gallery_photo(&path);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+        Self {
+            backdrop,
+            tx,
+            generation,
+            current_key: Rc::new(RefCell::new(String::new())),
+        }
+    }
+
+    fn widget(&self) -> &ArtistBackdrop {
+        &self.backdrop
+    }
+
+    fn request(&self, is_music_video: bool, query_key: String, roots: Vec<PathBuf>) {
+        let full_key = format!("{is_music_video}:{query_key}");
+        if query_key.is_empty() || *self.current_key.borrow() == full_key {
+            return;
+        }
+        *self.current_key.borrow_mut() = full_key;
+        let ticket = self.generation.get().wrapping_add(1);
+        self.generation.set(ticket);
+
+        let tx = self.tx.clone();
+        let gen_c = self.generation.clone();
+        glib::timeout_add_local_once(Duration::from_millis(120), move || {
+            if gen_c.get() != ticket {
+                return;
+            }
+            thread::Builder::new()
+                .name("neotv-video-art".into())
+                .spawn(move || {
+                    metadata::resolve_video_gallery(
+                        is_music_video,
+                        &query_key,
+                        &roots,
+                        |path, is_bd| {
+                            let _ = tx.send((ticket, path, is_bd));
+                        },
+                    );
+                })
+                .ok();
+        });
+    }
+}
+
+thread_local! {
+    static POSTER_CACHE: RefCell<HashMap<(PathBuf, i32, i32), Texture>> = RefCell::new(HashMap::new());
+}
+
+fn load_cropped_texture(path: &Path, tw: i32, th: i32) -> Option<Texture> {
+    let key = (path.to_path_buf(), tw, th);
+    if let Some(tex) = POSTER_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(tex);
+    }
+    let pb = Pixbuf::from_file(path).ok()?;
+    let w = pb.width();
+    let h = pb.height();
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let target_ratio = tw as f64 / th as f64;
+    let src_ratio = w as f64 / h as f64;
+    let (cw, ch) = if src_ratio > target_ratio {
+        (((h as f64) * target_ratio).round() as i32, h)
+    } else {
+        (w, ((w as f64) / target_ratio).round() as i32)
+    };
+    let ox = ((w - cw) / 2).max(0);
+    let oy = ((h - ch) / 2).max(0);
+    let cropped = pb.new_subpixbuf(ox, oy, cw.max(1).min(w), ch.max(1).min(h));
+    let scaled = cropped.scale_simple(tw, th, InterpType::Bilinear)?;
+    #[allow(deprecated)]
+    let tex = Texture::for_pixbuf(&scaled);
+    POSTER_CACHE.with(|c| {
+        c.borrow_mut().insert(key, tex.clone());
+    });
+    Some(tex)
+}
+
+fn is_ukrainian() -> bool {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_ascii_lowercase().starts_with("uk");
+            }
+        }
+    }
+    false
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn config_path() -> PathBuf {
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config"));
+    base.join("neotv").join("video.conf")
+}
+
+fn push_unique_root(
+    out: &mut Vec<VideoRoot>,
+    seen: &mut HashSet<PathBuf>,
+    path: PathBuf,
+    kind: VideoKind,
+) {
+    if !path.is_dir() {
+        return;
+    }
+    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if seen.insert(key) {
+        out.push(VideoRoot { path, kind });
+    }
+}
+
+fn match_media_subdir_kind(name: &str) -> Option<VideoKind> {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "movies" | "movie" | "films" | "фільми"
+    ) {
+        Some(VideoKind::Movie)
+    } else if matches!(
+        lower.as_str(),
+        "music video"
+            | "music videos"
+            | "muscic video"
+            | "music-video"
+            | "clips"
+            | "музичні відео"
+            | "кліпи"
+    ) {
+        Some(VideoKind::MusicVideo)
+    } else if matches!(
+        lower.as_str(),
+        "tv show" | "tv shows" | "tv-shows" | "series" | "shows" | "серіали"
+    ) {
+        Some(VideoKind::TvShow)
+    } else if matches!(lower.as_str(), "videos" | "video" | "відео") {
+        Some(VideoKind::Video)
+    } else {
+        None
+    }
+}
+
+fn push_media_subroots(out: &mut Vec<VideoRoot>, seen: &mut HashSet<PathBuf>, base: &Path) {
+    // Strict `Media/` isolation: only inspect `<base>/{Media,media}/`.
+    // Supports:
+    //   Media/Video/{Movies, Music Video, TV Shows, Videos}
+    //   Media/{Movies, Music Video, TV Shows, Videos}
+    for media_name in MEDIA_DIR_NAMES {
+        let media_dir = base.join(media_name);
+        if !media_dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&media_dir) else {
+            continue;
+        };
+        let mut video_parents = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            if let Some(kind) = match_media_subdir_kind(&entry.file_name().to_string_lossy()) {
+                if kind == VideoKind::Video {
+                    let mut has_explicit_videos_sub = false;
+                    if let Ok(sub_entries) = fs::read_dir(&p) {
+                        for sub in sub_entries.flatten() {
+                            let sp = sub.path();
+                            if sp.is_dir()
+                                && let Some(sub_kind) =
+                                    match_media_subdir_kind(&sub.file_name().to_string_lossy())
+                            {
+                                if sub_kind == VideoKind::Video {
+                                    has_explicit_videos_sub = true;
+                                }
+                                push_unique_root(out, seen, sp, sub_kind);
+                            }
+                        }
+                    }
+                    if !has_explicit_videos_sub {
+                        video_parents.push(p);
+                    }
+                } else {
+                    push_unique_root(out, seen, p, kind);
+                }
+            }
+        }
+        for vp in video_parents {
+            push_unique_root(out, seen, vp, VideoKind::Video);
+        }
+    }
+}
+
+fn discover_video_roots() -> Vec<VideoRoot> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Ok(env_dirs) = std::env::var("NEOTV_VIDEO_DIRS") {
+        for part in env_dirs.split(':').filter(|s| !s.trim().is_empty()) {
+            push_unique_root(&mut roots, &mut seen, PathBuf::from(part.trim()), VideoKind::Video);
+        }
+        if !roots.is_empty() {
+            return roots;
+        }
+    }
+
+    if let Ok(saved) = fs::read_to_string(config_path()) {
+        push_unique_root(&mut roots, &mut seen, PathBuf::from(saved.trim()), VideoKind::Video);
+    }
+
+    let home = home_dir();
+    push_media_subroots(&mut roots, &mut seen, &home);
+    push_media_subroots(&mut roots, &mut seen, Path::new("/"));
+
+    let mut mount_bases = vec![PathBuf::from("/mnt"), PathBuf::from("/media")];
+    if let Ok(user) = std::env::var("USER")
+        && !user.trim().is_empty()
+    {
+        mount_bases.push(PathBuf::from("/run/media").join(user.trim()));
+    }
+    if let Ok(entries) = fs::read_dir("/run/media") {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                mount_bases.push(p);
+            }
+        }
+    }
+
+    for base in mount_bases {
+        if !base.is_dir() {
+            continue;
+        }
+        push_media_subroots(&mut roots, &mut seen, &base);
+        if let Ok(mounts) = fs::read_dir(&base) {
+            for mount in mounts.flatten() {
+                let mp = mount.path();
+                if mp.is_dir() {
+                    push_media_subroots(&mut roots, &mut seen, &mp);
+                }
+            }
+        }
+    }
+
+    roots
+}
+
+fn save_video_root(path: &Path) {
+    let cfg = config_path();
+    if let Some(parent) = cfg.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(cfg, format!("{}\n", path.display()));
+}
+
+fn classify_video(root_kind: VideoKind, folder: &str) -> VideoKind {
+    if root_kind != VideoKind::Video {
+        return root_kind;
+    }
+    let f = folder.to_ascii_lowercase();
+    if f.contains("music video")
+        || f.contains("muscic video")
+        || f.contains("music-video")
+        || f.contains("музичні")
+        || f.contains("кліпи")
+    {
+        return VideoKind::MusicVideo;
+    }
+    if f.contains("tv show") || f.contains("tv-shows") || f.contains("серіал") {
+        return VideoKind::TvShow;
+    }
+    if f.contains("movie") || f.contains("фільм") {
+        return VideoKind::Movie;
+    }
+    VideoKind::Video
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_cli_target(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("neotv-video://") {
+        if let Some(q_idx) = rest.find('?') {
+            for pair in rest[q_idx + 1..].split('&') {
+                if let Some(val) = pair.strip_prefix("url=") {
+                    return percent_decode(val);
+                }
+            }
+        }
+        return percent_decode(rest.trim_start_matches("play/").trim_start_matches('/'));
+    }
+    if let Some(path) = trimmed.strip_prefix("file://") {
+        return percent_decode(path);
+    }
+    trimmed.to_string()
+}
+
+fn format_hms(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn format_speed(speed: f64) -> String {
+    if (speed - speed.round()).abs() < 0.01 {
+        format!("{:.1}×", speed)
+    } else {
+        format!("{:.2}×", speed)
+    }
+}
+
+fn hash_dir_tree(dir: &Path, hasher: &mut std::collections::hash_map::DefaultHasher) {
+    let Ok(meta) = fs::metadata(dir) else {
+        return;
+    };
+    dir.hash(hasher);
+    if let Ok(modified) = meta.modified()
+        && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+    {
+        dur.as_secs().hash(hasher);
+        dur.subsec_nanos().hash(hasher);
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    let mut count = 0u64;
+    for entry in entries.flatten() {
+        count += 1;
+        let p = entry.path();
+        if p.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') {
+                subdirs.push(p);
+            }
+        }
+    }
+    count.hash(hasher);
+    subdirs.sort();
+    for d in subdirs {
+        hash_dir_tree(&d, hasher);
+    }
+}
+
+fn video_fingerprint(roots: &[VideoRoot]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for root in roots {
+        hash_dir_tree(&root.path, &mut hasher);
+    }
+    hasher.finish()
+}
+
+fn collect_videos(
+    root: &VideoRoot,
+    dir: &Path,
+    plain_roots: &[PathBuf],
+    out: &mut Vec<VideoItem>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') {
+                subdirs.push(path);
+            }
+        } else if path.is_file()
+            && let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && VIDEO_EXTS.iter().any(|&v| ext.eq_ignore_ascii_case(v))
+        {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Video")
+                .to_string();
+            let folder = path
+                .parent()
+                .and_then(|p| p.strip_prefix(&root.path).ok())
+                .map(|r| r.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            let kind = classify_video(root.kind, &folder);
+            let is_mv = kind == VideoKind::MusicVideo;
+            let query_key = if is_mv {
+                metadata::extract_clip_artist(&stem, &folder)
+            } else {
+                metadata::clean_movie_query(&stem)
+            };
+            let cached = metadata::cached_video_meta(is_mv, &query_key, plain_roots);
+            let title = cached.title.unwrap_or_else(|| {
+                if kind == VideoKind::Video || is_mv {
+                    stem
+                } else {
+                    metadata::clean_movie_query(&stem)
+                }
+            });
+            out.push(VideoItem {
+                path,
+                title,
+                query_key,
+                folder,
+                poster_path: cached.poster_path,
+                kind,
+            });
+        }
+    }
+    subdirs.sort();
+    for d in subdirs {
+        collect_videos(root, &d, plain_roots, out);
+    }
+}
+
+fn scan_videos_multi(roots: &[VideoRoot]) -> Vec<VideoItem> {
+    let plain_roots: Vec<PathBuf> = roots.iter().map(|r| r.path.clone()).collect();
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        let mut found = Vec::new();
+        collect_videos(root, &root.path, &plain_roots, &mut found);
+        for item in found {
+            let canon = fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
+            if seen.insert(canon) {
+                items.push(item);
+            }
+        }
+    }
+    items.sort_by(|a, b| a.folder.cmp(&b.folder).then(a.title.cmp(&b.title)));
+    items
+}
+
+fn highlight_row(
+    list: &ListBox,
+    scroll: &ScrolledWindow,
+    scroller: &SmoothScroller,
+    focused: usize,
+    center_scroll: bool,
+) {
+    let mut i = 0usize;
+    let mut child = list.first_child();
+    while let Some(node) = child {
+        if let Some(row) = node.downcast_ref::<ListBoxRow>() {
+            if i == focused {
+                row.add_css_class("is-focused");
+                if center_scroll
+                    && let Some(bounds) = row.compute_bounds(list)
+                {
+                    let row_center = bounds.y() as f64 + bounds.height() as f64 * 0.5;
+                    let target = row_center - scroll.vadjustment().page_size() * 0.45;
+                    scroller.scroll_to(target);
+                }
+            } else {
+                row.remove_css_class("is-focused");
+            }
+            i += 1;
+        }
+        child = node.next_sibling();
+    }
+}
+
+fn update_backdrop(state: &AppState, gallery: &GalleryLoader) {
+    if let Some(&item_idx) = state.visible_items.get(state.focused_idx)
+        && let Some(item) = state.all_items.get(item_idx)
+    {
+        let plain_roots: Vec<PathBuf> = state.roots.iter().map(|r| r.path.clone()).collect();
+        gallery.request(item.is_music_video(), item.query_key.clone(), plain_roots);
+    }
+}
+
+fn pulse_wheel_btn(btn: &Button) {
+    btn.add_css_class("is-pulse");
+    let b = btn.clone();
+    glib::timeout_add_local_once(Duration::from_millis(220), move || {
+        b.remove_css_class("is-pulse");
+    });
+}
+
+#[derive(Clone)]
+struct PlayerUi {
+    stack: Stack,
+    backend: VideoBackend,
+    player_gallery: GalleryLoader,
+    osd_layer: Overlay,
+    osd_visible: Rc<Cell<bool>>,
+    last_osd_activity: Rc<Cell<Instant>>,
+    btn_play: Button,
+    btn_up: Button,
+    btn_down: Button,
+    btn_left: Button,
+    btn_right: Button,
+    osd_pill: Label,
+    seek_scale: Scale,
+    seek_updating: Rc<Cell<bool>>,
+    poster_holder: gtk4::Box,
+    settings_revealer: Revealer,
+    settings_rows: Rc<Vec<gtk4::Box>>,
+    settings_vals: Rc<Vec<Label>>,
+}
+
+impl PlayerUi {
+    fn wake_osd(&self) {
+        self.last_osd_activity.set(Instant::now());
+        if !self.osd_visible.replace(true) {
+            self.osd_layer.remove_css_class("is-hidden");
+            self.osd_layer.set_can_target(true);
+        }
+    }
+
+    fn hide_osd(&self) {
+        if self.osd_visible.replace(false) {
+            self.osd_layer.add_css_class("is-hidden");
+            self.osd_layer.set_can_target(false);
+        }
+    }
+
+    fn set_settings_open(&self, state: &Rc<RefCell<AppState>>, open: bool) {
+        state.borrow_mut().settings_open = open;
+        self.settings_revealer.set_reveal_child(open);
+        self.wake_osd();
+        self.refresh_settings(state);
+    }
+
+    fn refresh_settings(&self, state: &Rc<RefCell<AppState>>) {
+        let snap = self.backend.poll_state();
+        let (focused, hwdec_idx, aspect_idx, speed_idx, uk) = {
+            let st = state.borrow();
+            (
+                st.settings_focused,
+                st.hwdec_idx,
+                st.aspect_idx,
+                st.speed_idx,
+                st.uk,
+            )
+        };
+        for (i, row) in self.settings_rows.iter().enumerate() {
+            if i == focused {
+                row.add_css_class("is-focused");
+            } else {
+                row.remove_css_class("is-focused");
+            }
+        }
+        let audio_lbl = if uk {
+            format!("#{}", snap.aid.max(1))
+        } else {
+            format!("Track {}", snap.aid.max(1))
+        };
+        let sub_lbl = if snap.sid <= 0 {
+            if uk { "Вимк." } else { "Off" }.to_string()
+        } else {
+            format!("#{}", snap.sid)
+        };
+        let hw_lbl = HWDEC_MODES[hwdec_idx].to_string();
+        let spd_lbl = format_speed(SPEED_STEPS[speed_idx]);
+        let asp_lbl = match ASPECT_MODES[aspect_idx] {
+            "auto" => {
+                if uk {
+                    "Авто"
+                } else {
+                    "Auto"
+                }
+            }
+            other => other,
+        }
+        .to_string();
+
+        self.settings_vals[0].set_text(&audio_lbl);
+        self.settings_vals[1].set_text(&sub_lbl);
+        self.settings_vals[2].set_text(&hw_lbl);
+        self.settings_vals[3].set_text(&spd_lbl);
+        self.settings_vals[4].set_text(&asp_lbl);
+        self.settings_vals[5].set_text("›");
+        self.settings_vals[6].set_text("‹");
+    }
+
+    fn set_transient(&self, state: &Rc<RefCell<AppState>>, msg: String) {
+        state.borrow_mut().transient_msg = Some((msg, Instant::now()));
+        self.refresh_hud(state);
+    }
+
+    fn refresh_hud(&self, state: &Rc<RefCell<AppState>>) {
+        let snap = self.backend.poll_state();
+        self.btn_play.set_icon_name(if snap.paused {
+            "media-playback-start-symbolic"
+        } else {
+            "media-playback-pause-symbolic"
+        });
+
+        let frac = (snap.position / snap.duration.max(1.0)).clamp(0.0, 1.0);
+        self.seek_updating.set(true);
+        self.seek_scale.set_value(frac);
+        self.seek_updating.set(false);
+
+        let (uk, transient) = {
+            let mut st = state.borrow_mut();
+            let msg = match &st.transient_msg {
+                Some((m, t)) if t.elapsed() < Duration::from_millis(1400) => Some(m.clone()),
+                _ => {
+                    st.transient_msg = None;
+                    None
+                }
+            };
+            (st.uk, msg)
+        };
+
+        let text = if let Some(msg) = transient {
+            msg
+        } else {
+            let mut parts = vec![format!(
+                "{} / {}",
+                format_hms(snap.position),
+                format_hms(snap.duration)
+            )];
+            if (snap.speed - 1.0).abs() > 0.01 {
+                parts.push(format_speed(snap.speed));
+            }
+            if snap.paused {
+                parts.push(if uk { "Пауза" } else { "Paused" }.to_string());
+            } else if !self.backend.is_live() {
+                parts.push(if uk { "Превʼю" } else { "Preview" }.to_string());
+            }
+            parts.join("   •   ")
+        };
+        self.osd_pill.set_text(&text);
+    }
+
+    fn set_poster(&self, item: Option<&VideoItem>, fallback_title: &str) {
+        while let Some(child) = self.poster_holder.first_child() {
+            self.poster_holder.remove(&child);
+        }
+        if let Some(it) = item
+            && let Some(ref pp) = it.poster_path
+            && let Some(tex) = load_cropped_texture(pp, 166, 248)
+        {
+            let img = Image::from_paintable(Some(&tex));
+            img.set_pixel_size(248);
+            img.set_size_request(166, 248);
+            img.set_halign(Align::Center);
+            img.set_valign(Align::Center);
+            self.poster_holder.append(&img);
+            return;
+        }
+        let icon = Image::from_icon_name(if item.is_some_and(VideoItem::is_music_video) {
+            "multimedia-audio-player"
+        } else {
+            "multimedia-video-player"
+        });
+        icon.set_pixel_size(52);
+        icon.set_halign(Align::Center);
+        icon.set_valign(Align::Center);
+        icon.set_vexpand(true);
+        icon.add_css_class("neotv-video-icon");
+
+        let title = Label::new(Some(item.map_or(fallback_title, |i| i.title.as_str())));
+        title.set_wrap(true);
+        title.set_wrap_mode(pango::WrapMode::WordChar);
+        title.set_lines(3);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        title.set_justify(Justification::Center);
+        title.set_margin_bottom(18);
+        title.add_css_class("neotv-player-poster-fallback-title");
+
+        self.poster_holder.append(&icon);
+        self.poster_holder.append(&title);
+    }
+
+    fn open_target(&self, state: &Rc<RefCell<AppState>>, target: &str, item: Option<&VideoItem>) {
+        let plain_roots: Vec<PathBuf> = state.borrow().roots.iter().map(|r| r.path.clone()).collect();
+        if let Some(it) = item {
+            self.player_gallery
+                .request(it.is_music_video(), it.query_key.clone(), plain_roots);
+        }
+        let fallback_title = item.map_or_else(
+            || {
+                Path::new(target)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("NeoTV Video")
+                    .to_string()
+            },
+            |i| i.title.clone(),
+        );
+        self.set_poster(item, &fallback_title);
+
+        let hw_mode = HWDEC_MODES[state.borrow().hwdec_idx];
+        let asp_mode = ASPECT_MODES[state.borrow().aspect_idx];
+        let speed = SPEED_STEPS[state.borrow().speed_idx];
+        self.backend.set_hwdec(hw_mode);
+        self.backend.set_aspect(asp_mode);
+        self.backend.set_speed(speed);
+        self.backend.load(target);
+
+        self.set_settings_open(state, false);
+        self.stack.set_visible_child_name("player");
+        self.wake_osd();
+        self.refresh_hud(state);
+        self.refresh_settings(state);
+    }
+
+    fn close_player(&self, state: &Rc<RefCell<AppState>>) {
+        self.backend.stop();
+        self.set_settings_open(state, false);
+        self.stack.set_visible_child_name("library");
+        self.wake_osd();
+    }
+
+    fn step_speed(&self, state: &Rc<RefCell<AppState>>, delta: isize) {
+        let speed = {
+            let mut st = state.borrow_mut();
+            let max = (SPEED_STEPS.len() - 1) as isize;
+            let next = (st.speed_idx as isize + delta).clamp(0, max) as usize;
+            st.speed_idx = next;
+            SPEED_STEPS[next]
+        };
+        self.backend.set_speed(speed);
+        pulse_wheel_btn(if delta < 0 {
+            &self.btn_left
+        } else {
+            &self.btn_right
+        });
+        self.wake_osd();
+        self.set_transient(state, format_speed(speed));
+        self.refresh_settings(state);
+    }
+
+    fn skip_percent(&self, state: &Rc<RefCell<AppState>>, delta_pct: f64) {
+        self.backend.seek_percent_rel(delta_pct);
+        pulse_wheel_btn(if delta_pct >= 0.0 {
+            &self.btn_up
+        } else {
+            &self.btn_down
+        });
+        self.wake_osd();
+        let label = if delta_pct >= 0.0 {
+            format!("+{delta_pct:.0}%")
+        } else {
+            format!("{delta_pct:.0}%")
+        };
+        self.set_transient(state, label);
+    }
+
+    fn toggle_pause(&self, state: &Rc<RefCell<AppState>>) {
+        let paused = self.backend.toggle_pause();
+        pulse_wheel_btn(&self.btn_play);
+        self.wake_osd();
+        let uk = state.borrow().uk;
+        self.set_transient(
+            state,
+            if paused {
+                if uk { "Пауза" } else { "Paused" }
+            } else if uk {
+                "Відтворення"
+            } else {
+                "Playing"
+            }
+            .to_string(),
+        );
+    }
+
+    fn switch_relative_video(&self, state: &Rc<RefCell<AppState>>, delta: isize) {
+        let next_item = {
+            let mut st = state.borrow_mut();
+            let len = st.visible_items.len();
+            if len == 0 {
+                return;
+            }
+            st.focused_idx = (st.focused_idx as isize + delta).rem_euclid(len as isize) as usize;
+            st.visible_items
+                .get(st.focused_idx)
+                .and_then(|&i| st.all_items.get(i))
+                .cloned()
+        };
+        if let Some(item) = next_item {
+            let path = item.path.to_string_lossy().to_string();
+            self.open_target(state, &path, Some(&item));
+        }
+    }
+
+    fn activate_settings_row(&self, state: &Rc<RefCell<AppState>>, row: usize, dir: isize) {
+        match row {
+            0 => {
+                self.backend.cycle_audio();
+                self.refresh_settings(state);
+            }
+            1 => {
+                self.backend.cycle_sub();
+                self.refresh_settings(state);
+            }
+            2 => {
+                let mode = {
+                    let mut st = state.borrow_mut();
+                    let len = HWDEC_MODES.len() as isize;
+                    st.hwdec_idx = (st.hwdec_idx as isize + dir).rem_euclid(len) as usize;
+                    HWDEC_MODES[st.hwdec_idx]
+                };
+                self.backend.set_hwdec(mode);
+                self.refresh_settings(state);
+            }
+            3 => {
+                self.step_speed(state, dir);
+            }
+            4 => {
+                let asp = {
+                    let mut st = state.borrow_mut();
+                    let len = ASPECT_MODES.len() as isize;
+                    st.aspect_idx = (st.aspect_idx as isize + dir).rem_euclid(len) as usize;
+                    ASPECT_MODES[st.aspect_idx]
+                };
+                self.backend.set_aspect(asp);
+                self.refresh_settings(state);
+            }
+            5 => {
+                if dir >= 0 {
+                    self.switch_relative_video(state, 1);
+                } else {
+                    self.switch_relative_video(state, -1);
+                }
+            }
+            6 => {
+                self.close_player(state);
+            }
+            _ => {}
+        }
+        self.wake_osd();
+    }
+}
+
+#[derive(Clone)]
+struct UiCtx {
+    list: ListBox,
+    scroll: ScrolledWindow,
+    scroller: SmoothScroller,
+    tab_btns: Rc<[Button; 4]>,
+    gallery: GalleryLoader,
+    last_mouse_move: Rc<Cell<Option<Instant>>>,
+    empty_lbl: Label,
+    player: PlayerUi,
+}
+
+fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
+    while let Some(child) = ui.list.first_child() {
+        ui.list.remove(&child);
+    }
+
+    let (active_tab, filtered, roots_disp, uk) = {
+        let mut st = state.borrow_mut();
+        let tab = st.active_tab;
+        let vis: Vec<usize> = st
+            .all_items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| tab.matches(item.kind))
+            .map(|(i, _)| i)
+            .collect();
+        st.visible_items = vis.clone();
+        st.focused_idx = 0;
+        let joined = st
+            .roots
+            .iter()
+            .map(|r| r.path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        (tab, vis, joined, st.uk)
+    };
+
+    for (i, btn) in ui.tab_btns.iter().enumerate() {
+        if i == active_tab.index() {
+            btn.add_css_class("is-active");
+        } else {
+            btn.remove_css_class("is-active");
+        }
+    }
+
+    let is_empty = filtered.is_empty();
+    ui.empty_lbl.set_visible(is_empty);
+    ui.scroll.set_visible(!is_empty);
+    if is_empty {
+        ui.empty_lbl.set_text(&if roots_disp.is_empty() {
+            if uk {
+                "Додайте відео у папку Media/Video".to_string()
+            } else {
+                "Add videos to Media/Video".to_string()
+            }
+        } else if uk {
+            format!("Поки порожньо в «{}» ({roots_disp})", active_tab.label(true))
+        } else {
+            format!("Nothing in {} yet ({roots_disp})", active_tab.label(false))
+        });
+        return;
+    }
+
+    for (vis_idx, item_idx) in filtered.into_iter().enumerate() {
+        let item = state.borrow().all_items[item_idx].clone();
+        let (pw, ph) = match item.kind {
+            VideoKind::Movie | VideoKind::TvShow => (78, 116),
+            VideoKind::MusicVideo | VideoKind::Video => (116, 74),
+        };
+
+        let poster_box = gtk4::Box::new(Orientation::Vertical, 0);
+        poster_box.set_size_request(pw, ph);
+        poster_box.set_halign(Align::Center);
+        poster_box.set_valign(Align::Center);
+        poster_box.set_hexpand(false);
+        poster_box.set_vexpand(false);
+        poster_box.set_overflow(Overflow::Hidden);
+        poster_box.add_css_class("neotv-video-poster");
+
+        if let Some(ref pp) = item.poster_path
+            && let Some(tex) = load_cropped_texture(pp, pw, ph)
+        {
+            let img = Image::from_paintable(Some(&tex));
+            img.set_pixel_size(pw.max(ph));
+            img.set_size_request(pw, ph);
+            img.set_halign(Align::Center);
+            img.set_valign(Align::Center);
+            poster_box.append(&img);
+        } else {
+            let icon = Image::from_icon_name(if item.is_music_video() {
+                "multimedia-audio-player"
+            } else {
+                "multimedia-video-player"
+            });
+            icon.set_pixel_size(34);
+            icon.set_halign(Align::Center);
+            icon.set_valign(Align::Center);
+            icon.set_hexpand(true);
+            icon.set_vexpand(true);
+            icon.add_css_class("neotv-video-icon");
+            poster_box.append(&icon);
+        }
+
+        let title = Label::new(Some(&item.title));
+        title.set_halign(Align::Start);
+        title.set_valign(Align::Center);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        title.set_hexpand(true);
+        title.add_css_class("neotv-video-title");
+
+        let hbox = gtk4::Box::new(Orientation::Horizontal, 28);
+        hbox.add_css_class("neotv-video-row-inner");
+        hbox.append(&poster_box);
+        hbox.append(&title);
+
+        let row = ListBoxRow::new();
+        row.set_child(Some(&hbox));
+        row.add_css_class("neotv-video-row");
+        row.set_can_focus(false);
+
+        let click = GestureClick::new();
+        let st_c = state.clone();
+        let player_c = ui.player.clone();
+        let item_c = item.clone();
+        click.connect_released(move |_, _, _, _| {
+            st_c.borrow_mut().focused_idx = vis_idx;
+            let target_p = item_c.path.to_string_lossy().to_string();
+            player_c.open_target(&st_c, &target_p, Some(&item_c));
+        });
+        row.add_controller(click);
+
+        let motion = EventControllerMotion::new();
+        let st_m = state.clone();
+        let ui_m = ui.clone();
+        motion.connect_motion(move |_, _, _| {
+            if ui_m.scroller.is_animating() {
+                return;
+            }
+            let recently_moved = ui_m
+                .last_mouse_move
+                .get()
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(120));
+            if !recently_moved {
+                return;
+            }
+            let changed = {
+                let mut st = st_m.borrow_mut();
+                if st.focused_idx != vis_idx {
+                    st.focused_idx = vis_idx;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                highlight_row(&ui_m.list, &ui_m.scroll, &ui_m.scroller, vis_idx, false);
+                update_backdrop(&st_m.borrow(), &ui_m.gallery);
+            }
+        });
+        row.add_controller(motion);
+
+        ui.list.append(&row);
+    }
+
+    ui.scroller.reset();
+    highlight_row(&ui.list, &ui.scroll, &ui.scroller, 0, false);
+    update_backdrop(&state.borrow(), &ui.gallery);
+}
+
+fn build_player_ui(
+    state: &Rc<RefCell<AppState>>,
+    stack: &Stack,
+    uk: bool,
+) -> (Overlay, PlayerUi) {
+    let (backend, gl_area) = VideoBackend::new();
+
+    let player_bd = ArtistBackdrop::default();
+    player_bd.set_hexpand(true);
+    player_bd.set_vexpand(true);
+    player_bd.set_playing(true);
+    let player_gallery = GalleryLoader::new(player_bd);
+
+    // Bottom-left simplified circular 5-way wheel (NO Home, NO Menu!)
+    let wheel = Overlay::new();
+    wheel.add_css_class("neotv-wheel");
+    wheel.set_size_request(122, 122);
+    wheel.set_halign(Align::Start);
+    wheel.set_valign(Align::End);
+    wheel.set_margin_start(22);
+    wheel.set_margin_bottom(22);
+
+    let btn_up = Button::with_label("+10%");
+    btn_up.add_css_class("neotv-wheel-dir");
+    btn_up.set_has_frame(false);
+    btn_up.set_can_focus(false);
+    btn_up.set_halign(Align::Center);
+    btn_up.set_valign(Align::Start);
+    btn_up.set_margin_top(4);
+
+    let btn_down = Button::with_label("-10%");
+    btn_down.add_css_class("neotv-wheel-dir");
+    btn_down.set_has_frame(false);
+    btn_down.set_can_focus(false);
+    btn_down.set_halign(Align::Center);
+    btn_down.set_valign(Align::End);
+    btn_down.set_margin_bottom(4);
+
+    let btn_left = Button::from_icon_name("media-seek-backward-symbolic");
+    btn_left.add_css_class("neotv-wheel-dir");
+    btn_left.set_has_frame(false);
+    btn_left.set_can_focus(false);
+    btn_left.set_halign(Align::Start);
+    btn_left.set_valign(Align::Center);
+    btn_left.set_margin_start(4);
+
+    let btn_right = Button::from_icon_name("media-seek-forward-symbolic");
+    btn_right.add_css_class("neotv-wheel-dir");
+    btn_right.set_has_frame(false);
+    btn_right.set_can_focus(false);
+    btn_right.set_halign(Align::End);
+    btn_right.set_valign(Align::Center);
+    btn_right.set_margin_end(4);
+
+    let btn_play = Button::from_icon_name("media-playback-pause-symbolic");
+    btn_play.add_css_class("neotv-wheel-center");
+    btn_play.set_has_frame(false);
+    btn_play.set_can_focus(false);
+    btn_play.set_halign(Align::Center);
+    btn_play.set_valign(Align::Center);
+
+    let wheel_anchor = gtk4::Box::new(Orientation::Vertical, 0);
+    wheel_anchor.set_size_request(122, 122);
+    wheel.set_child(Some(&wheel_anchor));
+    wheel.add_overlay(&btn_up);
+    wheel.add_overlay(&btn_down);
+    wheel.add_overlay(&btn_left);
+    wheel.add_overlay(&btn_right);
+    wheel.add_overlay(&btn_play);
+
+    // Bottom-center floating pill + cyan rounded-pill seek bar
+    let osd_pill = Label::new(Some("00:00:00 / 00:00:00"));
+    osd_pill.add_css_class("neotv-osd-pill");
+    osd_pill.set_halign(Align::Center);
+
+    let seek_adj = Adjustment::new(0.0, 0.0, 1.0, 0.01, 0.1, 0.0);
+    let seek_scale = Scale::new(Orientation::Horizontal, Some(&seek_adj));
+    seek_scale.add_css_class("neotv-video-seek");
+    seek_scale.set_draw_value(false);
+    seek_scale.set_can_focus(false);
+    seek_scale.set_hexpand(true);
+
+    let seek_box = gtk4::Box::new(Orientation::Vertical, 8);
+    seek_box.set_halign(Align::Fill);
+    seek_box.set_valign(Align::End);
+    seek_box.set_hexpand(true);
+    seek_box.set_margin_start(170);
+    seek_box.set_margin_end(216);
+    seek_box.set_margin_bottom(24);
+    seek_box.append(&osd_pill);
+    seek_box.append(&seek_scale);
+
+    // Bottom-right vertical movie poster card (click toggles Settings)
+    let poster_holder = gtk4::Box::new(Orientation::Vertical, 0);
+    poster_holder.add_css_class("neotv-player-poster");
+    poster_holder.set_size_request(166, 248);
+    poster_holder.set_overflow(Overflow::Hidden);
+    poster_holder.set_halign(Align::End);
+    poster_holder.set_valign(Align::End);
+    poster_holder.set_margin_end(24);
+    poster_holder.set_margin_bottom(24);
+
+    // Frosted-glass Settings panel floating above the wheel
+    let settings_box = gtk4::Box::new(Orientation::Vertical, 6);
+    settings_box.add_css_class("neotv-settings-panel");
+
+    let settings_title = Label::new(Some(if uk { "Налаштування" } else { "Settings" }));
+    settings_title.add_css_class("neotv-settings-title");
+    settings_title.set_halign(Align::Start);
+    settings_box.append(&settings_title);
+
+    let row_labels: [&str; SETTINGS_ROW_COUNT] = if uk {
+        [
+            "Аудіодоріжка",
+            "Субтитри",
+            "VA-API",
+            "Швидкість",
+            "Співвідношення",
+            "Наступне відео",
+            "До відеотеки",
+        ]
+    } else {
+        [
+            "Audio Track",
+            "Subtitles",
+            "VA-API",
+            "Speed",
+            "Aspect Ratio",
+            "Next Video",
+            "Video Library",
+        ]
+    };
+
+    let mut settings_rows_vec = Vec::with_capacity(SETTINGS_ROW_COUNT);
+    let mut settings_vals_vec = Vec::with_capacity(SETTINGS_ROW_COUNT);
+
+    for name in row_labels {
+        let row = gtk4::Box::new(Orientation::Horizontal, 12);
+        row.add_css_class("neotv-settings-row");
+
+        let lbl = Label::new(Some(name));
+        lbl.add_css_class("neotv-settings-label");
+        lbl.set_halign(Align::Start);
+        lbl.set_hexpand(true);
+
+        let val = Label::new(None);
+        val.add_css_class("neotv-settings-value");
+        val.set_halign(Align::End);
+
+        row.append(&lbl);
+        row.append(&val);
+        settings_box.append(&row);
+
+        settings_rows_vec.push(row);
+        settings_vals_vec.push(val);
+    }
+
+    let settings_rows = Rc::new(settings_rows_vec);
+    let settings_vals = Rc::new(settings_vals_vec);
+
+    let settings_revealer = Revealer::new();
+    settings_revealer.set_transition_type(RevealerTransitionType::Crossfade);
+    settings_revealer.set_transition_duration(200);
+    settings_revealer.set_reveal_child(false);
+    settings_revealer.set_halign(Align::Start);
+    settings_revealer.set_valign(Align::End);
+    settings_revealer.set_margin_start(22);
+    settings_revealer.set_margin_bottom(162);
+    settings_revealer.set_child(Some(&settings_box));
+
+    let osd_layer = Overlay::new();
+    osd_layer.add_css_class("neotv-osd-layer");
+    osd_layer.set_hexpand(true);
+    osd_layer.set_vexpand(true);
+    let osd_spacer = gtk4::Box::new(Orientation::Vertical, 0);
+    osd_spacer.set_hexpand(true);
+    osd_spacer.set_vexpand(true);
+    osd_spacer.set_can_target(false);
+    osd_layer.set_child(Some(&osd_spacer));
+    osd_layer.add_overlay(&seek_box);
+    osd_layer.add_overlay(&wheel);
+    osd_layer.add_overlay(&poster_holder);
+    osd_layer.add_overlay(&settings_revealer);
+
+    let player_root = Overlay::new();
+    player_root.add_css_class("neotv-player-root");
+    player_root.set_hexpand(true);
+    player_root.set_vexpand(true);
+    player_root.set_child(Some(player_gallery.widget()));
+    player_root.add_overlay(&gl_area);
+    player_root.add_overlay(&osd_layer);
+
+    let player_ui = PlayerUi {
+        stack: stack.clone(),
+        backend,
+        player_gallery,
+        osd_layer,
+        osd_visible: Rc::new(Cell::new(true)),
+        last_osd_activity: Rc::new(Cell::new(Instant::now())),
+        btn_play: btn_play.clone(),
+        btn_up: btn_up.clone(),
+        btn_down: btn_down.clone(),
+        btn_left: btn_left.clone(),
+        btn_right: btn_right.clone(),
+        osd_pill,
+        seek_scale: seek_scale.clone(),
+        seek_updating: Rc::new(Cell::new(false)),
+        poster_holder: poster_holder.clone(),
+        settings_revealer,
+        settings_rows: settings_rows.clone(),
+        settings_vals,
+    };
+
+    // Wire 5-way wheel buttons
+    {
+        let p = player_ui.clone();
+        let st = state.clone();
+        btn_up.connect_clicked(move |_| p.skip_percent(&st, 10.0));
+    }
+    {
+        let p = player_ui.clone();
+        let st = state.clone();
+        btn_down.connect_clicked(move |_| p.skip_percent(&st, -10.0));
+    }
+    {
+        let p = player_ui.clone();
+        let st = state.clone();
+        btn_left.connect_clicked(move |_| p.step_speed(&st, -1));
+    }
+    {
+        let p = player_ui.clone();
+        let st = state.clone();
+        btn_right.connect_clicked(move |_| p.step_speed(&st, 1));
+    }
+    {
+        let p = player_ui.clone();
+        let st = state.clone();
+        btn_play.connect_clicked(move |_| p.toggle_pause(&st));
+    }
+
+    // Wire seek bar dragging/clicking
+    {
+        let p = player_ui.clone();
+        let st = state.clone();
+        seek_scale.connect_change_value(move |_, _, val| {
+            if !p.seek_updating.get() {
+                let dur = p.backend.poll_state().duration.max(1.0);
+                p.backend.seek_abs(val.clamp(0.0, 1.0) * dur);
+                p.wake_osd();
+                p.refresh_hud(&st);
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    // Click poster card to toggle Settings panel
+    {
+        let click = GestureClick::new();
+        let p = player_ui.clone();
+        let st = state.clone();
+        click.connect_released(move |_, _, _, _| {
+            let open = !st.borrow().settings_open;
+            p.set_settings_open(&st, open);
+        });
+        poster_holder.add_controller(click);
+    }
+
+    // Click settings rows
+    for (idx, row) in settings_rows.iter().enumerate() {
+        let click = GestureClick::new();
+        let p = player_ui.clone();
+        let st = state.clone();
+        click.connect_released(move |_, _, _, _| {
+            st.borrow_mut().settings_focused = idx;
+            p.activate_settings_row(&st, idx, 1);
+        });
+        row.add_controller(click);
+    }
+
+    // Left-click anywhere on player wakes OSD; right-click toggles Settings panel
+    {
+        let left_click = GestureClick::new();
+        left_click.set_button(1);
+        let p = player_ui.clone();
+        left_click.connect_pressed(move |_, _, _, _| {
+            p.wake_osd();
+        });
+        player_root.add_controller(left_click);
+
+        let right_click = GestureClick::new();
+        right_click.set_button(3);
+        let p = player_ui.clone();
+        let st = state.clone();
+        right_click.connect_pressed(move |_, _, _, _| {
+            let open = !st.borrow().settings_open;
+            p.set_settings_open(&st, open);
+        });
+        player_root.add_controller(right_click);
+    }
+
+    player_ui.refresh_settings(state);
+    (player_root, player_ui)
+}
+
+fn build_ui(app: &adw::Application, cli_target: Option<String>) {
+    neotv_core::init_dark_theme(VIDEO_CSS);
+
+    let uk = is_ukrainian();
+    let roots = discover_video_roots();
+    let initial_fp = video_fingerprint(&roots);
+    let all_items = scan_videos_multi(&roots);
+
+    let initial_tab = VideoTab::ALL
+        .into_iter()
+        .find(|t| all_items.iter().any(|item| t.matches(item.kind)))
+        .unwrap_or(VideoTab::Movies);
+
+    let state = Rc::new(RefCell::new(AppState {
+        roots: roots.clone(),
+        all_items,
+        visible_items: Vec::new(),
+        active_tab: initial_tab,
+        focused_idx: 0,
+        hwdec_idx: 0,
+        aspect_idx: 0,
+        speed_idx: 3, // 1.0x
+        uk,
+        settings_open: false,
+        settings_focused: 0,
+        transient_msg: None,
+    }));
+
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title(if uk { "NeoTV Відео" } else { "NeoTV Video" })
+        .default_width(1280)
+        .default_height(720)
+        .build();
+    window.add_css_class("neotv-video-window");
+
+    let stack = Stack::new();
+    stack.set_transition_type(StackTransitionType::Crossfade);
+    stack.set_transition_duration(220);
+    stack.set_hexpand(true);
+    stack.set_vexpand(true);
+
+    let (player_root, player_ui) = build_player_ui(&state, &stack, uk);
+
+    let last_mouse_move: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let last_mouse_pos: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
+    {
+        let win_motion = EventControllerMotion::new();
+        let lm = last_mouse_move.clone();
+        let lp = last_mouse_pos.clone();
+        let p_wake = player_ui.clone();
+        let st_wake = stack.clone();
+        win_motion.connect_motion(move |_, x, y| {
+            if let Some((px, py)) = lp.get()
+                && (x - px).abs() + (y - py).abs() > 3.0
+            {
+                lm.set(Some(Instant::now()));
+                if st_wake.visible_child_name().as_deref() == Some("player") {
+                    p_wake.wake_osd();
+                }
+            }
+            lp.set(Some((x, y)));
+        });
+        window.add_controller(win_motion);
+    }
+
+    let bd_widget = ArtistBackdrop::default();
+    bd_widget.set_hexpand(true);
+    bd_widget.set_vexpand(true);
+    bd_widget.set_playing(true);
+    let gallery = GalleryLoader::new(bd_widget);
+
+    let scrim = gtk4::Box::new(Orientation::Vertical, 0);
+    scrim.add_css_class("neotv-video-scrim");
+    scrim.set_hexpand(true);
+    scrim.set_vexpand(true);
+    scrim.set_can_target(false);
+
+    let menu_box = gtk4::Box::new(Orientation::Vertical, 6);
+    menu_box.add_css_class("neotv-v-pop-box");
+    let pick_btn = Button::with_label(if uk {
+        "Вибрати папку відео..."
+    } else {
+        "Choose Video Folder..."
+    });
+    pick_btn.add_css_class("neotv-v-pop-item");
+    let rescan_btn = Button::with_label(if uk {
+        "Оновити список"
+    } else {
+        "Rescan Folder"
+    });
+    rescan_btn.add_css_class("neotv-v-pop-item");
+    let fetch_meta_btn = Button::with_label(if uk {
+        "Підтягнути метадані фільмів/кліпів"
+    } else {
+        "Fetch Video Metadata"
+    });
+    fetch_meta_btn.add_css_class("neotv-v-pop-item");
+    let hw_btn = Button::with_label("VA-API: auto-safe");
+    hw_btn.add_css_class("neotv-v-pop-item");
+    let url_entry = Entry::builder()
+        .placeholder_text(if uk {
+            "URL / потік (Enter)"
+        } else {
+            "Stream URL (Enter)"
+        })
+        .build();
+    url_entry.add_css_class("neotv-url-entry");
+
+    menu_box.append(&pick_btn);
+    menu_box.append(&rescan_btn);
+    menu_box.append(&fetch_meta_btn);
+    menu_box.append(&hw_btn);
+    menu_box.append(&url_entry);
+
+    let title_lbl = Label::new(Some(if uk { "Відео" } else { "Video" }));
+    title_lbl.add_css_class("neotv-video-header-title");
+    title_lbl.set_halign(Align::Start);
+
+    let pop = Popover::new();
+    pop.set_parent(&title_lbl);
+    pop.set_child(Some(&menu_box));
+    pop.add_css_class("neotv-v-popover");
+
+    let tabs_row = gtk4::Box::new(Orientation::Horizontal, 36);
+    tabs_row.add_css_class("neotv-v-tabs-row");
+    let tab_movies = Button::with_label(VideoTab::Movies.label(uk));
+    let tab_clips = Button::with_label(VideoTab::MusicVideo.label(uk));
+    let tab_tv = Button::with_label(VideoTab::TvShow.label(uk));
+    let tab_videos = Button::with_label(VideoTab::Videos.label(uk));
+    for b in [&tab_movies, &tab_clips, &tab_tv, &tab_videos] {
+        b.add_css_class("neotv-v-tab-btn");
+        b.set_has_frame(false);
+        b.set_can_focus(false);
+        tabs_row.append(b);
+    }
+    let tab_btns = Rc::new([tab_movies, tab_clips, tab_tv, tab_videos]);
+
+    let header = gtk4::Box::new(Orientation::Vertical, 10);
+    header.add_css_class("neotv-video-header");
+    header.append(&title_lbl);
+    header.append(&tabs_row);
+
+    let list = ListBox::new();
+    list.set_selection_mode(SelectionMode::None);
+    list.set_can_focus(false);
+    list.add_css_class("neotv-video-list");
+
+    let scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .vexpand(true)
+        .hexpand(true)
+        .can_focus(false)
+        .child(&list)
+        .build();
+    scroll.add_css_class("neotv-video-scroll");
+    let scroller = SmoothScroller::new(scroll.vadjustment());
+
+    let empty_lbl = Label::new(None);
+    empty_lbl.add_css_class("neotv-v-empty");
+    empty_lbl.set_justify(Justification::Center);
+    empty_lbl.set_vexpand(true);
+    empty_lbl.set_visible(false);
+
+    let root_box = gtk4::Box::new(Orientation::Vertical, 8);
+    root_box.set_hexpand(true);
+    root_box.set_vexpand(true);
+    root_box.append(&header);
+    root_box.append(&scroll);
+    root_box.append(&empty_lbl);
+
+    let lib_overlay = Overlay::new();
+    lib_overlay.set_hexpand(true);
+    lib_overlay.set_vexpand(true);
+    lib_overlay.set_child(Some(gallery.widget()));
+    lib_overlay.add_overlay(&scrim);
+    lib_overlay.add_overlay(&root_box);
+
+    stack.add_named(&lib_overlay, Some("library"));
+    stack.add_named(&player_root, Some("player"));
+    stack.set_visible_child_name("library");
+
+    let ui = UiCtx {
+        list: list.clone(),
+        scroll: scroll.clone(),
+        scroller: scroller.clone(),
+        tab_btns: tab_btns.clone(),
+        gallery: gallery.clone(),
+        last_mouse_move: last_mouse_move.clone(),
+        empty_lbl: empty_lbl.clone(),
+        player: player_ui.clone(),
+    };
+
+    window.set_content(Some(&stack));
+    rebuild_list(&state, &ui);
+
+    if let Some(target) = cli_target {
+        let decoded = decode_cli_target(&target);
+        if !decoded.is_empty() {
+            player_ui.open_target(&state, &decoded, None);
+        }
+    }
+
+    // Wire tabs
+    for (idx, btn) in tab_btns.iter().enumerate() {
+        let tab = VideoTab::ALL[idx];
+        let st_t = state.clone();
+        let ui_t = ui.clone();
+        btn.connect_clicked(move |_| {
+            st_t.borrow_mut().active_tab = tab;
+            rebuild_list(&st_t, &ui_t);
+        });
+    }
+
+    // Metadata enrichment sweep (TMDB / iTunes Movies / Wikipedia / Wikimedia / TheAudioDB)
+    let spawn_video_meta = {
+        let st_s = state.clone();
+        let ui_s = ui.clone();
+        Rc::new(move || {
+            let (roots, jobs): (Vec<VideoRoot>, Vec<(bool, String)>) = {
+                let st = st_s.borrow();
+                let mut seen = HashSet::new();
+                let mut out = Vec::new();
+                for item in &st.all_items {
+                    let is_mv = item.is_music_video();
+                    if item.kind != VideoKind::Video && seen.insert((is_mv, item.query_key.clone())) {
+                        out.push((is_mv, item.query_key.clone()));
+                    }
+                }
+                (st.roots.clone(), out)
+            };
+            let plain_roots: Vec<PathBuf> = roots.iter().map(|r| r.path.clone()).collect();
+            let (tx, rx) = mpsc::channel::<Vec<VideoItem>>();
+            thread::Builder::new()
+                .name("neotv-video-meta".into())
+                .spawn(move || {
+                    for (is_mv, qk) in jobs {
+                        metadata::resolve_video_gallery(is_mv, &qk, &plain_roots, |_, _| {});
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                    let _ = tx.send(scan_videos_multi(&roots));
+                })
+                .ok();
+            let st_r = st_s.clone();
+            let ui_r = ui_s.clone();
+            glib::timeout_add_local(Duration::from_millis(800), move || match rx.try_recv() {
+                Ok(items) => {
+                    st_r.borrow_mut().all_items = items;
+                    rebuild_list(&st_r, &ui_r);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            });
+        })
+    };
+
+    {
+        let pop_c = pop.clone();
+        let sweep = spawn_video_meta.clone();
+        fetch_meta_btn.connect_clicked(move |_| {
+            pop_c.popdown();
+            sweep();
+        });
+    }
+    spawn_video_meta();
+
+    // Library menu actions
+    {
+        let pop_c = pop.clone();
+        let st_c = state.clone();
+        let ui_c = ui.clone();
+        rescan_btn.connect_clicked(move |_| {
+            pop_c.popdown();
+            let roots = discover_video_roots();
+            {
+                let mut st = st_c.borrow_mut();
+                st.all_items = scan_videos_multi(&roots);
+                st.roots = roots;
+            }
+            rebuild_list(&st_c, &ui_c);
+        });
+    }
+    {
+        let st_c = state.clone();
+        let hw_c = hw_btn.clone();
+        let p_c = player_ui.clone();
+        hw_btn.connect_clicked(move |_| {
+            let next = {
+                let mut st = st_c.borrow_mut();
+                st.hwdec_idx = (st.hwdec_idx + 1) % HWDEC_MODES.len();
+                HWDEC_MODES[st.hwdec_idx]
+            };
+            p_c.backend.set_hwdec(next);
+            hw_c.set_label(&format!("VA-API: {next}"));
+            p_c.refresh_settings(&st_c);
+        });
+    }
+    {
+        let pop_c = pop.clone();
+        let st_c = state.clone();
+        let p_c = player_ui.clone();
+        url_entry.connect_activate(move |entry| {
+            let url = entry.text().trim().to_string();
+            if !url.is_empty() {
+                pop_c.popdown();
+                p_c.open_target(&st_c, &url, None);
+                entry.set_text("");
+            }
+        });
+    }
+    {
+        let pop_c = pop.clone();
+        let st_c = state.clone();
+        let win_c = window.clone();
+        let ui_c = ui.clone();
+        pick_btn.connect_clicked(move |_| {
+            pop_c.popdown();
+            let dialog = FileDialog::builder()
+                .title(if st_c.borrow().uk {
+                    "Виберіть папку з відео"
+                } else {
+                    "Select Video Folder"
+                })
+                .modal(true)
+                .build();
+            let st_d = st_c.clone();
+            let ui_d = ui_c.clone();
+            dialog.select_folder(Some(&win_c), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                {
+                    save_video_root(&path);
+                    let roots = discover_video_roots();
+                    {
+                        let mut st = st_d.borrow_mut();
+                        st.all_items = scan_videos_multi(&roots);
+                        st.roots = roots;
+                    }
+                    rebuild_list(&st_d, &ui_d);
+                }
+            });
+        });
+    }
+
+    // Remote / keyboard controls (Capture phase stops ScrolledWindow jumps)
+    let keys = EventControllerKey::new();
+    keys.set_propagation_phase(PropagationPhase::Capture);
+    let st_k = state.clone();
+    let ui_k = ui.clone();
+    let win_k = window.clone();
+    let url_k = url_entry.clone();
+    let pop_k = pop.clone();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if url_k.has_focus() {
+            return glib::Propagation::Proceed;
+        }
+
+        // Global media volume keys work everywhere
+        match key {
+            Key::AudioRaiseVolume => {
+                thread::spawn(|| {
+                    telemetry::step_volume(5);
+                });
+                return glib::Propagation::Stop;
+            }
+            Key::AudioLowerVolume => {
+                thread::spawn(|| {
+                    telemetry::step_volume(-5);
+                });
+                return glib::Propagation::Stop;
+            }
+            Key::AudioMute => {
+                telemetry::toggle_mute();
+                return glib::Propagation::Stop;
+            }
+            _ => {}
+        }
+
+        let in_player = ui_k.player.stack.visible_child_name().as_deref() == Some("player");
+        if in_player {
+            let p = &ui_k.player;
+            p.wake_osd();
+            let settings_open = st_k.borrow().settings_open;
+
+            if settings_open {
+                match key {
+                    Key::Up | Key::KP_Up => {
+                        {
+                            let mut st = st_k.borrow_mut();
+                            st.settings_focused =
+                                (st.settings_focused + SETTINGS_ROW_COUNT - 1) % SETTINGS_ROW_COUNT;
+                        }
+                        p.refresh_settings(&st_k);
+                        glib::Propagation::Stop
+                    }
+                    Key::Down | Key::KP_Down => {
+                        {
+                            let mut st = st_k.borrow_mut();
+                            st.settings_focused = (st.settings_focused + 1) % SETTINGS_ROW_COUNT;
+                        }
+                        p.refresh_settings(&st_k);
+                        glib::Propagation::Stop
+                    }
+                    Key::Left | Key::KP_Left => {
+                        let row = st_k.borrow().settings_focused;
+                        p.activate_settings_row(&st_k, row, -1);
+                        glib::Propagation::Stop
+                    }
+                    Key::Right | Key::KP_Right | Key::Return | Key::KP_Enter | Key::space => {
+                        let row = st_k.borrow().settings_focused;
+                        p.activate_settings_row(&st_k, row, 1);
+                        glib::Propagation::Stop
+                    }
+                    Key::Escape
+                    | Key::BackSpace
+                    | Key::Back
+                    | Key::Menu
+                    | Key::Tab
+                    | Key::m
+                    | Key::s
+                    | Key::i => {
+                        p.set_settings_open(&st_k, false);
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Stop,
+                }
+            } else {
+                match key {
+                    Key::Return | Key::KP_Enter | Key::space | Key::AudioPlay | Key::AudioPause => {
+                        p.toggle_pause(&st_k);
+                        glib::Propagation::Stop
+                    }
+                    Key::Up | Key::KP_Up => {
+                        p.skip_percent(&st_k, 10.0);
+                        glib::Propagation::Stop
+                    }
+                    Key::Down | Key::KP_Down => {
+                        p.skip_percent(&st_k, -10.0);
+                        glib::Propagation::Stop
+                    }
+                    Key::Left | Key::KP_Left => {
+                        p.step_speed(&st_k, -1);
+                        glib::Propagation::Stop
+                    }
+                    Key::Right | Key::KP_Right => {
+                        p.step_speed(&st_k, 1);
+                        glib::Propagation::Stop
+                    }
+                    Key::r | Key::_0 => {
+                        st_k.borrow_mut().speed_idx = 3; // 1.0x
+                        p.backend.set_speed(1.0);
+                        p.set_transient(&st_k, "1.0×".to_string());
+                        p.refresh_settings(&st_k);
+                        glib::Propagation::Stop
+                    }
+                    Key::Menu | Key::Tab | Key::m | Key::s | Key::i => {
+                        p.set_settings_open(&st_k, true);
+                        glib::Propagation::Stop
+                    }
+                    Key::Page_Up | Key::ChannelUp | Key::AudioPrev => {
+                        p.switch_relative_video(&st_k, -1);
+                        glib::Propagation::Stop
+                    }
+                    Key::Page_Down | Key::ChannelDown | Key::AudioNext => {
+                        p.switch_relative_video(&st_k, 1);
+                        glib::Propagation::Stop
+                    }
+                    Key::Escape | Key::BackSpace | Key::Back | Key::Home => {
+                        p.close_player(&st_k);
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Proceed,
+                }
+            }
+        } else {
+            // Library view navigation
+            match key {
+                Key::Left | Key::KP_Left => {
+                    {
+                        let mut st = st_k.borrow_mut();
+                        let len = VideoTab::ALL.len() as i32;
+                        let i = (st.active_tab.index() as i32 - 1).rem_euclid(len) as usize;
+                        st.active_tab = VideoTab::ALL[i];
+                    }
+                    rebuild_list(&st_k, &ui_k);
+                    glib::Propagation::Stop
+                }
+                Key::Right | Key::KP_Right => {
+                    {
+                        let mut st = st_k.borrow_mut();
+                        let i = (st.active_tab.index() + 1) % VideoTab::ALL.len();
+                        st.active_tab = VideoTab::ALL[i];
+                    }
+                    rebuild_list(&st_k, &ui_k);
+                    glib::Propagation::Stop
+                }
+                Key::Up | Key::KP_Up | Key::k => {
+                    let next = {
+                        let mut st = st_k.borrow_mut();
+                        let len = st.visible_items.len();
+                        if len > 0 {
+                            st.focused_idx = (st.focused_idx + len - 1) % len;
+                        }
+                        st.focused_idx
+                    };
+                    highlight_row(&ui_k.list, &ui_k.scroll, &ui_k.scroller, next, true);
+                    update_backdrop(&st_k.borrow(), &ui_k.gallery);
+                    glib::Propagation::Stop
+                }
+                Key::Down | Key::KP_Down | Key::j => {
+                    let next = {
+                        let mut st = st_k.borrow_mut();
+                        let len = st.visible_items.len();
+                        if len > 0 {
+                            st.focused_idx = (st.focused_idx + 1) % len;
+                        }
+                        st.focused_idx
+                    };
+                    highlight_row(&ui_k.list, &ui_k.scroll, &ui_k.scroller, next, true);
+                    update_backdrop(&st_k.borrow(), &ui_k.gallery);
+                    glib::Propagation::Stop
+                }
+                Key::Return | Key::KP_Enter | Key::space => {
+                    let item_opt = {
+                        let st = st_k.borrow();
+                        st.visible_items
+                            .get(st.focused_idx)
+                            .and_then(|&i| st.all_items.get(i))
+                            .cloned()
+                    };
+                    if let Some(item) = item_opt {
+                        let target = item.path.to_string_lossy().to_string();
+                        ui_k.player.open_target(&st_k, &target, Some(&item));
+                    }
+                    glib::Propagation::Stop
+                }
+                Key::Menu | Key::Tab | Key::m | Key::s | Key::i => {
+                    if pop_k.is_visible() {
+                        pop_k.popdown();
+                    } else {
+                        pop_k.popup();
+                    }
+                    glib::Propagation::Stop
+                }
+                Key::Escape | Key::BackSpace | Key::Back => {
+                    if pop_k.is_visible() {
+                        pop_k.popdown();
+                    } else {
+                        win_k.close();
+                    }
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        }
+    });
+    window.add_controller(keys);
+
+    // Background auto-discovery & rescan thread (automatically picks up mounted HDDs & new files).
+    {
+        let (vid_tx, vid_rx) = mpsc::channel::<(Vec<VideoRoot>, Vec<VideoItem>)>();
+        thread::Builder::new()
+            .name("neotv-video-watcher".into())
+            .spawn(move || {
+                let mut last_fp = initial_fp;
+                let mut last_roots = roots;
+                loop {
+                    thread::sleep(Duration::from_secs(4));
+                    let cur_roots = discover_video_roots();
+                    let cur_fp = video_fingerprint(&cur_roots);
+                    if cur_roots != last_roots || cur_fp != last_fp {
+                        let scanned = scan_videos_multi(&cur_roots);
+                        last_roots = cur_roots.clone();
+                        last_fp = cur_fp;
+                        if vid_tx.send((cur_roots, scanned)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let st_w = state.clone();
+        let ui_w = ui.clone();
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            let mut latest = None;
+            while let Ok(update) = vid_rx.try_recv() {
+                latest = Some(update);
+            }
+            if let Some((new_roots, new_items)) = latest {
+                {
+                    let mut st = st_w.borrow_mut();
+                    st.roots = new_roots;
+                    st.all_items = new_items;
+                }
+                rebuild_list(&st_w, &ui_w);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    // 250ms player HUD refresh & 6s OSD auto-hide timer
+    {
+        let st_p = state.clone();
+        let p = player_ui.clone();
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            if p.stack.visible_child_name().as_deref() == Some("player") {
+                p.refresh_hud(&st_p);
+                let snap = p.backend.poll_state();
+                let settings_open = st_p.borrow().settings_open;
+                if !snap.paused
+                    && !settings_open
+                    && p.last_osd_activity.get().elapsed() >= Duration::from_secs(OSD_AUTO_HIDE_SECS)
+                {
+                    p.hide_osd();
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    window.present();
+}
+
+fn main() {
+    let cli_target = std::env::args().nth(1);
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.connect_activate(move |app| {
+        if app.windows().is_empty() {
+            build_ui(app, cli_target.clone());
+        }
+    });
+    app.run();
+}

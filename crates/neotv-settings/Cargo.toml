@@ -1,0 +1,11 @@
+[package]
+name = "neotv-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native NeoTV System Settings ported from EON OS"
+
+[dependencies]
+gtk4.workspace = true
+libadwaita.workspace = true
+neotv-core.workspace = true

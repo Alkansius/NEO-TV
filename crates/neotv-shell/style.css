@@ -1,0 +1,248 @@
+window.neotv-shell-window {
+    background-color: #05080c;
+    font-family: "Inter", "DejaVu Sans", sans-serif;
+}
+
+.neotv-scrim {
+    background-image: linear-gradient(
+        180deg,
+        rgba(3, 6, 10, 0.28) 0%,
+        rgba(3, 6, 10, 0.04) 24%,
+        rgba(3, 6, 10, 0.04) 80%,
+        rgba(3, 6, 10, 0.22) 100%
+    );
+}
+
+/* Top-right floating status block (no background card — matches Figma mockup) */
+.neotv-status-block {
+    background-color: transparent;
+}
+
+.neotv-clock-time {
+    font-size: 62px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.90);
+    font-feature-settings: "tnum";
+    letter-spacing: -0.025em;
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.55);
+}
+
+.neotv-clock-date {
+    font-size: 36px;
+    font-weight: 300;
+    color: rgba(235, 241, 248, 0.88);
+    font-feature-settings: "tnum";
+    letter-spacing: -0.01em;
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.55);
+}
+
+.neotv-status-icon {
+    color: rgba(255, 255, 255, 0.92);
+    -gtk-icon-style: symbolic;
+}
+
+.neotv-status-icon.is-inactive {
+    opacity: 0.38;
+}
+
+/* Left vertical floating capsule dock */
+.neotv-dock-pill {
+    min-width: 68px;
+    padding: 12px 7px;
+    border-radius: 999px;
+    background-color: rgba(22, 25, 33, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55);
+}
+
+button.neotv-dock-btn {
+    min-width: 54px;
+    min-height: 54px;
+    padding: 0;
+    margin: 0;
+    border-radius: 999px;
+    background-color: transparent;
+    background-image: none;
+    border: 2.5px solid transparent;
+    box-shadow: none;
+    outline: none;
+    transition: border-color 160ms ease, box-shadow 160ms ease, transform 140ms ease;
+}
+
+button.neotv-dock-btn:hover {
+    border-color: rgba(103, 232, 249, 0.55);
+}
+
+button.neotv-dock-btn.is-focused {
+    border-color: @eon_accent_bright;
+    box-shadow: 0 0 16px rgba(55, 199, 201, 0.45);
+    transform: scale(1.06);
+}
+
+.neotv-dock-disc {
+    min-width: 44px;
+    min-height: 44px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.neotv-power-disc {
+    min-width: 44px;
+    min-height: 44px;
+    border-radius: 999px;
+    background-color: rgba(12, 16, 22, 0.82);
+}
+
+.neotv-power-icon {
+    color: #f8fafc;
+    -gtk-icon-style: symbolic;
+}
+
+.neotv-running-dot {
+    min-width: 5px;
+    min-height: 5px;
+    margin-left: 1px;
+    border-radius: 999px;
+    background-color: @eon_accent_bright;
+    box-shadow: 0 0 6px @eon_accent_bright;
+}
+
+/* Remote-navigable Power menu beside the dock */
+.neotv-power-menu {
+    min-width: 220px;
+    padding: 8px;
+    border-radius: 16px;
+    background-color: rgba(15, 20, 28, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.60);
+}
+
+separator.neotv-menu-sep {
+    min-height: 1px;
+    margin: 4px 8px;
+    background-color: rgba(255, 255, 255, 0.10);
+}
+
+button.neotv-power-item {
+    min-height: 42px;
+    padding: 6px 14px;
+    border-radius: 10px;
+    background-color: transparent;
+    background-image: none;
+    border: 1.5px solid transparent;
+    box-shadow: none;
+    color: #f1f5f9;
+    font-size: 15px;
+    font-weight: 500;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+button.neotv-power-item.is-focused {
+    background-color: @eon_accent_muted;
+    border-color: @eon_accent_bright;
+    color: #ffffff;
+}
+
+button.neotv-power-item.is-danger.is-focused {
+    background-color: rgba(185, 28, 28, 0.45);
+    border-color: #f87171;
+    color: #fee2e2;
+}
+
+.neotv-power-item-icon {
+    -gtk-icon-style: symbolic;
+}
+
+/* Right-side vertically centered frameless monthly calendar with hairline dividers */
+.neotv-calendar-block {
+    padding: 0;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+.neotv-cal-header {
+    font-size: 18px;
+    font-weight: 300;
+    color: rgba(248, 250, 252, 0.92);
+    margin-bottom: 6px;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+}
+
+.neotv-cal-cell {
+    padding: 5px 7px;
+    background-color: transparent;
+}
+
+.neotv-cal-cell.has-right-sep {
+    border-right: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.neotv-cal-cell.has-bottom-sep {
+    border-bottom: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.neotv-cal-dow {
+    font-size: 12px;
+    font-weight: 500;
+    color: rgba(203, 213, 225, 0.84);
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.50);
+}
+
+.neotv-cal-day {
+    min-width: 28px;
+    min-height: 28px;
+    font-size: 14px;
+    font-weight: 400;
+    color: rgba(248, 250, 252, 0.94);
+    font-feature-settings: "tnum";
+    border-radius: 999px;
+    padding: 2px;
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.55);
+}
+
+.neotv-cal-day.is-muted {
+    color: rgba(203, 213, 225, 0.34);
+}
+
+.neotv-cal-day.is-today {
+    background-color: #4bc3f2;
+    color: #061018;
+    font-weight: 700;
+    text-shadow: none;
+    box-shadow: 0 0 14px rgba(75, 195, 242, 0.70);
+}
+
+/* Bottom-right floating weather (matches minimalist mockup — no card box) */
+.neotv-weather-block {
+    background-color: transparent;
+}
+
+.neotv-weather-icon {
+    color: rgba(255, 255, 255, 0.94);
+    -gtk-icon-style: symbolic;
+}
+
+.neotv-weather-temp {
+    font-size: 48px;
+    font-weight: 300;
+    color: rgba(255, 255, 255, 0.94);
+    font-feature-settings: "tnum";
+    letter-spacing: -0.02em;
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.55);
+}
+
+.neotv-weather-unit {
+    font-size: 36px;
+    font-weight: 300;
+    color: rgba(255, 255, 255, 0.88);
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.55);
+}
+
+.neotv-weather-city {
+    font-size: 28px;
+    font-weight: 300;
+    color: rgba(241, 245, 249, 0.90);
+    margin-left: 6px;
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.55);
+}

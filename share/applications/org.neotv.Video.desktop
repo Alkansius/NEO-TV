@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=NeoTV Video
+Comment=NeoTV 10-foot video player with libmpv & VA-API
+Exec=neotv-video %u
+Icon=multimedia-video-player
+Terminal=false
+Type=Application
+NoDisplay=false
+Categories=AudioVideo;Video;Player;
+MimeType=x-scheme-handler/neotv-video;video/mp4;video/x-matroska;video/webm;video/quicktime;application/vnd.apple.mpegurl;application/x-mpegurl;

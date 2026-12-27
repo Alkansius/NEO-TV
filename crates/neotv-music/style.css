@@ -1,0 +1,399 @@
+window.neotv-music-window {
+    background-color: #05080c;
+    color: #f8fafc;
+    font-family: "Inter", "DejaVu Sans", sans-serif;
+}
+
+artistbackdrop.is-fallback-blur {
+    filter: blur(18px);
+    opacity: 0.72;
+}
+
+.neotv-music-scrim {
+    background-image: linear-gradient(
+        90deg,
+        rgba(4, 7, 11, 0.86) 0%,
+        rgba(4, 7, 11, 0.62) 48%,
+        rgba(4, 7, 11, 0.36) 100%
+    );
+}
+
+.neotv-lib-header {
+    padding: 18px 40px 10px 32px;
+}
+
+button.neotv-menu-btn {
+    min-width: 38px;
+    min-height: 38px;
+    border-radius: 999px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    color: rgba(241, 245, 249, 0.90);
+}
+
+button.neotv-menu-btn:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+}
+
+.neotv-music-title {
+    font-size: 38px;
+    font-weight: 500;
+    color: #4bc3f2;
+    letter-spacing: -0.015em;
+    margin-top: 2px;
+}
+
+.neotv-tabs-row {
+    margin-top: 4px;
+    margin-bottom: 10px;
+}
+
+button.neotv-tab-btn {
+    padding: 2px 0;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 40px;
+    font-weight: 300;
+    color: rgba(248, 250, 252, 0.86);
+    letter-spacing: -0.02em;
+    transition: color 140ms ease;
+}
+
+button.neotv-tab-btn:hover {
+    color: #ffffff;
+}
+
+button.neotv-tab-btn.is-active {
+    color: #4bc3f2;
+    font-weight: 400;
+}
+
+button.neotv-tab-btn.neotv-np-tab {
+    color: rgba(248, 250, 252, 0.86);
+}
+
+button.neotv-tab-btn.neotv-np-tab:hover {
+    color: #4bc3f2;
+}
+
+.neotv-drill-header {
+    margin-top: 4px;
+    margin-bottom: 8px;
+}
+
+.neotv-drill-title {
+    font-size: 28px;
+    font-weight: 600;
+    color: #f8fafc;
+}
+
+.neotv-lib-scroll,
+.neotv-lib-scroll > viewport,
+list.neotv-lib-list {
+    background-color: transparent;
+    background-image: none;
+}
+
+list.neotv-lib-list {
+    padding: 4px 40px 220px 64px;
+}
+
+row.neotv-list-row {
+    background-color: transparent;
+    background-image: none;
+    padding: 0;
+    margin: 5px 0;
+    border-radius: 10px;
+    border: 2px solid transparent;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+row.neotv-list-row.is-focused {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: rgba(75, 195, 242, 0.65);
+}
+
+.neotv-lib-row-inner {
+    padding: 8px 16px;
+}
+
+.neotv-avatar-clip {
+    min-width: 76px;
+    min-height: 76px;
+    border-radius: 999px;
+    border: 2px solid rgba(75, 195, 242, 0.72);
+    background-color: rgba(15, 23, 32, 0.85);
+}
+
+.neotv-cover-clip {
+    min-width: 76px;
+    min-height: 76px;
+    border-radius: 2px;
+    background-color: rgba(15, 23, 32, 0.85);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+}
+
+.neotv-placeholder-icon {
+    color: rgba(148, 163, 184, 0.75);
+    -gtk-icon-style: symbolic;
+}
+
+.neotv-row-title {
+    font-size: 26px;
+    font-weight: 400;
+    color: rgba(248, 250, 252, 0.95);
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65);
+}
+
+.neotv-row-sub {
+    font-size: 15px;
+    color: rgba(203, 213, 225, 0.78);
+}
+
+.neotv-empty-label {
+    font-size: 20px;
+    color: rgba(226, 232, 240, 0.82);
+}
+
+/* Floating bottom-right Mini-Player */
+.neotv-mini-player {
+    background-color: rgba(6, 9, 14, 0.86);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 -6px 28px rgba(0, 0, 0, 0.55);
+}
+
+.neotv-mini-art {
+    background-color: rgba(15, 23, 32, 0.92);
+}
+
+.neotv-mini-right {
+    min-width: 280px;
+    padding: 12px 22px 12px 18px;
+}
+
+.neotv-mini-artist {
+    font-size: 16px;
+    font-weight: 700;
+    color: #ffffff;
+}
+
+.neotv-mini-track {
+    font-size: 16px;
+    font-weight: 400;
+    color: rgba(226, 232, 240, 0.86);
+}
+
+/* Circular outline buttons shared across mini-player & fullscreen Now Playing */
+button.neotv-round-btn {
+    border-radius: 999px;
+    background-color: rgba(8, 12, 18, 0.35);
+    background-image: none;
+    border: 2px solid rgba(255, 255, 255, 0.88);
+    box-shadow: none;
+    padding: 0;
+    color: #ffffff;
+    transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+button.neotv-round-btn:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    transform: scale(1.06);
+}
+
+button.neotv-round-btn.is-focused {
+    border-color: #4bc3f2;
+    box-shadow: 0 0 16px rgba(75, 195, 242, 0.55);
+    transform: scale(1.10);
+    background-color: rgba(75, 195, 242, 0.22);
+}
+
+button.neotv-round-btn.is-active {
+    border-color: #4bc3f2;
+    color: #4bc3f2;
+}
+
+button.neotv-round-btn.is-primary {
+    border-width: 2.5px;
+    background-color: rgba(8, 12, 18, 0.42);
+}
+
+button.neotv-round-btn.is-mini,
+button.neotv-round-btn.is-mini-play {
+    border-width: 1.8px;
+}
+
+.neotv-transport-icon {
+    -gtk-icon-style: symbolic;
+}
+
+/* Fullscreen Now Playing View (matches Figma Image 3) */
+.neotv-np-scrim {
+    background-image: linear-gradient(
+        180deg,
+        rgba(3, 6, 10, 0.50) 0%,
+        rgba(3, 6, 10, 0.10) 28%,
+        rgba(3, 6, 10, 0.45) 68%,
+        rgba(3, 6, 10, 0.88) 100%
+    );
+}
+
+.neotv-np-top {
+    padding: 28px 44px 0 44px;
+}
+
+.neotv-status-hint {
+    padding: 6px 14px;
+    border-radius: 999px;
+    background-color: rgba(185, 28, 28, 0.72);
+    color: #fee2e2;
+    font-size: 13px;
+}
+
+.neotv-np-info {
+    padding: 0 50px;
+}
+
+.neotv-np-artist {
+    font-size: 38px;
+    font-weight: 700;
+    color: #ffffff;
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.70);
+}
+
+.neotv-np-title {
+    font-size: 24px;
+    font-weight: 400;
+    color: rgba(241, 245, 249, 0.92);
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.70);
+}
+
+.neotv-np-time {
+    font-size: 14px;
+    font-weight: 500;
+    color: rgba(226, 232, 240, 0.76);
+    font-feature-settings: "tnum";
+}
+
+.neotv-np-cover {
+    border-radius: 2px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+    background-color: rgba(15, 23, 32, 0.88);
+}
+
+scale.neotv-np-seek {
+    padding: 6px 46px;
+}
+
+scale.neotv-np-seek trough {
+    min-height: 4px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.78);
+}
+
+scale.neotv-np-seek highlight {
+    min-height: 4px;
+    border-radius: 999px;
+    background-color: #4bc3f2;
+}
+
+scale.neotv-np-seek slider {
+    min-width: 14px;
+    min-height: 14px;
+    margin: -5px;
+    border-radius: 999px;
+    background-color: #ffffff;
+    border: 2px solid #4bc3f2;
+    box-shadow: 0 0 8px rgba(75, 195, 242, 0.55);
+}
+
+scale.neotv-np-seek.is-focused trough {
+    min-height: 6px;
+}
+
+scale.neotv-np-seek.is-focused highlight {
+    min-height: 6px;
+}
+
+scale.neotv-np-seek.is-focused slider {
+    transform: scale(1.25);
+}
+
+.neotv-np-transport {
+    padding: 0 48px 34px 48px;
+}
+
+.neotv-np-chrome {
+    transition: opacity 420ms ease;
+}
+
+.neotv-np-chrome.is-idle {
+    opacity: 0.0;
+}
+
+/* Queue Slide-out Overlay */
+.neotv-queue-panel {
+    background-color: rgba(8, 12, 18, 0.92);
+    border-right: 1px solid rgba(255, 255, 255, 0.12);
+    padding: 28px 20px;
+}
+
+.neotv-queue-header {
+    font-size: 24px;
+    font-weight: 600;
+    color: #4bc3f2;
+    padding: 0 8px;
+}
+
+.neotv-queue-item {
+    padding: 10px 12px;
+    border-radius: 8px;
+}
+
+.neotv-queue-item.is-playing {
+    background-color: rgba(75, 195, 242, 0.18);
+}
+
+.neotv-queue-item.is-focused {
+    background-color: rgba(75, 195, 242, 0.28);
+    border: 1.5px solid #4bc3f2;
+}
+
+.neotv-queue-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: #f8fafc;
+}
+
+.neotv-queue-sub {
+    font-size: 13px;
+    color: rgba(148, 163, 184, 0.90);
+}
+
+/* Hamburger menu popover */
+popover.neotv-popover > contents {
+    background-color: rgba(14, 19, 27, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 14px;
+    padding: 8px;
+}
+
+button.neotv-pop-item {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    border-radius: 8px;
+    padding: 8px 14px;
+    color: #f1f5f9;
+    font-size: 15px;
+}
+
+button.neotv-pop-item:hover {
+    background-color: rgba(75, 195, 242, 0.22);
+}

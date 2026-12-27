@@ -1,0 +1,14 @@
+/build/
+/out/
+/labwc/
+*.iso
+*.iso.sha256
+*.squashfs
+*.tar.gz
+/target/
+/.cache/
+__pycache__/
+*.py[cod]
+*.log
+/.local/
+/.dbus/

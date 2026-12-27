@@ -1,0 +1,326 @@
+window.neotv-video-window {
+    background-color: #06090e;
+    background-image: linear-gradient(160deg, #060a10 0%, #0a1420 55%, #06131a 100%);
+    color: #f8fafc;
+    font-family: "Inter", "DejaVu Sans", sans-serif;
+}
+
+artistbackdrop.is-fallback-blur {
+    filter: blur(18px);
+    opacity: 0.65;
+}
+
+.neotv-video-scrim {
+    background-image: linear-gradient(
+        90deg,
+        rgba(5, 7, 10, 0.84) 0%,
+        rgba(5, 7, 10, 0.72) 52%,
+        rgba(5, 7, 10, 0.58) 100%
+    );
+}
+
+.neotv-v-tabs-row {
+    margin-left: 152px;
+    margin-top: 8px;
+    margin-bottom: 10px;
+}
+
+button.neotv-v-tab-btn {
+    padding: 2px 0;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 34px;
+    font-weight: 300;
+    color: rgba(248, 250, 252, 0.90);
+    transition: color 140ms ease;
+}
+
+button.neotv-v-tab-btn:hover {
+    color: #ffffff;
+}
+
+button.neotv-v-tab-btn.is-active {
+    color: #4bc3f2;
+    font-weight: 400;
+}
+
+.neotv-video-poster {
+    border-radius: 1px;
+    background-color: rgba(15, 23, 32, 0.88);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.58);
+}
+
+.neotv-video-header {
+    padding: 28px 36px 8px 34px;
+}
+
+.neotv-video-header-title {
+    font-size: 38px;
+    font-weight: 400;
+    color: #4bc3f2;
+    letter-spacing: -0.01em;
+}
+
+.neotv-v-status {
+    padding: 6px 14px;
+    border-radius: 10px;
+    background-color: rgba(185, 28, 28, 0.45);
+    border: 1px solid rgba(248, 113, 113, 0.55);
+    color: #fee2e2;
+    font-size: 14px;
+}
+
+.neotv-video-scroll,
+.neotv-video-scroll > viewport,
+list.neotv-video-list {
+    background-color: transparent;
+    background-image: none;
+}
+
+list.neotv-video-list {
+    padding: 12px 64px 72px 186px;
+}
+
+row.neotv-video-row {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    margin: 10px 0;
+    padding: 0;
+}
+
+row.neotv-video-row.is-focused {
+    background-color: transparent;
+}
+
+.neotv-video-row-inner {
+    padding: 2px 0;
+}
+
+.neotv-video-icon {
+    color: #4bc3f2;
+}
+
+.neotv-video-title {
+    font-size: 24px;
+    font-weight: 300;
+    color: rgba(248, 250, 252, 0.90);
+    transition: color 140ms ease, text-shadow 140ms ease;
+}
+
+row.neotv-video-row.is-focused .neotv-video-title {
+    color: #56d7f7;
+    font-weight: 400;
+    text-shadow: 0 0 18px rgba(75, 195, 242, 0.72);
+}
+
+.neotv-v-empty {
+    font-size: 20px;
+    color: rgba(226, 232, 240, 0.80);
+}
+
+popover.neotv-v-popover > contents {
+    background-color: rgba(14, 19, 27, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 14px;
+    padding: 10px;
+}
+
+.neotv-v-pop-box {
+    min-width: 240px;
+}
+
+button.neotv-v-pop-item {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    border-radius: 8px;
+    padding: 8px 14px;
+    color: #f1f5f9;
+    font-size: 15px;
+}
+
+button.neotv-v-pop-item:hover {
+    background-color: rgba(75, 195, 242, 0.22);
+}
+
+entry.neotv-url-entry {
+    margin-top: 4px;
+    border-radius: 8px;
+}
+
+/* ============================================================================
+ * 3-State Fullscreen Video Player OSD
+ * ============================================================================ */
+
+.neotv-player-root {
+    background-color: #000000;
+}
+
+.neotv-osd-layer {
+    opacity: 1.0;
+    transition: opacity 260ms ease;
+}
+
+.neotv-osd-layer.is-hidden {
+    opacity: 0.0;
+}
+
+/* Bottom-left circular 5-way control wheel */
+.neotv-wheel {
+    min-width: 122px;
+    min-height: 122px;
+    border-radius: 999px;
+    background-color: rgba(32, 48, 56, 0.58);
+    border: 1.5px solid rgba(255, 255, 255, 0.72);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.48);
+}
+
+button.neotv-wheel-center {
+    min-width: 54px;
+    min-height: 54px;
+    padding: 0;
+    border-radius: 999px;
+    background-color: rgba(92, 146, 160, 0.78);
+    background-image: none;
+    border: none;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    outline: none;
+    color: #ffffff;
+    transition: background-color 140ms ease, transform 120ms ease;
+}
+
+button.neotv-wheel-center:hover,
+button.neotv-wheel-center.is-pulse {
+    background-color: rgba(92, 200, 242, 0.95);
+    transform: scale(1.06);
+}
+
+button.neotv-wheel-dir {
+    min-width: 30px;
+    min-height: 24px;
+    padding: 2px 5px;
+    border-radius: 999px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: rgba(255, 255, 255, 0.94);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    transition: color 140ms ease, background-color 140ms ease, transform 120ms ease;
+}
+
+button.neotv-wheel-dir:hover,
+button.neotv-wheel-dir.is-pulse {
+    color: #5cc8f2;
+    background-color: rgba(92, 200, 242, 0.18);
+    transform: scale(1.10);
+}
+
+/* Bottom-center floating status pill & rounded-pill cyan seek bar */
+.neotv-osd-pill {
+    padding: 4px 14px;
+    border-radius: 999px;
+    background-color: rgba(12, 18, 24, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: rgba(248, 250, 252, 0.95);
+    font-size: 13px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+}
+
+scale.neotv-video-seek {
+    padding: 8px 0;
+}
+
+scale.neotv-video-seek > trough {
+    min-height: 12px;
+    border-radius: 999px;
+    background-color: rgba(12, 18, 24, 0.58);
+    border: 1.5px solid rgba(255, 255, 255, 0.88);
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.45);
+}
+
+scale.neotv-video-seek > trough > highlight {
+    border-radius: 999px;
+    background-color: #5cc8f2;
+    background-image: none;
+    border: none;
+}
+
+scale.neotv-video-seek > trough > slider {
+    min-width: 0;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}
+
+/* Bottom-right movie poster card */
+.neotv-player-poster {
+    min-width: 166px;
+    min-height: 248px;
+    border-radius: 3px;
+    background-color: rgba(10, 16, 24, 0.90);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.68);
+}
+
+.neotv-player-poster-fallback-title {
+    font-size: 14px;
+    font-weight: 500;
+    color: rgba(241, 245, 249, 0.88);
+    padding: 0 12px;
+}
+
+/* Frosted-glass Settings panel floating above the wheel */
+.neotv-settings-panel {
+    min-width: 268px;
+    border-radius: 10px;
+    background-color: rgba(36, 40, 44, 0.68);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 14px 42px rgba(0, 0, 0, 0.50);
+    padding: 18px 16px;
+}
+
+.neotv-settings-title {
+    font-size: 20px;
+    font-weight: 400;
+    color: rgba(255, 255, 255, 0.92);
+    margin-bottom: 10px;
+    padding: 0 4px;
+}
+
+.neotv-settings-row {
+    padding: 8px 12px;
+    border-radius: 8px;
+    background-color: transparent;
+    border: 1.5px solid transparent;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.neotv-settings-row.is-focused {
+    background-color: rgba(92, 200, 242, 0.16);
+    border-color: rgba(92, 200, 242, 0.78);
+}
+
+.neotv-settings-label {
+    font-size: 14px;
+    font-weight: 400;
+    color: rgba(248, 250, 252, 0.90);
+}
+
+.neotv-settings-value {
+    font-size: 14px;
+    font-weight: 600;
+    color: #5cc8f2;
+}

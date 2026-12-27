@@ -1,0 +1,1034 @@
+#!/usr/bin/env python3
+"""NeoTV Direct Graphical Installer (GTK 4 + Libadwaita).
+
+Ported from OneOS with Live mode and Account/Password setup removed:
+- Always configures a single unprivileged passwordless autologin user `home`.
+- 5 steps: Welcome -> Region -> Disk -> Confirm -> Install -> Done (Reboot).
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Graphene, Gsk, Gtk  # noqa: E402
+
+APP_ID = "org.neotv.Installer"
+BACKEND_PATH = "/usr/libexec/neotv-install-backend"
+CONFIG_TMP_PATH = "/tmp/neotv-install-config.json"
+MIN_DISK_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
+
+FIXED_USER = "home"
+FIXED_HOSTNAME = "neotv"
+
+LANGUAGES = [
+    ("uk", "uk_UA.UTF-8", "Українська (Ukrainian)", "ua+us", "Europe/Kyiv"),
+    ("en", "en_US.UTF-8", "English", "us", "UTC"),
+    ("pl", "pl_PL.UTF-8", "Polski (Polish)", "pl+us", "Europe/Warsaw"),
+    ("de", "de_DE.UTF-8", "Deutsch (German)", "de+us", "Europe/Berlin"),
+    ("fr", "fr_FR.UTF-8", "Français (French)", "fr+us", "Europe/Paris"),
+]
+
+SYSTEM_LOCALES = [(loc, label) for _, loc, label, _, _ in LANGUAGES]
+
+KEYBOARD_LAYOUTS = [
+    ("ua+us", "Ukrainian + English (US)"),
+    ("us", "English (US)"),
+    ("pl+us", "Polish + English (US)"),
+    ("de+us", "German + English (US)"),
+    ("fr+us", "French + English (US)"),
+]
+
+PRIORITY_TIMEZONES = [
+    "Europe/Kyiv",
+    "UTC",
+    "Europe/Warsaw",
+    "Europe/Berlin",
+    "Europe/Paris",
+    "Europe/London",
+    "America/New_York",
+]
+
+STRINGS = {
+    "uk": {
+        "window_title": "Встановлення NeoTV",
+        "steps": ["Вітання", "Регіон", "Диск", "Підсумок", "Інсталяція"],
+        "back": "Назад",
+        "next": "Далі",
+        "install_start": "Встановити NeoTV",
+        "install_now": "Очистити й встановити",
+        "refresh": "Оновити",
+        "welcome_title": "Вітаємо в NeoTV",
+        "welcome_sub": "Легка медіасистема під телевізор на базі Alpine Linux 3.25, Wayland, PipeWire, VA-API та Limine.",
+        "lang_label": "Мова",
+        "region_title": "Часовий пояс і клавіатура",
+        "region_sub": "Оберіть часовий пояс і розкладку клавіатури для NeoTV.",
+        "tz_title": "Часовий пояс",
+        "kb_title": "Розкладка клавіатури",
+        "disk_title": "Вибір диска для встановлення",
+        "disk_sub": "Оберіть накопичувач для розгортання NeoTV. Усі дані на вибраному диску буде знищено.",
+        "disk_warn": "Усі розділи на вибраному диску буде безповоротно видалено й замінено на GPT (BIOS boot + EFI /boot + ext4 /).",
+        "no_disk_title": "Підхожих дисків не знайдено",
+        "no_disk_desc": "Підключіть диск обсягом від 4 GiB (флешку з інсталятором приховано для безпеки) та натисніть «Оновити».",
+        "review_title": "Готово до встановлення",
+        "review_sub": "Перевірте вибраний диск і параметри перед початком встановлення.",
+        "sum_disk": "Цільовий диск",
+        "sum_layout": "Схема розділів",
+        "sum_layout_val": "GPT · 1 MiB BIOS + FAT32 ESP (/boot) + ext4 (/) · Limine",
+        "sum_user": "Користувач",
+        "sum_user_val": "home — автовхід, без пароля, без прав root",
+        "sum_host": "Ім'я пристрою",
+        "sum_lang": "Мова системи",
+        "sum_tz": "Часовий пояс",
+        "sum_kb": "Клавіатура",
+        "confirm_wipe": "Я розумію, що всі дані на вибраному диску буде безповоротно видалено.",
+        "installing_title": "Встановлення NeoTV...",
+        "installing_sub": "Розмітка диска, копіювання системи та налаштування Limine і Plymouth.",
+        "starting_backend": "Підготовка цільового диска...",
+        "details_log": "Журнал встановлення",
+        "done_title": "NeoTV встановлено!",
+        "done_sub": "Вийміть USB-носій і перезавантажте пристрій, щоб запустити NeoTV.",
+        "reboot_now": "Перезавантажити",
+        "fail_title": "Помилка встановлення",
+        "fail_sub": "Під час інсталяції сталася помилка. Деталі у журналі нижче.",
+    },
+    "en": {
+        "window_title": "Install NeoTV",
+        "steps": ["Welcome", "Region", "Disk", "Confirm", "Install"],
+        "back": "Back",
+        "next": "Continue",
+        "install_start": "Install NeoTV",
+        "install_now": "Erase & Install Now",
+        "refresh": "Refresh",
+        "welcome_title": "Welcome to NeoTV",
+        "welcome_sub": "Lightweight TV media OS built on Alpine Linux 3.25, Wayland, PipeWire, VA-API, and Limine.",
+        "lang_label": "Language",
+        "region_title": "Timezone & Keyboard",
+        "region_sub": "Choose your timezone and keyboard layout for NeoTV.",
+        "tz_title": "Timezone",
+        "kb_title": "Keyboard Layout",
+        "disk_title": "Select Target Disk",
+        "disk_sub": "Choose the drive where NeoTV will be installed. All existing data on it will be erased.",
+        "disk_warn": "All partitions on the chosen disk will be permanently deleted and replaced with GPT (BIOS boot + EFI /boot + ext4 /).",
+        "no_disk_title": "No Suitable Disk Found",
+        "no_disk_desc": "Connect a drive of at least 4 GiB (the installer USB drive is hidden for safety) and click Refresh.",
+        "review_title": "Ready to Install",
+        "review_sub": "Review the selected drive and settings before partitioning.",
+        "sum_disk": "Target Disk",
+        "sum_layout": "Partition Scheme",
+        "sum_layout_val": "GPT · 1 MiB BIOS + FAT32 ESP (/boot) + ext4 (/) · Limine",
+        "sum_user": "System Account",
+        "sum_user_val": "home — autologin, no password, no root access",
+        "sum_host": "Device Name",
+        "sum_lang": "System Language",
+        "sum_tz": "Timezone",
+        "sum_kb": "Keyboard",
+        "confirm_wipe": "I understand that all data on the selected disk will be permanently erased.",
+        "installing_title": "Installing NeoTV...",
+        "installing_sub": "Partitioning disk, copying system image, and configuring Limine and Plymouth.",
+        "starting_backend": "Preparing target disk...",
+        "details_log": "Installation Log",
+        "done_title": "NeoTV is Installed!",
+        "done_sub": "Remove the USB installation media and restart to boot into NeoTV.",
+        "reboot_now": "Reboot Now",
+        "fail_title": "Installation Failed",
+        "fail_sub": "An error occurred during installation. Check the log below for details.",
+    },
+}
+
+INSTALLER_CSS = """
+window.neotv-installer-window {
+    background-color: #080c12;
+    color: #f1f5f9;
+    font-family: "Inter", "DejaVu Sans", sans-serif;
+}
+.neotv-inst-header {
+    background-color: #0b1017;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.step-pill {
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    color: rgba(203, 213, 225, 0.65);
+    background-color: transparent;
+}
+.step-pill.active {
+    color: #061018;
+    background-color: #4bc3f2;
+    font-weight: 700;
+}
+.step-pill.done {
+    color: #67e8f9;
+    background-color: rgba(75, 195, 242, 0.14);
+}
+.neotv-hero-title {
+    font-size: 32px;
+    font-weight: 600;
+    color: #f8fafc;
+}
+.neotv-section-title {
+    font-size: 24px;
+    font-weight: 600;
+    color: #f8fafc;
+}
+.neotv-subtitle {
+    font-size: 14px;
+    color: rgba(203, 213, 225, 0.80);
+}
+.neotv-badge {
+    padding: 4px 10px;
+    border-radius: 999px;
+    background-color: rgba(75, 195, 242, 0.12);
+    border: 1px solid rgba(75, 195, 242, 0.36);
+    color: #67e8f9;
+    font-size: 12px;
+    font-weight: 600;
+}
+.neotv-card {
+    background-color: rgba(18, 24, 34, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 14px;
+    padding: 14px 18px;
+}
+.neotv-warning-card {
+    background-color: rgba(180, 83, 9, 0.22);
+    border: 1px solid rgba(251, 191, 36, 0.45);
+    border-radius: 12px;
+    padding: 12px 14px;
+    color: #fde68a;
+}
+.neotv-error-card {
+    background-color: rgba(185, 28, 28, 0.28);
+    border: 1px solid rgba(248, 113, 113, 0.55);
+    border-radius: 12px;
+    padding: 12px 14px;
+    color: #fecaca;
+}
+button.neotv-primary-btn {
+    padding: 8px 24px;
+    border-radius: 999px;
+    background-color: #4bc3f2;
+    color: #061018;
+    font-weight: 700;
+    border: none;
+}
+button.neotv-danger-btn {
+    padding: 8px 24px;
+    border-radius: 999px;
+    background-color: #ef4444;
+    color: #ffffff;
+    font-weight: 700;
+    border: none;
+}
+button.neotv-secondary-btn {
+    padding: 8px 20px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.10);
+    color: #f1f5f9;
+    font-weight: 500;
+    border: none;
+}
+.neotv-log-scroll {
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 10px;
+    background-color: #05080c;
+}
+.neotv-log-view {
+    font-family: monospace;
+    font-size: 12px;
+    background-color: transparent;
+    color: #cbd5e1;
+}
+"""
+
+
+def find_asset(*candidates: str) -> str | None:
+    here = Path(__file__).resolve().parent
+    for cand in candidates:
+        p = Path(cand) if os.path.isabs(cand) else (here / cand)
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def list_timezones() -> list[str]:
+    zi_root = Path("/usr/share/zoneinfo")
+    zones: list[str] = []
+    skip_dirs = {"posix", "right", "Etc"}
+    if zi_root.is_dir():
+        for root, dirs, files in os.walk(zi_root):
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+            rel = Path(root).relative_to(zi_root)
+            for fname in sorted(files):
+                if fname.endswith((".tab", ".list")) or fname in ("leapseconds", "tzdata.zi", "zonenow.tab"):
+                    continue
+                tz = str(rel / fname) if str(rel) != "." else fname
+                if "/" in tz or tz == "UTC":
+                    zones.append(tz)
+    ordered = [tz for tz in PRIORITY_TIMEZONES if tz in zones]
+    rest = sorted(set(zones) - set(ordered))
+    return ordered + rest if (ordered or rest) else list(PRIORITY_TIMEZONES)
+
+
+def format_size(size_bytes: int) -> str:
+    gib = size_bytes / (1024 ** 3)
+    if gib >= 1000:
+        return f"{size_bytes / (1024 ** 4):.2f} TiB ({size_bytes / (1000 ** 4):.2f} TB)"
+    return f"{gib:.1f} GiB ({size_bytes / (1000 ** 3):.0f} GB)"
+
+
+def detect_live_boot_disk() -> str | None:
+    try:
+        dev = subprocess.check_output(["blkid", "-L", "NEOTV"], text=True, stderr=subprocess.DEVNULL).strip()
+        if not dev:
+            return None
+        pkname = subprocess.check_output(
+            ["lsblk", "-no", "PKNAME", dev], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        return f"/dev/{pkname}" if pkname else dev
+    except Exception:
+        return None
+
+
+def discover_disks() -> list[dict]:
+    live_disk = detect_live_boot_disk()
+    try:
+        raw = subprocess.check_output(
+            ["lsblk", "-J", "-b", "-d", "-o", "NAME,SIZE,MODEL,TRAN,RM,TYPE"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        data = json.loads(raw)
+    except Exception:
+        return []
+
+    disks = []
+    for dev in data.get("blockdevices", []):
+        if dev.get("type") != "disk":
+            continue
+        name = dev.get("name", "")
+        if not name or name.startswith(("loop", "ram", "zram", "sr", "fd")):
+            continue
+        path = f"/dev/{name}"
+        if live_disk and path == live_disk:
+            continue
+        try:
+            size_bytes = int(dev.get("size") or 0)
+        except (TypeError, ValueError):
+            size_bytes = 0
+        if size_bytes < MIN_DISK_BYTES:
+            continue
+        model = (dev.get("model") or "").strip() or "Generic Storage Drive"
+        tran = (dev.get("tran") or "").upper() or ("USB" if dev.get("rm") else "BLOCK")
+        disks.append(
+            {
+                "path": path,
+                "name": name,
+                "size_bytes": size_bytes,
+                "size_str": format_size(size_bytes),
+                "model": model,
+                "tran": tran,
+            }
+        )
+    return disks
+
+
+class DoneBadgePaintable(GObject.Object, Gdk.Paintable):
+    SIZE = 92
+
+    def do_get_intrinsic_width(self) -> int:
+        return self.SIZE
+
+    def do_get_intrinsic_height(self) -> int:
+        return self.SIZE
+
+    def do_snapshot(self, snapshot: Gdk.Snapshot, width: float, height: float) -> None:
+        size = min(width, height)
+        if size <= 0.0:
+            return
+        cx = width * 0.5
+        cy = height * 0.5
+        radius = size * 0.44
+        rect = Graphene.Rect().init(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+        rounded = Gsk.RoundedRect()
+        rounded.init_from_rect(rect, radius)
+
+        snapshot.push_rounded_clip(rounded)
+        fill_col = Gdk.RGBA()
+        fill_col.parse("rgba(75, 195, 242, 0.16)")
+        snapshot.append_color(fill_col, rect)
+        snapshot.pop()
+
+        ring_col = Gdk.RGBA()
+        ring_col.parse("#4bc3f2")
+        snapshot.append_border(rounded, [max(2.0, size * 0.036)] * 4, [ring_col] * 4)
+
+        pb = Gsk.PathBuilder()
+        pb.move_to(cx - size * 0.18, cy + size * 0.01)
+        pb.line_to(cx - size * 0.04, cy + size * 0.15)
+        pb.line_to(cx + size * 0.21, cy - size * 0.14)
+        stroke = Gsk.Stroke.new(max(3.0, size * 0.075))
+        stroke.set_line_cap(Gsk.LineCap.ROUND)
+        stroke.set_line_join(Gsk.LineJoin.ROUND)
+        check_col = Gdk.RGBA()
+        check_col.parse("#67e8f9")
+        snapshot.append_stroke(pb.to_path(), stroke, check_col)
+
+
+class NeoTvInstallerWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app)
+        self.lang_idx = self._detect_initial_lang_index()
+        self.lang = LANGUAGES[self.lang_idx][0]
+        self.current_step = 0
+        self.disks: list[dict] = []
+        self.selected_disk: dict | None = None
+        self.installing = False
+        self.timezones = list_timezones()
+
+        self.set_default_size(960, 680)
+        self.set_size_request(760, 560)
+        self.add_css_class("neotv-installer-window")
+
+        self._build_ui()
+        self._apply_language_selection(self.lang_idx, sync_region=True)
+        self._go_to_step(0)
+
+    @staticmethod
+    def _detect_initial_lang_index() -> int:
+        env_lang = (os.environ.get("LC_ALL") or os.environ.get("LANG") or "").split(".", 1)[0].lower()
+        prefix = env_lang.split("_", 1)[0]
+        for idx, (code, _, _, _, _) in enumerate(LANGUAGES):
+            if code == prefix:
+                return idx
+        return 0
+
+    def t(self, key: str):
+        table = STRINGS.get(self.lang, STRINGS["en"])
+        return table.get(key, STRINGS["en"][key])
+
+    def _build_ui(self):
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.set_content(root_box)
+
+        header = Adw.HeaderBar()
+        header.set_show_end_title_buttons(False)
+        header.add_css_class("neotv-inst-header")
+        step_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        step_box.set_halign(Gtk.Align.CENTER)
+        self.step_pills: list[Gtk.Label] = []
+        for _ in range(5):
+            pill = Gtk.Label()
+            pill.add_css_class("step-pill")
+            self.step_pills.append(pill)
+            step_box.append(pill)
+        header.set_title_widget(step_box)
+        root_box.append(header)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.stack.set_transition_duration(220)
+        self.stack.set_vexpand(True)
+        root_box.append(self.stack)
+
+        self._build_page_welcome()
+        self._build_page_region()
+        self._build_page_disk()
+        self._build_page_confirm()
+        self._build_page_install()
+        self._build_page_done()
+
+        self.footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.footer.set_margin_start(32)
+        self.footer.set_margin_end(32)
+        self.footer.set_margin_top(12)
+        self.footer.set_margin_bottom(24)
+
+        self.back_btn = Gtk.Button()
+        self.back_btn.add_css_class("neotv-secondary-btn")
+        self.back_btn.connect("clicked", self._on_back)
+        self.footer.append(self.back_btn)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        self.footer.append(spacer)
+
+        self.next_btn = Gtk.Button()
+        self.next_btn.add_css_class("neotv-primary-btn")
+        self.next_btn.connect("clicked", self._on_next)
+        self.footer.append(self.next_btn)
+
+        root_box.append(self.footer)
+
+    def _wrap_page(self, inner: Gtk.Widget) -> Gtk.Widget:
+        clamp = Adw.Clamp()
+        clamp.set_maximum_size(700)
+        clamp.set_margin_start(28)
+        clamp.set_margin_end(28)
+        clamp.set_margin_top(20)
+        clamp.set_margin_bottom(12)
+        clamp.set_child(inner)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_child(clamp)
+        return scroll
+
+    def _build_page_welcome(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_halign(Gtk.Align.CENTER)
+
+        logo_path = find_asset(
+            "/usr/share/plymouth/themes/neotv/logo.png",
+            "../assets/splash/neotv-splash.png",
+        )
+        if logo_path:
+            pic = Gtk.Picture.new_for_filename(logo_path)
+            pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            pic.set_can_shrink(True)
+            pic.set_size_request(260, 110)
+            pic.set_halign(Gtk.Align.CENTER)
+            box.append(pic)
+
+        self.welcome_title_lbl = Gtk.Label()
+        self.welcome_title_lbl.add_css_class("neotv-hero-title")
+        box.append(self.welcome_title_lbl)
+
+        self.welcome_sub_lbl = Gtk.Label()
+        self.welcome_sub_lbl.add_css_class("neotv-subtitle")
+        self.welcome_sub_lbl.set_wrap(True)
+        self.welcome_sub_lbl.set_justify(Gtk.Justification.CENTER)
+        self.welcome_sub_lbl.set_max_width_chars(56)
+        box.append(self.welcome_sub_lbl)
+
+        badges = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        badges.set_halign(Gtk.Align.CENTER)
+        for text in ("Alpine 3.25", "Limine", "Wayland", "PipeWire + VA-API"):
+            b = Gtk.Label(label=text)
+            b.add_css_class("neotv-badge")
+            badges.append(b)
+        box.append(badges)
+
+        lang_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        lang_card.add_css_class("neotv-card")
+        lang_card.set_halign(Gtk.Align.CENTER)
+
+        self.lang_title_lbl = Gtk.Label()
+        lang_card.append(self.lang_title_lbl)
+
+        lang_model = Gtk.StringList.new([label for _, _, label, _, _ in LANGUAGES])
+        self.lang_dropdown = Gtk.DropDown(
+            model=lang_model,
+            expression=Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"),
+        )
+        self.lang_dropdown.set_selected(self.lang_idx)
+        self.lang_dropdown.connect("notify::selected", self._on_lang_selected)
+        lang_card.append(self.lang_dropdown)
+        box.append(lang_card)
+
+        self.start_install_btn = Gtk.Button()
+        self.start_install_btn.add_css_class("neotv-primary-btn")
+        self.start_install_btn.set_halign(Gtk.Align.CENTER)
+        self.start_install_btn.connect("clicked", lambda *_: self._go_to_step(1))
+        box.append(self.start_install_btn)
+
+        self.stack.add_named(self._wrap_page(box), "step0")
+
+    def _build_page_region(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+
+        self.region_title_lbl = Gtk.Label(xalign=0)
+        self.region_title_lbl.add_css_class("neotv-section-title")
+        box.append(self.region_title_lbl)
+
+        self.region_sub_lbl = Gtk.Label(xalign=0)
+        self.region_sub_lbl.add_css_class("neotv-subtitle")
+        self.region_sub_lbl.set_wrap(True)
+        box.append(self.region_sub_lbl)
+
+        group = Adw.PreferencesGroup()
+
+        tz_model = Gtk.StringList.new(self.timezones)
+        self.tz_row = Adw.ComboRow()
+        self.tz_row.set_model(tz_model)
+        self.tz_row.set_enable_search(True)
+        self.tz_row.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
+        if "Europe/Kyiv" in self.timezones:
+            self.tz_row.set_selected(self.timezones.index("Europe/Kyiv"))
+        group.add(self.tz_row)
+
+        kb_model = Gtk.StringList.new([label for _, label in KEYBOARD_LAYOUTS])
+        self.kb_row = Adw.ComboRow()
+        self.kb_row.set_model(kb_model)
+        self.kb_row.set_selected(0)
+        group.add(self.kb_row)
+
+        box.append(group)
+        self.stack.add_named(self._wrap_page(box), "step1")
+
+    def _build_page_disk(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        titles.set_hexpand(True)
+        self.disk_title_lbl = Gtk.Label(xalign=0)
+        self.disk_title_lbl.add_css_class("neotv-section-title")
+        titles.append(self.disk_title_lbl)
+        self.disk_sub_lbl = Gtk.Label(xalign=0)
+        self.disk_sub_lbl.add_css_class("neotv-subtitle")
+        self.disk_sub_lbl.set_wrap(True)
+        titles.append(self.disk_sub_lbl)
+        top_row.append(titles)
+
+        self.refresh_disk_btn = Gtk.Button()
+        self.refresh_disk_btn.add_css_class("neotv-secondary-btn")
+        self.refresh_disk_btn.set_valign(Gtk.Align.CENTER)
+        self.refresh_disk_btn.connect("clicked", lambda *_: self._refresh_disks())
+        top_row.append(self.refresh_disk_btn)
+        box.append(top_row)
+
+        self.disk_list_box = Gtk.ListBox()
+        self.disk_list_box.add_css_class("boxed-list")
+        self.disk_list_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        box.append(self.disk_list_box)
+
+        self.no_disk_status = Adw.StatusPage()
+        self.no_disk_status.set_icon_name("drive-harddisk-symbolic")
+        self.no_disk_status.set_visible(False)
+        box.append(self.no_disk_status)
+
+        warn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        warn_box.add_css_class("neotv-warning-card")
+        warn_box.append(Gtk.Image.new_from_icon_name("dialog-warning-symbolic"))
+        self.disk_warn_lbl = Gtk.Label(xalign=0)
+        self.disk_warn_lbl.set_wrap(True)
+        warn_box.append(self.disk_warn_lbl)
+        box.append(warn_box)
+
+        self.stack.add_named(self._wrap_page(box), "step2")
+
+    def _build_page_confirm(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        self.review_title_lbl = Gtk.Label(xalign=0)
+        self.review_title_lbl.add_css_class("neotv-section-title")
+        box.append(self.review_title_lbl)
+
+        self.review_sub_lbl = Gtk.Label(xalign=0)
+        self.review_sub_lbl.add_css_class("neotv-subtitle")
+        self.review_sub_lbl.set_wrap(True)
+        box.append(self.review_sub_lbl)
+
+        summary_group = Adw.PreferencesGroup()
+        self.sum_rows: dict[str, Adw.ActionRow] = {}
+        for key in ("disk", "layout", "user", "host", "lang", "tz", "kb"):
+            row = Adw.ActionRow()
+            row.set_activatable(False)
+            self.sum_rows[key] = row
+            summary_group.add(row)
+        box.append(summary_group)
+
+        confirm_group = Adw.PreferencesGroup()
+        self.wipe_switch = Adw.SwitchRow()
+        self.wipe_switch.set_active(False)
+        self.wipe_switch.connect("notify::active", lambda *_: self._update_nav_buttons())
+        confirm_group.add(self.wipe_switch)
+        box.append(confirm_group)
+
+        self.stack.add_named(self._wrap_page(box), "step3")
+
+    def _build_page_install(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_valign(Gtk.Align.CENTER)
+
+        self.install_title_lbl = Gtk.Label(xalign=0)
+        self.install_title_lbl.add_css_class("neotv-section-title")
+        box.append(self.install_title_lbl)
+
+        self.install_sub_lbl = Gtk.Label(xalign=0)
+        self.install_sub_lbl.add_css_class("neotv-subtitle")
+        self.install_sub_lbl.set_wrap(True)
+        box.append(self.install_sub_lbl)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.add_css_class("neotv-card")
+        self.progress_bar = Gtk.ProgressBar()
+        self.progress_bar.set_fraction(0.02)
+        card.append(self.progress_bar)
+        self.progress_status_lbl = Gtk.Label(xalign=0)
+        self.progress_status_lbl.set_wrap(True)
+        card.append(self.progress_status_lbl)
+        box.append(card)
+
+        self.fail_banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.fail_banner.add_css_class("neotv-error-card")
+        self.fail_banner.set_visible(False)
+        self.fail_banner.append(Gtk.Image.new_from_icon_name("dialog-error-symbolic"))
+        self.fail_lbl = Gtk.Label(xalign=0)
+        self.fail_lbl.set_wrap(True)
+        self.fail_banner.append(self.fail_lbl)
+        box.append(self.fail_banner)
+
+        self.log_expander = Gtk.Expander()
+        self.log_buffer = Gtk.TextBuffer()
+        self.log_view = Gtk.TextView(buffer=self.log_buffer)
+        self.log_view.set_editable(False)
+        self.log_view.set_cursor_visible(False)
+        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.log_view.add_css_class("neotv-log-view")
+
+        log_scroll = Gtk.ScrolledWindow()
+        log_scroll.add_css_class("neotv-log-scroll")
+        log_scroll.set_min_content_height(210)
+        log_scroll.set_child(self.log_view)
+        self.log_expander.set_child(log_scroll)
+        box.append(self.log_expander)
+
+        self.stack.add_named(self._wrap_page(box), "step4")
+
+    def _build_page_done(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_halign(Gtk.Align.CENTER)
+
+        self.done_status = Adw.StatusPage()
+        self.done_status.set_paintable(DoneBadgePaintable())
+        box.append(self.done_status)
+
+        self.reboot_btn = Gtk.Button()
+        self.reboot_btn.add_css_class("neotv-primary-btn")
+        self.reboot_btn.set_halign(Gtk.Align.CENTER)
+        self.reboot_btn.connect("clicked", self._on_reboot)
+        box.append(self.reboot_btn)
+
+        self.stack.add_named(self._wrap_page(box), "done")
+
+    def _on_lang_selected(self, dropdown: Gtk.DropDown, _pspec):
+        idx = int(dropdown.get_selected())
+        if 0 <= idx < len(LANGUAGES):
+            self._apply_language_selection(idx, sync_region=True)
+
+    def _apply_language_selection(self, idx: int, sync_region: bool = True):
+        if not (0 <= idx < len(LANGUAGES)):
+            idx = 0
+        self.lang_idx = idx
+        lang_code, _loc_code, _label, default_kb, default_tz = LANGUAGES[idx]
+        self.lang = lang_code
+        self._apply_translations()
+        if sync_region:
+            kb_codes = [code for code, _ in KEYBOARD_LAYOUTS]
+            if default_kb in kb_codes:
+                self.kb_row.set_selected(kb_codes.index(default_kb))
+            if default_tz in self.timezones:
+                self.tz_row.set_selected(self.timezones.index(default_tz))
+
+    def _apply_translations(self):
+        self.set_title(self.t("window_title"))
+        for idx, name in enumerate(self.t("steps")):
+            self.step_pills[idx].set_text(f"{idx + 1}. {name}")
+
+        self.back_btn.set_label(self.t("back"))
+        self.start_install_btn.set_label(self.t("install_start"))
+        self.welcome_title_lbl.set_text(self.t("welcome_title"))
+        self.welcome_sub_lbl.set_text(self.t("welcome_sub"))
+        self.lang_title_lbl.set_text(self.t("lang_label"))
+
+        self.region_title_lbl.set_text(self.t("region_title"))
+        self.region_sub_lbl.set_text(self.t("region_sub"))
+        self.tz_row.set_title(self.t("tz_title"))
+        self.kb_row.set_title(self.t("kb_title"))
+
+        self.disk_title_lbl.set_text(self.t("disk_title"))
+        self.disk_sub_lbl.set_text(self.t("disk_sub"))
+        self.refresh_disk_btn.set_label(self.t("refresh"))
+        self.disk_warn_lbl.set_text(self.t("disk_warn"))
+        self.no_disk_status.set_title(self.t("no_disk_title"))
+        self.no_disk_status.set_description(self.t("no_disk_desc"))
+
+        self.review_title_lbl.set_text(self.t("review_title"))
+        self.review_sub_lbl.set_text(self.t("review_sub"))
+        self.sum_rows["disk"].set_title(self.t("sum_disk"))
+        self.sum_rows["layout"].set_title(self.t("sum_layout"))
+        self.sum_rows["layout"].set_subtitle(self.t("sum_layout_val"))
+        self.sum_rows["user"].set_title(self.t("sum_user"))
+        self.sum_rows["user"].set_subtitle(self.t("sum_user_val"))
+        self.sum_rows["host"].set_title(self.t("sum_host"))
+        self.sum_rows["host"].set_subtitle(FIXED_HOSTNAME)
+        self.sum_rows["lang"].set_title(self.t("sum_lang"))
+        self.sum_rows["tz"].set_title(self.t("sum_tz"))
+        self.sum_rows["kb"].set_title(self.t("sum_kb"))
+        self.wipe_switch.set_title(self.t("confirm_wipe"))
+
+        self.install_title_lbl.set_text(self.t("installing_title"))
+        self.install_sub_lbl.set_text(self.t("installing_sub"))
+        self.log_expander.set_label(self.t("details_log"))
+        self.fail_lbl.set_text(self.t("fail_sub"))
+
+        self.done_status.set_title(self.t("done_title"))
+        self.done_status.set_description(self.t("done_sub"))
+        self.reboot_btn.set_label(self.t("reboot_now"))
+
+        self._update_nav_buttons()
+
+    def _refresh_disks(self):
+        while child := self.disk_list_box.get_first_child():
+            self.disk_list_box.remove(child)
+
+        self.disks = discover_disks()
+        prev_path = self.selected_disk["path"] if self.selected_disk else None
+        self.selected_disk = None
+
+        if not self.disks:
+            self.disk_list_box.set_visible(False)
+            self.no_disk_status.set_visible(True)
+            self._update_nav_buttons()
+            return
+
+        self.disk_list_box.set_visible(True)
+        self.no_disk_status.set_visible(False)
+
+        first_btn: Gtk.CheckButton | None = None
+        for idx, d in enumerate(self.disks):
+            row = Adw.ActionRow()
+            row.set_title(f"{d['path']} — {d['model']}")
+            row.set_subtitle(f"{d['size_str']}  ·  {d['tran']}")
+
+            radio = Gtk.CheckButton()
+            if first_btn is None:
+                first_btn = radio
+            else:
+                radio.set_group(first_btn)
+
+            if prev_path == d["path"] or (prev_path is None and idx == 0):
+                radio.set_active(True)
+                self.selected_disk = d
+
+            radio.connect("toggled", self._on_disk_toggled, d)
+            row.add_prefix(radio)
+            row.set_activatable_widget(radio)
+            self.disk_list_box.append(row)
+
+        if self.selected_disk is None and self.disks and first_btn is not None:
+            first_btn.set_active(True)
+            self.selected_disk = self.disks[0]
+
+        self._update_nav_buttons()
+
+    def _on_disk_toggled(self, btn: Gtk.CheckButton, disk: dict):
+        if btn.get_active():
+            self.selected_disk = disk
+            self._update_nav_buttons()
+
+    def _populate_summary(self):
+        tz_item = self.tz_row.get_selected_item()
+        tz = tz_item.get_string() if tz_item else "UTC"
+        kb_idx = self.kb_row.get_selected()
+        kb_label = KEYBOARD_LAYOUTS[kb_idx][1] if 0 <= kb_idx < len(KEYBOARD_LAYOUTS) else KEYBOARD_LAYOUTS[0][1]
+        disk_desc = (
+            f"{self.selected_disk['path']} ({self.selected_disk['model']}, {self.selected_disk['size_str']})"
+            if self.selected_disk
+            else "-"
+        )
+        loc_idx = self.lang_idx
+        loc_label = SYSTEM_LOCALES[loc_idx][1] if 0 <= loc_idx < len(SYSTEM_LOCALES) else SYSTEM_LOCALES[0][1]
+
+        self.sum_rows["disk"].set_subtitle(disk_desc)
+        self.sum_rows["lang"].set_subtitle(loc_label)
+        self.sum_rows["tz"].set_subtitle(tz)
+        self.sum_rows["kb"].set_subtitle(kb_label)
+
+    def _update_nav_buttons(self):
+        step = self.current_step
+        for idx, pill in enumerate(self.step_pills):
+            pill.remove_css_class("active")
+            pill.remove_css_class("done")
+            if idx == step:
+                pill.add_css_class("active")
+            elif idx < step:
+                pill.add_css_class("done")
+
+        self.next_btn.remove_css_class("neotv-primary-btn")
+        self.next_btn.remove_css_class("neotv-danger-btn")
+
+        if step == 0:
+            self.footer.set_visible(False)
+        elif step in (1, 2, 3):
+            self.footer.set_visible(True)
+            self.back_btn.set_visible(True)
+            self.back_btn.set_sensitive(True)
+            if step == 3:
+                self.next_btn.set_label(self.t("install_now"))
+                self.next_btn.add_css_class("neotv-danger-btn")
+                self.next_btn.set_sensitive(self.wipe_switch.get_active() and self.selected_disk is not None)
+            else:
+                self.next_btn.set_label(self.t("next"))
+                self.next_btn.add_css_class("neotv-primary-btn")
+                self.next_btn.set_sensitive(True if step == 1 else self.selected_disk is not None)
+        elif step == 4:
+            self.footer.set_visible(self.fail_banner.get_visible())
+            self.back_btn.set_visible(self.fail_banner.get_visible())
+            self.back_btn.set_sensitive(True)
+            self.next_btn.set_visible(False)
+        else:
+            self.footer.set_visible(False)
+
+    def _go_to_step(self, step: int):
+        self.current_step = step
+        self.next_btn.set_visible(True)
+        if step == 2:
+            self._refresh_disks()
+        elif step == 3:
+            self.wipe_switch.set_active(False)
+            self._populate_summary()
+
+        if step <= 4:
+            self.stack.set_visible_child_name(f"step{step}")
+        else:
+            self.stack.set_visible_child_name("done")
+        self._update_nav_buttons()
+
+    def _on_back(self, *_args):
+        if self.installing:
+            return
+        if self.current_step == 4:
+            self.fail_banner.set_visible(False)
+            self._go_to_step(3)
+        elif self.current_step > 0:
+            self._go_to_step(self.current_step - 1)
+
+    def _on_next(self, *_args):
+        if self.current_step < 3:
+            self._go_to_step(self.current_step + 1)
+        elif self.current_step == 3:
+            self._start_installation()
+
+    def _append_log(self, line: str):
+        end_iter = self.log_buffer.get_end_iter()
+        self.log_buffer.insert(end_iter, line + "\n")
+        mark = self.log_buffer.create_mark(None, self.log_buffer.get_end_iter(), False)
+        self.log_view.scroll_to_mark(mark, 0.0, False, 0.0, 0.0)
+
+    def _start_installation(self):
+        if not self.selected_disk or self.installing:
+            return
+        self.installing = True
+        self.fail_banner.set_visible(False)
+        self.log_expander.set_expanded(False)
+        self.log_buffer.set_text("")
+        self.progress_bar.set_fraction(0.02)
+        self.progress_status_lbl.set_text(self.t("starting_backend"))
+        self._go_to_step(4)
+
+        tz_item = self.tz_row.get_selected_item()
+        tz = tz_item.get_string() if tz_item else "UTC"
+        loc_code = SYSTEM_LOCALES[self.lang_idx][0] if 0 <= self.lang_idx < len(SYSTEM_LOCALES) else "uk_UA.UTF-8"
+        kb_idx = self.kb_row.get_selected()
+        kb_code = KEYBOARD_LAYOUTS[kb_idx][0] if 0 <= kb_idx < len(KEYBOARD_LAYOUTS) else "ua+us"
+
+        cfg = {
+            "disk": self.selected_disk["path"],
+            "username": FIXED_USER,
+            "hostname": FIXED_HOSTNAME,
+            "locale": loc_code,
+            "timezone": tz,
+            "keyboard": kb_code,
+            "language": self.lang,
+        }
+
+        fd = os.open(CONFIG_TMP_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+
+        threading.Thread(target=self._run_backend_thread, daemon=True).start()
+
+    def _run_backend_thread(self):
+        rc = 1
+        try:
+            cmd = [BACKEND_PATH, CONFIG_TMP_PATH] if os.geteuid() == 0 else ["pkexec", BACKEND_PATH, CONFIG_TMP_PATH]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\n")
+                if line.startswith("PROGRESS:"):
+                    parts = line.split(":", 2)
+                    if len(parts) == 3:
+                        try:
+                            pct = max(0, min(100, int(parts[1])))
+                            GLib.idle_add(self._on_progress_update, pct, parts[2].strip())
+                        except ValueError:
+                            pass
+                GLib.idle_add(self._append_log, line)
+            rc = proc.wait()
+        except Exception as exc:
+            GLib.idle_add(self._append_log, f"[neotv-installer] Exception: {exc}")
+            rc = 1
+        finally:
+            try:
+                if os.path.exists(CONFIG_TMP_PATH):
+                    os.remove(CONFIG_TMP_PATH)
+            except OSError:
+                pass
+            GLib.idle_add(self._on_install_finished, rc)
+
+    def _on_progress_update(self, pct: int, msg: str):
+        self.progress_bar.set_fraction(pct / 100.0)
+        self.progress_status_lbl.set_text(f"{pct}% — {msg}")
+        return False
+
+    def _on_install_finished(self, rc: int):
+        self.installing = False
+        if rc == 0:
+            self.progress_bar.set_fraction(1.0)
+            self._go_to_step(5)
+        else:
+            self.install_title_lbl.set_text(self.t("fail_title"))
+            self.fail_banner.set_visible(True)
+            self.log_expander.set_expanded(True)
+            self._update_nav_buttons()
+        return False
+
+    def _on_reboot(self, *_args):
+        for cmd in (["loginctl", "reboot"], ["reboot"], ["pkexec", "reboot"]):
+            try:
+                subprocess.Popen(cmd)
+                return
+            except OSError:
+                continue
+
+
+class NeoTvInstallerApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(INSTALLER_CSS.encode("utf-8"))
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        win = self.get_active_window()
+        if win is None:
+            win = NeoTvInstallerWindow(self)
+        win.present()
+
+
+def main() -> int:
+    return NeoTvInstallerApp().run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

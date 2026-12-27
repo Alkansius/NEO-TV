@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "NeoTV AdGuard Shield",
+  "version": "1.0",
+  "description": "Cosmetic ad hiding and unsolicited popup/popunder blocking for Epiphany on NeoTV.",
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["adguard.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

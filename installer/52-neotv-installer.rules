@@ -1,0 +1,6 @@
+/* Allow the USB installer session to execute neotv-install-backend without password prompts. */
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.neotv.installer.run") {
+        return polkit.Result.YES;
+    }
+});

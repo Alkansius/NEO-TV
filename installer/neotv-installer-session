@@ -1,0 +1,10 @@
+#!/bin/sh
+# Direct-to-installer USB boot session (no live desktop mode).
+# Launches labwc strictly running neotv-installer fullscreen.
+set -eu
+
+export XDG_SESSION_TYPE=wayland
+export GDK_BACKEND=wayland
+export XDG_CURRENT_DESKTOP=NeoTV-Installer
+
+exec labwc -s /usr/bin/neotv-installer
