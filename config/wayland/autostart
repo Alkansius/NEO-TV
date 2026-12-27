@@ -15,12 +15,21 @@ if command -v gsettings >/dev/null 2>&1; then
 fi
 
 # Restrict Shotwell import/watch strictly to HDD/Media/Pictures (and its subdirectories),
-# and point XDG Downloads/Pictures to the mounted HDD layout when present.
+# and redirect XDG Downloads/Pictures and Epiphany downloads to the mounted HDD layout.
 find_hdd_dir() {
     for base in /mnt/* /media/* /run/media/*/*; do
         [ -d "$base" ] || continue
         for mdir in Media media; do
             if [ -d "${base}/${mdir}" ]; then
+                printf '%s\n' "$base"
+                return 0
+            fi
+        done
+    done
+    for base in /mnt/* /media/* /run/media/*/*; do
+        [ -d "$base" ] || continue
+        for ddir in Downloads downloads; do
+            if [ -d "${base}/${ddir}" ]; then
                 printf '%s\n' "$base"
                 return 0
             fi
@@ -50,43 +59,85 @@ find_media_pictures() {
     return 1
 }
 
-HDD_DIR="$(find_hdd_dir 2>/dev/null || true)"
-PICTURES_DIR="$(find_media_pictures 2>/dev/null || true)"
-if [ -z "$PICTURES_DIR" ] && [ -d "${HOME}/media" ]; then
-    PICTURES_DIR="${HOME}/media/pictures"
-fi
-if [ -n "$PICTURES_DIR" ] && command -v gsettings >/dev/null 2>&1; then
-    gsettings set org.yorba.shotwell.preferences.files import-dir "$PICTURES_DIR" 2>/dev/null || true
-    gsettings set org.yorba.shotwell.preferences.files auto-import true 2>/dev/null || true
-fi
-
-DOWNLOADS_DIR=""
-if [ -n "$HDD_DIR" ]; then
-    for ddir in Downloads downloads; do
-        if [ -d "${HDD_DIR}/${ddir}" ]; then
-            DOWNLOADS_DIR="${HDD_DIR}/${ddir}"
-            break
-        fi
+find_hdd_downloads() {
+    hdd_base="${1:-}"
+    if [ -n "$hdd_base" ]; then
+        for ddir in Downloads downloads; do
+            if [ -d "${hdd_base}/${ddir}" ]; then
+                printf '%s\n' "${hdd_base}/${ddir}"
+                return 0
+            fi
+        done
+    fi
+    for base in /mnt/* /media/* /run/media/*/*; do
+        [ -d "$base" ] || continue
+        for ddir in Downloads downloads; do
+            if [ -d "${base}/${ddir}" ]; then
+                printf '%s\n' "${base}/${ddir}"
+                return 0
+            fi
+        done
     done
-fi
-if [ -n "$DOWNLOADS_DIR" ] || [ -n "$PICTURES_DIR" ]; then
+    return 1
+}
+
+set_user_dir() {
+    key="$1"
+    val="$2"
+    file="$3"
+    mkdir -p "$(dirname "$file")" 2>/dev/null || true
+    [ -f "$file" ] || : > "$file"
+    if grep -q "^${key}=" "$file" 2>/dev/null; then
+        tmp="${file}.tmp.$$"
+        awk -v k="$key" -v v="$val" 'index($0, k "=") == 1 { print k "=\"" v "\""; next } { print }' "$file" > "$tmp" 2>/dev/null \
+            && mv -f "$tmp" "$file" 2>/dev/null \
+            || rm -f "$tmp" 2>/dev/null
+    else
+        printf '%s="%s"\n' "$key" "$val" >> "$file"
+    fi
+}
+
+sync_hdd_media_dirs() {
+    HDD_DIR="$(find_hdd_dir 2>/dev/null || true)"
+    PICTURES_DIR="$(find_media_pictures 2>/dev/null || true)"
+    if [ -z "$PICTURES_DIR" ] && [ -d "${HOME}/media" ]; then
+        PICTURES_DIR="${HOME}/media/pictures"
+    fi
+    if [ -n "$PICTURES_DIR" ] && command -v gsettings >/dev/null 2>&1; then
+        gsettings set org.yorba.shotwell.preferences.files import-dir "$PICTURES_DIR" 2>/dev/null || true
+        gsettings set org.yorba.shotwell.preferences.files auto-import true 2>/dev/null || true
+    fi
+
+    DOWNLOADS_DIR="$(find_hdd_downloads "$HDD_DIR" 2>/dev/null || true)"
     USER_DIRS_FILE="${XDG_CONFIG_HOME:-${HOME}/.config}/user-dirs.dirs"
-    mkdir -p "$(dirname "$USER_DIRS_FILE")" 2>/dev/null || true
-    [ -f "$USER_DIRS_FILE" ] || : > "$USER_DIRS_FILE"
     if [ -n "$DOWNLOADS_DIR" ]; then
-        if grep -q '^XDG_DOWNLOAD_DIR=' "$USER_DIRS_FILE" 2>/dev/null; then
-            sed -i "s|^XDG_DOWNLOAD_DIR=.*|XDG_DOWNLOAD_DIR=\"${DOWNLOADS_DIR}\"|" "$USER_DIRS_FILE" 2>/dev/null || true
-        else
-            printf 'XDG_DOWNLOAD_DIR="%s"\n' "$DOWNLOADS_DIR" >> "$USER_DIRS_FILE"
+        set_user_dir "XDG_DOWNLOAD_DIR" "$DOWNLOADS_DIR" "$USER_DIRS_FILE"
+        if [ -L "${HOME}/Downloads" ] || [ ! -e "${HOME}/Downloads" ]; then
+            ln -sfn "$DOWNLOADS_DIR" "${HOME}/Downloads" 2>/dev/null || true
+        elif [ -d "${HOME}/Downloads" ]; then
+            rmdir "${HOME}/Downloads" 2>/dev/null && ln -sfn "$DOWNLOADS_DIR" "${HOME}/Downloads" 2>/dev/null || true
+        fi
+        if command -v gsettings >/dev/null 2>&1; then
+            gsettings set org.gnome.Epiphany.state:/org/gnome/epiphany/state/ download-dir "$DOWNLOADS_DIR" 2>/dev/null || true
+            gsettings set org.gnome.Epiphany.web:/org/gnome/epiphany/web/ ask-on-download false 2>/dev/null || true
+            gsettings set org.gnome.Epiphany.web:/org/gnome/epiphany/web/ last-download-directory "$DOWNLOADS_DIR" 2>/dev/null || true
         fi
     fi
     if [ -n "$PICTURES_DIR" ]; then
-        if grep -q '^XDG_PICTURES_DIR=' "$USER_DIRS_FILE" 2>/dev/null; then
-            sed -i "s|^XDG_PICTURES_DIR=.*|XDG_PICTURES_DIR=\"${PICTURES_DIR}\"|" "$USER_DIRS_FILE" 2>/dev/null || true
-        else
-            printf 'XDG_PICTURES_DIR="%s"\n' "$PICTURES_DIR" >> "$USER_DIRS_FILE"
-        fi
+        set_user_dir "XDG_PICTURES_DIR" "$PICTURES_DIR" "$USER_DIRS_FILE"
     fi
+    [ -n "$DOWNLOADS_DIR" ]
+}
+
+if ! sync_hdd_media_dirs; then
+    (
+        i=1
+        while [ "$i" -le 10 ]; do
+            sleep 3
+            sync_hdd_media_dirs && break
+            i=$((i + 1))
+        done
+    ) &
 fi
 
 # Register neotv-video:// URI handler and install Epiphany extensions (Video Bridge + AdGuard Shield).
@@ -95,10 +146,10 @@ if command -v xdg-mime >/dev/null 2>&1; then
 fi
 
 if command -v gsettings >/dev/null 2>&1; then
-    gsettings set org.gnome.Epiphany.web enable-adblock true 2>/dev/null || true
-    gsettings set org.gnome.Epiphany.web enable-popups false 2>/dev/null || true
-    gsettings set org.gnome.Epiphany.web enable-itp true 2>/dev/null || true
-    gsettings set org.gnome.Epiphany.web content-filters "['https://easylist-downloads.adblockplus.org/easylist_min_content_blocker.json']" 2>/dev/null || true
+    gsettings set org.gnome.Epiphany.web:/org/gnome/epiphany/web/ enable-adblock true 2>/dev/null || true
+    gsettings set org.gnome.Epiphany.web:/org/gnome/epiphany/web/ enable-popups false 2>/dev/null || true
+    gsettings set org.gnome.Epiphany.web:/org/gnome/epiphany/web/ enable-itp true 2>/dev/null || true
+    gsettings set org.gnome.Epiphany content-filters "['https://easylist-downloads.adblockplus.org/easylist_min_content_blocker.json']" 2>/dev/null || true
 fi
 
 EXT_ROOT="${XDG_DATA_HOME:-${HOME}/.local/share}/epiphany/web_extensions"
@@ -123,8 +174,8 @@ for ext_name in neotv-video-bridge neotv-adguard; do
     fi
 done
 if [ -n "$ACTIVE_EXTS" ] && command -v gsettings >/dev/null 2>&1; then
-    gsettings set org.gnome.Epiphany.web enable-webextensions true 2>/dev/null || true
-    gsettings set org.gnome.Epiphany.web webextensions-active "[${ACTIVE_EXTS}]" 2>/dev/null || true
+    gsettings set org.gnome.Epiphany.web:/org/gnome/epiphany/web/ enable-webextensions true 2>/dev/null || true
+    gsettings set org.gnome.Epiphany.web:/org/gnome/epiphany/web/ webextensions-active "[${ACTIVE_EXTS}]" 2>/dev/null || true
 fi
 
 launch_mod() {
