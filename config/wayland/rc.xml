@@ -25,13 +25,25 @@
   <keyboard>
     <default />
     <keybind key="Super_L" onRelease="yes">
-      <action name="ToggleShowDesktop" />
+      <action name="Close" />
     </keybind>
     <keybind key="Home">
-      <action name="ToggleShowDesktop" />
+      <action name="Close" />
     </keybind>
     <keybind key="XF86HomePage">
-      <action name="ToggleShowDesktop" />
+      <action name="Close" />
+    </keybind>
+    <keybind key="XF86Close">
+      <action name="Close" />
+    </keybind>
+    <keybind key="Cancel">
+      <action name="Close" />
+    </keybind>
+    <keybind key="W-Escape">
+      <action name="Close" />
+    </keybind>
+    <keybind key="W-BackSpace">
+      <action name="Close" />
     </keybind>
     <keybind key="W-q">
       <action name="Close" />

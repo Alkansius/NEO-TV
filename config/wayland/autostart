@@ -11,7 +11,7 @@ if command -v gsettings >/dev/null 2>&1; then
     gsettings set org.gnome.desktop.interface accent-color 'teal' 2>/dev/null || true
     gsettings set org.gnome.desktop.interface icon-theme 'Fluent-dark' 2>/dev/null || true
     gsettings set org.gnome.desktop.interface font-name 'Inter 12' 2>/dev/null || true
-    gsettings set org.gnome.desktop.wm.preferences button-layout ':' 2>/dev/null || true
+    gsettings set org.gnome.desktop.wm.preferences button-layout ':close' 2>/dev/null || true
 fi
 
 # Restrict Shotwell import/watch strictly to HDD/Media/Pictures (and its subdirectories),
