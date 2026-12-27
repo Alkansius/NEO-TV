@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NeoTV Master Build Orchestrator (Alpine Linux 3.25 minirootfs -> Live ISO)
+# NeoTV Master Build Orchestrator (Alpine Linux 3.25 minirootfs -> Direct-Installer Hybrid ISO)
 
 set -euo pipefail
 
@@ -15,7 +15,9 @@ usage() {
     cat <<EOF
 Usage: sudo $0 [OPTIONS]
 
-Build the NeoTV Live ISO based on Alpine Linux 3.25 minirootfs.
+Build the NeoTV Direct-Installer hybrid BIOS/UEFI ISO based on Alpine Linux 3.25 minirootfs.
+USB boot launches straight into neotv-installer (no live desktop mode). Installed systems
+autologin passwordlessly as the single unprivileged user 'home' (no root login, no sudo).
 
 Options:
   --clean            Wipe and re-extract ${ROOTFS_TARBALL} into ${ROOTFS}
@@ -24,8 +26,6 @@ Options:
   -h, --help         Show this help message and exit
 
 Environment overrides:
-  NEOTV_USER_PASS    Password for default 'neotv' user (default: neotv)
-  NEOTV_ROOT_PASS    Password for 'root' recovery account (default: neotv)
   ISO_LABEL          ISO9660 volume label (default: NEOTV)
 EOF
 }

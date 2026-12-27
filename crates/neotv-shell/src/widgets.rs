@@ -15,6 +15,7 @@ use std::time::Duration;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Grid, Image, Label, Orientation};
+use neotv_core::i18n::Lang;
 use serde_json::Value;
 
 const USER_AGENT: &str = "NeoTV-Shell/0.1 (https://github.com/alkansius/NeoTV)";
@@ -28,8 +29,23 @@ const MONTHS_EN: &[&str] = &[
     "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
 ];
+const MONTHS_PL: &[&str] = &[
+    "Styczeń", "Luty", "Marzec", "Kwiecień", "Maj", "Czerwiec",
+    "Lipiec", "Sierpień", "Wrzesień", "Październik", "Listopad", "Grudzień",
+];
+const MONTHS_DE: &[&str] = &[
+    "Januar", "Februar", "März", "April", "Mai", "Juni",
+    "Juli", "August", "September", "Oktober", "November", "Dezember",
+];
+const MONTHS_FR: &[&str] = &[
+    "Janvier", "Février", "Mars", "Avril", "Mai", "Juin",
+    "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre",
+];
 const DOW_UK: &[&str] = &["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"];
 const DOW_EN: &[&str] = &["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+const DOW_PL: &[&str] = &["Pn", "Wt", "Śr", "Cz", "Pt", "So", "Nd"];
+const DOW_DE: &[&str] = &["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+const DOW_FR: &[&str] = &["Lu", "Ma", "Me", "Je", "Ve", "Sa", "Di"];
 
 #[derive(Clone, Debug)]
 pub struct WeatherData {
@@ -44,11 +60,11 @@ pub struct CalendarWidget {
     header: Label,
     grid: Grid,
     last_ymd: Rc<Cell<(i32, i32, i32)>>,
-    uk: bool,
+    lang: Lang,
 }
 
 impl CalendarWidget {
-    pub fn new(uk: bool) -> Self {
+    pub fn new(lang: Lang) -> Self {
         let root = GtkBox::new(Orientation::Vertical, 6);
         root.add_css_class("neotv-calendar-block");
         root.set_halign(Align::End);
@@ -76,7 +92,7 @@ impl CalendarWidget {
             header,
             grid,
             last_ymd: Rc::new(Cell::new((0, 0, 0))),
-            uk,
+            lang,
         };
         w.refresh_if_needed();
         w
@@ -99,14 +115,26 @@ impl CalendarWidget {
         self.last_ymd.set((year, month, day));
 
         let m_idx = (month - 1).clamp(0, 11) as usize;
-        let m_name = if self.uk { MONTHS_UK[m_idx] } else { MONTHS_EN[m_idx] };
-        self.header.set_text(&format!("{m_name} {year}"));
+        let months = match self.lang {
+            Lang::Uk => MONTHS_UK,
+            Lang::Pl => MONTHS_PL,
+            Lang::De => MONTHS_DE,
+            Lang::Fr => MONTHS_FR,
+            Lang::En => MONTHS_EN,
+        };
+        self.header.set_text(&format!("{} {year}", months[m_idx]));
 
         while let Some(child) = self.grid.first_child() {
             self.grid.remove(&child);
         }
 
-        let dows = if self.uk { DOW_UK } else { DOW_EN };
+        let dows = match self.lang {
+            Lang::Uk => DOW_UK,
+            Lang::Pl => DOW_PL,
+            Lang::De => DOW_DE,
+            Lang::Fr => DOW_FR,
+            Lang::En => DOW_EN,
+        };
         for (col, &name) in dows.iter().enumerate() {
             let lbl = Label::new(Some(name));
             lbl.add_css_class("neotv-cal-dow");

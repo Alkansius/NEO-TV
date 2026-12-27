@@ -30,6 +30,7 @@ use gtk4::{
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use libadwaita as adw;
+use neotv_core::i18n::{Lang, current_lang, pick};
 use neotv_core::telemetry::{self, NetKind, TelemetrySnapshot};
 use neotv_core::toplevel::{ToplevelClient, ToplevelCmd, ToplevelInfo};
 
@@ -48,8 +49,11 @@ const WALLPAPER_CANDIDATES: &[&str] = &[
 
 #[derive(Clone, Copy)]
 struct AppSpec {
-    tooltip_uk: &'static str,
     tooltip_en: &'static str,
+    tooltip_uk: &'static str,
+    tooltip_pl: &'static str,
+    tooltip_de: &'static str,
+    tooltip_fr: &'static str,
     launch_candidates: &'static [(&'static str, &'static [&'static str])],
     app_id_matches: &'static [&'static str],
     icon_candidates: &'static [&'static str],
@@ -58,8 +62,11 @@ struct AppSpec {
 
 const DOCK_APPS: &[AppSpec] = &[
     AppSpec {
-        tooltip_uk: "Браузер (Epiphany)",
         tooltip_en: "Browser (Epiphany)",
+        tooltip_uk: "Браузер (Epiphany)",
+        tooltip_pl: "Przeglądarka (Epiphany)",
+        tooltip_de: "Browser (Epiphany)",
+        tooltip_fr: "Navigateur (Epiphany)",
         launch_candidates: &[("epiphany", &[]), ("chromium", &[])],
         app_id_matches: &["epiphany", "org.gnome.epiphany", "chromium"],
         icon_candidates: &[
@@ -71,8 +78,11 @@ const DOCK_APPS: &[AppSpec] = &[
         fallback_icon: "web-browser",
     },
     AppSpec {
-        tooltip_uk: "Зображення (Shotwell)",
         tooltip_en: "Photos (Shotwell)",
+        tooltip_uk: "Зображення (Shotwell)",
+        tooltip_pl: "Zdjęcia (Shotwell)",
+        tooltip_de: "Fotos (Shotwell)",
+        tooltip_fr: "Photos (Shotwell)",
         launch_candidates: &[("shotwell", &[]), ("loupe", &[])],
         app_id_matches: &["shotwell", "org.gnome.shotwell", "loupe"],
         icon_candidates: &[
@@ -84,8 +94,11 @@ const DOCK_APPS: &[AppSpec] = &[
         fallback_icon: "image-x-generic",
     },
     AppSpec {
-        tooltip_uk: "Музика",
         tooltip_en: "Music",
+        tooltip_uk: "Музика",
+        tooltip_pl: "Muzyka",
+        tooltip_de: "Musik",
+        tooltip_fr: "Musique",
         launch_candidates: &[
             ("neotv-music", &[]),
             ("/workspace/build/bin/neotv-music", &[]),
@@ -103,8 +116,11 @@ const DOCK_APPS: &[AppSpec] = &[
         fallback_icon: "audio-x-generic",
     },
     AppSpec {
-        tooltip_uk: "Відео (mpv)",
         tooltip_en: "Video (mpv)",
+        tooltip_uk: "Відео (mpv)",
+        tooltip_pl: "Wideo (mpv)",
+        tooltip_de: "Video (mpv)",
+        tooltip_fr: "Vidéo (mpv)",
         launch_candidates: &[
             ("neotv-video", &[]),
             ("/workspace/build/bin/neotv-video", &[]),
@@ -121,8 +137,11 @@ const DOCK_APPS: &[AppSpec] = &[
         fallback_icon: "video-x-generic",
     },
     AppSpec {
-        tooltip_uk: "Файли",
         tooltip_en: "Files",
+        tooltip_uk: "Файли",
+        tooltip_pl: "Pliki",
+        tooltip_de: "Dateien",
+        tooltip_fr: "Fichiers",
         launch_candidates: &[("nautilus", &[]), ("thunar", &[]), ("pcmanfm", &[])],
         app_id_matches: &["nautilus", "org.gnome.nautilus", "thunar", "pcmanfm"],
         icon_candidates: &[
@@ -135,8 +154,11 @@ const DOCK_APPS: &[AppSpec] = &[
 ];
 
 const SETTINGS_SPEC: AppSpec = AppSpec {
-    tooltip_uk: "Налаштування",
     tooltip_en: "Settings",
+    tooltip_uk: "Налаштування",
+    tooltip_pl: "Ustawienia",
+    tooltip_de: "Einstellungen",
+    tooltip_fr: "Paramètres",
     launch_candidates: &[
         ("neotv-settings", &[]),
         ("/workspace/build/bin/neotv-settings", &[]),
@@ -182,18 +204,6 @@ struct LauncherUi {
     weather: WeatherWidget,
     tracker: Option<ToplevelClient>,
     latest_wins: Rc<RefCell<Vec<ToplevelInfo>>>,
-}
-
-fn is_ukrainian() -> bool {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_ascii_lowercase().starts_with("uk");
-            }
-        }
-    }
-    false
 }
 
 fn home_dir() -> PathBuf {
@@ -448,7 +458,7 @@ fn apply_dock_focus(slots: &[DockSlot], focused: usize) {
 fn build_slot_button(
     kind: SlotKind,
     is_power: bool,
-    uk: bool,
+    lang: Lang,
 ) -> DockSlot {
     let icon_size = if is_power { 22 } else { 30 };
     let icon_name = match &kind {
@@ -503,9 +513,23 @@ fn build_slot_button(
     btn.add_css_class("neotv-dock-btn");
     if is_power {
         btn.add_css_class("is-power");
-        btn.set_tooltip_text(Some(if uk { "Живлення" } else { "Power" }));
+        btn.set_tooltip_text(Some(pick(
+            lang,
+            "Power",
+            "Живлення",
+            "Zasilanie",
+            "Energie",
+            "Alimentation",
+        )));
     } else if let SlotKind::App(spec) = &kind {
-        btn.set_tooltip_text(Some(if uk { spec.tooltip_uk } else { spec.tooltip_en }));
+        btn.set_tooltip_text(Some(pick(
+            lang,
+            spec.tooltip_en,
+            spec.tooltip_uk,
+            spec.tooltip_pl,
+            spec.tooltip_de,
+            spec.tooltip_fr,
+        )));
     }
 
     DockSlot {
@@ -595,23 +619,23 @@ fn update_running_dots(slots: &[DockSlot], wins: &[ToplevelInfo]) {
 }
 
 fn build_launcher_ui(mon_h: i32, tracker: Option<ToplevelClient>) -> (gtk4::Box, LauncherUi) {
-    let uk = is_ukrainian();
+    let lang = current_lang();
     let dock_margin_v = ((mon_h as f64) * 0.11).round().clamp(56.0, 128.0) as i32;
 
     let mut slots_vec = Vec::with_capacity(2 + DOCK_APPS.len());
-    let power_slot = build_slot_button(SlotKind::Power, true, uk);
+    let power_slot = build_slot_button(SlotKind::Power, true, lang);
     slots_vec.push(power_slot.clone());
 
     let apps_box = gtk4::Box::new(Orientation::Vertical, 16);
     apps_box.set_valign(Align::Center);
     apps_box.set_halign(Align::Center);
     for &spec in DOCK_APPS {
-        let slot = build_slot_button(SlotKind::App(spec), false, uk);
+        let slot = build_slot_button(SlotKind::App(spec), false, lang);
         apps_box.append(&slot.btn);
         slots_vec.push(slot);
     }
 
-    let settings_slot = build_slot_button(SlotKind::App(SETTINGS_SPEC), false, uk);
+    let settings_slot = build_slot_button(SlotKind::App(SETTINGS_SPEC), false, lang);
     slots_vec.push(settings_slot.clone());
 
     let dock_pill = CenterBox::new();
@@ -626,9 +650,9 @@ fn build_launcher_ui(mon_h: i32, tracker: Option<ToplevelClient>) -> (gtk4::Box,
     dock_pill.set_center_widget(Some(&apps_box));
     dock_pill.set_end_widget(Some(&settings_slot.btn));
 
-    let power_menu = PowerMenuBox::new(dock_margin_v);
+    let power_menu = PowerMenuBox::new(dock_margin_v, lang);
     let (status_box, status) = build_status_overlay();
-    let calendar = CalendarWidget::new(uk);
+    let calendar = CalendarWidget::new(lang);
     let weather = WeatherWidget::new();
 
     let scrim = gtk4::Box::new(Orientation::Vertical, 0);

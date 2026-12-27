@@ -1,10 +1,34 @@
 #!/bin/sh
 # Direct-to-installer USB boot session (no live desktop mode).
-# Launches labwc strictly running neotv-installer fullscreen.
+# Launches labwc with an isolated config running ONLY neotv-installer fullscreen.
 set -eu
+
+if [ "${1:-}" != "--with-dbus" ]; then
+    [ -t 1 ] && printf '\033[2J\033[H\033[?25l' 2>/dev/null || true
+    exec >/tmp/neotv-installer-session.log 2>&1
+fi
+
+if [ "${1:-}" = "--with-dbus" ]; then
+    shift
+elif [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- "$0" --with-dbus "$@"
+fi
 
 export XDG_SESSION_TYPE=wayland
 export GDK_BACKEND=wayland
 export XDG_CURRENT_DESKTOP=NeoTV-Installer
+export LIBSEAT_BACKEND="${LIBSEAT_BACKEND:-logind}"
+export MUSL_LOCPATH="${MUSL_LOCPATH:-/usr/share/i18n/locales/musl}"
+export XCURSOR_THEME="${XCURSOR_THEME:-breeze_cursors}"
+export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+unset GTK_THEME
 
-exec labwc -s /usr/bin/neotv-installer
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --all >/dev/null 2>&1 || true
+fi
+
+if [ -d /etc/neotv/installer-labwc ]; then
+    exec /usr/bin/labwc -C /etc/neotv/installer-labwc -s /usr/bin/neotv-installer
+fi
+
+exec /usr/bin/labwc -s /usr/bin/neotv-installer

@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <core>
+    <decoration>none</decoration>
+    <gap>0</gap>
+    <adaptiveSync>no</adaptiveSync>
+    <reuseOutputMode>no</reuseOutputMode>
+    <xwaylandPersistence>no</xwaylandPersistence>
+  </core>
+
+  <theme>
+    <name>NeoTV-Dark</name>
+    <icon>Fluent-dark</icon>
+    <titlebar>
+      <showTitle>no</showTitle>
+    </titlebar>
+    <cornerRadius>0</cornerRadius>
+    <keepBorder>no</keepBorder>
+    <dropShadows>no</dropShadows>
+    <font name="Inter" size="14" />
+  </theme>
+
+  <desktops number="1" popupTime="0" />
+
+  <keyboard>
+    <default />
+  </keyboard>
+
+  <windowRules>
+    <windowRule identifier="*" type="normal" serverDecoration="no" fixedPosition="yes">
+      <action name="Maximize" direction="both" />
+    </windowRule>
+  </windowRules>
+</labwc_config>

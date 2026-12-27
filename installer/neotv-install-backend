@@ -18,7 +18,7 @@ CONFIG_FILE="${1:-}"
 
 TARGET="/mnt/neotv-target"
 FIXED_USER="home"
-FIXED_GROUPS="video,audio,input,render,seat,netdev,bluetooth,plugdev"
+FIXED_GROUPS="users,video,audio,input,render,seat,netdev,bluetooth,plugdev"
 
 progress() {
     printf 'PROGRESS:%s:%s\n' "$1" "$2"
@@ -213,6 +213,14 @@ export LANG="\${LANG:-${LOCALE}}"
 export LC_ALL="\${LC_ALL:-${LOCALE}}"
 EOF
 
+if [ -f "${TARGET}/etc/environment" ]; then
+    if grep -q '^LANG=' "${TARGET}/etc/environment"; then
+        sed -i "s|^LANG=.*|LANG=${LOCALE}|" "${TARGET}/etc/environment"
+    else
+        printf 'LANG=%s\n' "$LOCALE" >> "${TARGET}/etc/environment"
+    fi
+fi
+
 case "$KEYBOARD" in
     ua+us) XKB_LAYOUT="us,ua"; XKB_OPT="grp:win_space_toggle" ;;
     pl+us) XKB_LAYOUT="us,pl"; XKB_OPT="grp:win_space_toggle" ;;
@@ -226,6 +234,7 @@ ${XKB_OPT:+export XKB_DEFAULT_OPTIONS="${XKB_OPT}"}
 EOF
 
 # Remove USB installer-only files & mark installed
+rm -rf "${TARGET}/etc/neotv/installer-labwc"
 rm -f \
     "${TARGET}/usr/bin/neotv-installer" \
     "${TARGET}/usr/libexec/neotv-install-backend" \
@@ -262,7 +271,7 @@ cat > "${TARGET}/etc/greetd/config.toml" <<EOF
 vt = 1
 
 [default_session]
-command = "labwc -s /usr/libexec/neotv-start"
+command = "/usr/libexec/neotv-start"
 user = "${FIXED_USER}"
 EOF
 chmod 0644 "${TARGET}/etc/greetd/config.toml"

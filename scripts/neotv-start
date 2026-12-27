@@ -1,0 +1,74 @@
+#!/bin/sh
+# NeoTV Wayland session wrapper for Alpine Linux + OpenRC + elogind + PipeWire + udiskie.
+# Keeps VT1 silent during Plymouth -> NeoTV Shell handoff.
+
+if [ "${1:-}" != "--with-dbus" ]; then
+    [ -t 1 ] && printf '\033[2J\033[H\033[?25l' 2>/dev/null || true
+    SESSION_LOG=""
+    if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -w "${XDG_RUNTIME_DIR}" ]; then
+        SESSION_LOG="${XDG_RUNTIME_DIR}/neotv-session.log"
+    elif [ -n "${HOME:-}" ]; then
+        mkdir -p "${HOME}/.cache" >/dev/null 2>&1 || true
+        [ -w "${HOME}/.cache" ] && SESSION_LOG="${HOME}/.cache/neotv-session.log"
+    fi
+    if [ -n "$SESSION_LOG" ]; then
+        exec >"$SESSION_LOG" 2>&1
+    else
+        exec >/dev/null 2>&1
+    fi
+fi
+
+if [ "${1:-}" = "--with-dbus" ]; then
+    shift
+elif [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- "$0" --with-dbus "$@"
+fi
+
+# Load system environment, GPU/VA-API profile, installed locale, and user language override.
+set -a
+[ -r /etc/environment ] && . /etc/environment 2>/dev/null || true
+[ -r /etc/profile.d/99-neotv-env.sh ] && . /etc/profile.d/99-neotv-env.sh 2>/dev/null || true
+[ -r /etc/profile.d/99-neotv-locale.sh ] && . /etc/profile.d/99-neotv-locale.sh 2>/dev/null || true
+[ -r "${XDG_CONFIG_HOME:-${HOME}/.config}/neotv/locale.env" ] && . "${XDG_CONFIG_HOME:-${HOME}/.config}/neotv/locale.env" 2>/dev/null || true
+set +a
+
+export XDG_SESSION_TYPE=wayland
+export GDK_BACKEND=wayland
+export QT_QPA_PLATFORM=wayland
+export XDG_CURRENT_DESKTOP="NeoTV:wlroots"
+export XDG_SESSION_DESKTOP="NeoTV"
+export MOZ_ENABLE_WAYLAND=1
+export LIBSEAT_BACKEND="${LIBSEAT_BACKEND:-logind}"
+export MUSL_LOCPATH="${MUSL_LOCPATH:-/usr/share/i18n/locales/musl}"
+export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
+export XCURSOR_THEME="${XCURSOR_THEME:-breeze_cursors}"
+export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+export GST_VAAPI_ALL_DRIVERS=1
+export GST_PLUGIN_FEATURE_RANK="vaapidecodebin:MAX,vah264dec:MAX,vah265dec:MAX,vavp9dec:MAX,vaav1dec:MAX"
+export XKB_DEFAULT_LAYOUT="${XKB_DEFAULT_LAYOUT:-us,ua}"
+export XKB_DEFAULT_MODEL="${XKB_DEFAULT_MODEL:-pc105}"
+export XKB_DEFAULT_OPTIONS="${XKB_DEFAULT_OPTIONS:-grp:win_space_toggle}"
+unset GTK_THEME
+
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --all >/dev/null 2>&1 || true
+fi
+
+if command -v xdg-user-dirs-update >/dev/null 2>&1; then
+    xdg-user-dirs-update >/dev/null 2>&1 || true
+fi
+
+if [ -x /usr/libexec/neotv-pipewire-start ]; then
+    /usr/libexec/neotv-pipewire-start >/dev/null 2>&1 || true
+elif command -v pipewire >/dev/null 2>&1; then
+    (pipewire >/dev/null 2>&1 &)
+    (sleep 0.3 && wireplumber >/dev/null 2>&1 &)
+    (sleep 0.4 && pipewire-pulse >/dev/null 2>&1 &)
+fi
+
+# Auto-mount external USB/HDD drives for Nautilus, Music, Video, and Shotwell.
+if command -v udiskie >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x udiskie >/dev/null 2>&1; then
+    udiskie --no-tray --automount --no-notify >/dev/null 2>&1 &
+fi
+
+exec /usr/bin/labwc "$@"

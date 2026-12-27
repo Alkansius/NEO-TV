@@ -35,6 +35,7 @@ use gtk4::{
 };
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
+use neotv_core::i18n::{Lang, current_lang, pick};
 use neotv_core::telemetry;
 
 use artist_backdrop::ArtistBackdrop;
@@ -69,16 +70,12 @@ impl LibraryTab {
         }
     }
 
-    fn label(self, uk: bool) -> &'static str {
-        match (self, uk) {
-            (Self::Artist, false) => "Artist",
-            (Self::Albums, false) => "Albums",
-            (Self::Songs, false) => "Songs",
-            (Self::Genres, false) => "Genres",
-            (Self::Artist, true) => "Виконавці",
-            (Self::Albums, true) => "Альбоми",
-            (Self::Songs, true) => "Пісні",
-            (Self::Genres, true) => "Жанри",
+    fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Artist => pick(lang, "Artist", "Виконавці", "Artyści", "Künstler", "Artistes"),
+            Self::Albums => pick(lang, "Albums", "Альбоми", "Albumy", "Alben", "Albums"),
+            Self::Songs => pick(lang, "Songs", "Пісні", "Utwory", "Titel", "Titres"),
+            Self::Genres => pick(lang, "Genres", "Жанри", "Gatunki", "Genres", "Genres"),
         }
     }
 }
@@ -138,7 +135,7 @@ struct PlayerState {
     shuffle_seed: u64,
     mpv_unavailable: Option<String>,
     seeking_guard: bool,
-    uk: bool,
+    lang: Lang,
 }
 
 impl PlayerState {
@@ -346,18 +343,6 @@ struct Widgets {
     queue_scroll: ScrolledWindow,
     queue_scroller: SmoothScroller,
     queue_list: ListBox,
-}
-
-fn is_ukrainian() -> bool {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_ascii_lowercase().starts_with("uk");
-            }
-        }
-    }
-    false
 }
 
 fn format_time(secs: f64) -> String {
@@ -581,23 +566,36 @@ fn sync_now_playing_ui(state: &PlayerState, w: &Widgets) {
             0,
         );
     } else {
-        let idle_artist = if state.uk { "Не вибрано" } else { "Nothing Playing" };
+        let idle_artist = pick(
+            state.lang,
+            "Nothing Playing",
+            "Не вибрано",
+            "Nic nie gra",
+            "Nichts wird abgespielt",
+            "Aucune lecture",
+        );
         w.np_artist.set_text(idle_artist);
-        w.np_title.set_text(if state.uk {
-            "Виберіть трек у бібліотеці"
-        } else {
-            "Pick a track from your library"
-        });
+        w.np_title.set_text(pick(
+            state.lang,
+            "Pick a track from your library",
+            "Виберіть трек у бібліотеці",
+            "Wybierz utwór z biblioteki",
+            "Wähle einen Titel aus der Bibliothek",
+            "Choisissez un titre dans la bibliothèque",
+        ));
         w.np_cover.set_visible(false);
         w.np_cover_fallback.set_visible(true);
     }
 
     if let Some(ref msg) = state.mpv_unavailable {
-        w.np_status_hint.set_text(&if state.uk {
-            format!("mpv не знайдено ({msg})")
-        } else {
-            format!("mpv not available ({msg})")
-        });
+        let hint = match state.lang {
+            Lang::Uk => format!("mpv не знайдено ({msg})"),
+            Lang::Pl => format!("Brak mpv ({msg})"),
+            Lang::De => format!("mpv nicht verfügbar ({msg})"),
+            Lang::Fr => format!("mpv indisponible ({msg})"),
+            Lang::En => format!("mpv not available ({msg})"),
+        };
+        w.np_status_hint.set_text(&hint);
         w.np_status_hint.set_visible(true);
     } else {
         w.np_status_hint.set_visible(false);
@@ -734,9 +732,9 @@ fn rebuild_library_list(
         w.list_box.remove(&child);
     }
 
-    let (active_tab, drill, uk) = {
+    let (active_tab, drill, lang) = {
         let st = state_rc.borrow();
-        (st.active_tab, st.drill.clone(), st.uk)
+        (st.active_tab, st.drill.clone(), st.lang)
     };
 
     for (idx, btn) in w.tab_buttons.iter().enumerate() {
@@ -808,11 +806,14 @@ fn rebuild_library_list(
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        w.empty_label.set_text(&if uk {
-            format!("Музику не знайдено в {root_disp}\nВідкрийте меню зліва вгорі, щоб вибрати папку")
-        } else {
-            format!("No music found in {root_disp}\nOpen the top-left menu to pick a folder")
-        });
+        let empty_msg = match lang {
+            Lang::Uk => format!("Музику не знайдено в {root_disp}\nВідкрийте меню зліва вгорі, щоб вибрати папку"),
+            Lang::Pl => format!("Nie znaleziono muzyki w {root_disp}\nOtwórz menu w lewym górnym rogu, aby wybrać folder"),
+            Lang::De => format!("Keine Musik in {root_disp} gefunden\nÖffne das Menü oben links, um einen Ordner zu wählen"),
+            Lang::Fr => format!("Aucune musique trouvée dans {root_disp}\nOuvrez le menu en haut à gauche pour choisir un dossier"),
+            Lang::En => format!("No music found in {root_disp}\nOpen the top-left menu to pick a folder"),
+        };
+        w.empty_label.set_text(&empty_msg);
     }
 
     for (row_idx, act) in actions.iter().enumerate() {
@@ -1054,8 +1055,8 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
     neotv_core::init_dark_theme(MUSIC_CSS);
     register_icon_paths();
 
-    let uk = is_ukrainian();
-    let unknown_lbl = if uk { "Невідомо" } else { "Unknown" };
+    let lang = current_lang();
+    let unknown_lbl = pick(lang, "Unknown", "Невідомо", "Nieznany", "Unbekannt", "Inconnu");
     let music_roots = library::discover_music_roots();
     let initial_fp = library::library_fingerprint(&music_roots);
     let lib = library::scan_libraries(&music_roots, unknown_lbl);
@@ -1064,7 +1065,14 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title(if uk { "NeoTV Музика" } else { "NeoTV Music" })
+        .title(pick(
+            lang,
+            "NeoTV Music",
+            "NeoTV Музика",
+            "NeoTV Muzyka",
+            "NeoTV Musik",
+            "NeoTV Musique",
+        ))
         .default_width(1280)
         .default_height(720)
         .build();
@@ -1092,23 +1100,32 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
 
     let menu_box = gtk4::Box::new(Orientation::Vertical, 6);
     menu_box.add_css_class("neotv-pop-box");
-    let pick_folder_btn = Button::with_label(if uk {
-        "Вибрати папку музики..."
-    } else {
-        "Choose Music Folder..."
-    });
+    let pick_folder_btn = Button::with_label(pick(
+        lang,
+        "Choose Music Folder...",
+        "Вибрати папку музики...",
+        "Wybierz folder muzyki...",
+        "Musikordner wählen...",
+        "Choisir le dossier musical...",
+    ));
     pick_folder_btn.add_css_class("neotv-pop-item");
-    let rescan_btn = Button::with_label(if uk {
-        "Оновити бібліотеку"
-    } else {
-        "Rescan Library"
-    });
+    let rescan_btn = Button::with_label(pick(
+        lang,
+        "Rescan Library",
+        "Оновити бібліотеку",
+        "Odśwież bibliotekę",
+        "Bibliothek neu scannen",
+        "Actualiser la bibliothèque",
+    ));
     rescan_btn.add_css_class("neotv-pop-item");
-    let fetch_meta_btn = Button::with_label(if uk {
-        "Підтягнути теги й обкладинки (MusicBrainz / Last.fm)"
-    } else {
-        "Fetch Tags & Covers (MusicBrainz / Last.fm)"
-    });
+    let fetch_meta_btn = Button::with_label(pick(
+        lang,
+        "Fetch Tags & Covers (MusicBrainz / Last.fm)",
+        "Підтягнути теги й обкладинки (MusicBrainz / Last.fm)",
+        "Pobierz tagi i okładki (MusicBrainz / Last.fm)",
+        "Tags & Cover laden (MusicBrainz / Last.fm)",
+        "Récupérer tags et pochettes (MusicBrainz / Last.fm)",
+    ));
     fetch_meta_btn.add_css_class("neotv-pop-item");
     menu_box.append(&pick_folder_btn);
     menu_box.append(&rescan_btn);
@@ -1122,7 +1139,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
     let pop_c = menu_pop.clone();
     menu_btn.connect_clicked(move |_| pop_c.popup());
 
-    let title_lbl = Label::new(Some(if uk { "Музика" } else { "Music" }));
+    let title_lbl = Label::new(Some(pick(lang, "Music", "Музика", "Muzyka", "Musik", "Musique")));
     title_lbl.add_css_class("neotv-music-title");
     title_lbl.set_halign(Align::Start);
 
@@ -1130,18 +1147,21 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
     let tabs_row = gtk4::Box::new(Orientation::Horizontal, 32);
     tabs_row.add_css_class("neotv-tabs-row");
     for tab in LibraryTab::ALL {
-        let btn = Button::with_label(tab.label(uk));
+        let btn = Button::with_label(tab.label(lang));
         btn.add_css_class("neotv-tab-btn");
         btn.set_has_frame(false);
         btn.set_can_focus(false);
         tabs_row.append(&btn);
         tab_btns.push(btn);
     }
-    let now_playing_tab_btn = Button::with_label(if uk {
-        "Відтворюється зараз"
-    } else {
-        "Now Playing"
-    });
+    let now_playing_tab_btn = Button::with_label(pick(
+        lang,
+        "Now Playing",
+        "Відтворюється зараз",
+        "Teraz odtwarzane",
+        "Wird abgespielt",
+        "En cours",
+    ));
     now_playing_tab_btn.add_css_class("neotv-tab-btn");
     now_playing_tab_btn.add_css_class("neotv-np-tab");
     now_playing_tab_btn.set_has_frame(false);
@@ -1233,7 +1253,14 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
     np_top_bar.set_start_widget(Some(&np_back_btn));
     np_top_bar.set_end_widget(Some(&np_status_hint));
 
-    let np_artist = Label::new(Some(if uk { "Не вибрано" } else { "Nothing Playing" }));
+    let np_artist = Label::new(Some(pick(
+        lang,
+        "Nothing Playing",
+        "Не вибрано",
+        "Nic nie gra",
+        "Nichts wird abgespielt",
+        "Aucune lecture",
+    )));
     np_artist.add_css_class("neotv-np-artist");
     np_artist.set_halign(Align::Start);
     np_artist.set_ellipsize(pango::EllipsizeMode::End);
@@ -1341,7 +1368,14 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
     np_main_col.append(&np_bottom);
 
     // Slide-out frosted Queue overlay
-    let queue_title = Label::new(Some(if uk { "Черга відтворення" } else { "Up Next" }));
+    let queue_title = Label::new(Some(pick(
+        lang,
+        "Up Next",
+        "Черга відтворення",
+        "Następne",
+        "Als Nächstes",
+        "À suivre",
+    )));
     queue_title.add_css_class("neotv-queue-header");
     queue_title.set_halign(Align::Start);
 
@@ -1493,7 +1527,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
         shuffle_seed: 0xC0FF_EE42_1234_5678,
         mpv_unavailable: None,
         seeking_guard: false,
-        uk,
+        lang,
     }));
 
     let np_transport_btns = Rc::new([
@@ -1700,7 +1734,15 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
                     .collect()
             };
             let roots = st_s.borrow().library.roots.clone();
-            let unk = if st_s.borrow().uk { "Невідомо" } else { "Unknown" }.to_string();
+            let unk = pick(
+                st_s.borrow().lang,
+                "Unknown",
+                "Невідомо",
+                "Nieznany",
+                "Unbekannt",
+                "Inconnu",
+            )
+            .to_string();
             let (tx, rx) = mpsc::channel::<MusicLibrary>();
             thread::Builder::new()
                 .name("neotv-music-meta".into())
@@ -1754,7 +1796,14 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
         rescan_btn.connect_clicked(move |_| {
             pop_c.popdown();
             let roots = library::discover_music_roots();
-            let unk = if st_c.borrow().uk { "Невідомо" } else { "Unknown" };
+            let unk = pick(
+                st_c.borrow().lang,
+                "Unknown",
+                "Невідомо",
+                "Nieznany",
+                "Unbekannt",
+                "Inconnu",
+            );
             st_c.borrow_mut().library = library::scan_libraries(&roots, unk);
             st_c.borrow_mut().drill = DrillState::None;
             rebuild_library_list(&st_c, &w_c, &eng_c);
@@ -1769,11 +1818,14 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
         pick_folder_btn.connect_clicked(move |_| {
             pop_c.popdown();
             let dialog = FileDialog::builder()
-                .title(if st_c.borrow().uk {
-                    "Виберіть папку з музикою"
-                } else {
-                    "Select Music Folder"
-                })
+                .title(pick(
+                    st_c.borrow().lang,
+                    "Select Music Folder",
+                    "Виберіть папку з музикою",
+                    "Wybierz folder z muzyką",
+                    "Musikordner auswählen",
+                    "Sélectionner le dossier de musique",
+                ))
                 .modal(true)
                 .build();
             let st_d = st_c.clone();
@@ -1785,7 +1837,14 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
                 {
                     library::save_music_root(&path);
                     let roots = library::discover_music_roots();
-                    let unk = if st_d.borrow().uk { "Невідомо" } else { "Unknown" };
+                    let unk = pick(
+                        st_d.borrow().lang,
+                        "Unknown",
+                        "Невідомо",
+                        "Nieznany",
+                        "Unbekannt",
+                        "Inconnu",
+                    );
                     st_d.borrow_mut().library = library::scan_libraries(&roots, unk);
                     st_d.borrow_mut().drill = DrillState::None;
                     rebuild_library_list(&st_d, &w_d, &eng_d);

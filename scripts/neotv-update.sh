@@ -197,6 +197,8 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$REMOTE_SHA" != "$NEOTV_RE
         SRC="${WORK_DIR}/repo"
 
         [ -f "${SRC}/scripts/neotv-update.sh" ] && install -m 0755 "${SRC}/scripts/neotv-update.sh" /usr/bin/neotv-update
+        [ -f "${SRC}/scripts/neotv-hdd-automount" ] && install -m 0755 "${SRC}/scripts/neotv-hdd-automount" /usr/libexec/neotv-hdd-automount
+        [ -f "${SRC}/config/openrc/neotv-hdd-automount" ] && install -m 0755 "${SRC}/config/openrc/neotv-hdd-automount" /etc/init.d/neotv-hdd-automount
         [ -d "${SRC}/config/wayland" ] && mkdir -p /etc/neotv/wayland && cp -af "${SRC}/config/wayland/." /etc/neotv/wayland/
         [ -d "${SRC}/config/pipewire" ] && mkdir -p /etc/neotv/pipewire && cp -af "${SRC}/config/pipewire/." /etc/neotv/pipewire/
         [ -d "${SRC}/config/mpv" ] && mkdir -p /etc/mpv && cp -af "${SRC}/config/mpv/." /etc/mpv/

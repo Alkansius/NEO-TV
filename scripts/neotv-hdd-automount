@@ -1,0 +1,148 @@
+#!/bin/sh
+# NeoTV secondary internal HDD/SSD automounter (sda1..sda5, sdb*, nvme*, mmcblk*, vd*).
+# Mounts non-OS data partitions under /media/<label-or-dev> so Nautilus, neotv-music,
+# neotv-video, and Shotwell discover them automatically.
+# Runs ONLY on installed systems (/etc/neotv-installed).
+
+set -eu
+
+LOG_FILE="/run/neotv-hdd-automount.log"
+MEDIA_ROOT="/media"
+
+log() {
+    msg="[neotv-hdd-automount] $(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo now) $*"
+    printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+if [ "${1:-}" = "--stop" ]; then
+    if [ -d "$MEDIA_ROOT" ]; then
+        for mp in "${MEDIA_ROOT}"/*; do
+            [ -d "$mp" ] || continue
+            if mountpoint -q "$mp" 2>/dev/null; then
+                umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+                rmdir "$mp" 2>/dev/null || true
+                log "Unmounted $mp"
+            fi
+        done
+    fi
+    exit 0
+fi
+
+# Never mount host disks during USB installer boot.
+[ -f /etc/neotv-installed ] || exit 0
+mkdir -p "$MEDIA_ROOT"
+
+resolve_dev() {
+    src="$1"
+    [ -n "$src" ] || return 0
+    if [ -e "$src" ]; then
+        readlink -f "$src" 2>/dev/null || printf '%s\n' "$src"
+    else
+        printf '%s\n' "$src"
+    fi
+}
+
+ROOT_SRC="$(resolve_dev "$(findmnt -n -o SOURCE / 2>/dev/null || true)")"
+BOOT_SRC="$(resolve_dev "$(findmnt -n -o SOURCE /boot 2>/dev/null || true)")"
+HOME_UID="$(id -u home 2>/dev/null || echo 1000)"
+HOME_GID="$(id -g home 2>/dev/null || echo 1000)"
+
+sanitize_label() {
+    raw="$1"
+    # Replace whitespace/slashes/control chars with underscores and trim edges.
+    printf '%s' "$raw" \
+        | tr '/\\:*?"<>|' '_' \
+        | tr -s '[:space:]' '_' \
+        | sed 's/[^[:alnum:]._+-]/_/g; s/__*/_/g; s/^_//; s/_$//' \
+        | cut -c1-48
+}
+
+command -v lsblk >/dev/null 2>&1 || exit 0
+command -v blkid >/dev/null 2>&1 || exit 0
+
+lsblk -nrp -o PATH,TYPE 2>/dev/null | while read -r DEV TYPE; do
+    [ "$TYPE" = "part" ] || continue
+    [ -b "$DEV" ] || continue
+
+    REAL_DEV="$(resolve_dev "$DEV")"
+    # Skip OS root and /boot partitions.
+    [ -n "$ROOT_SRC" ] && [ "$REAL_DEV" = "$ROOT_SRC" ] && continue
+    [ -n "$BOOT_SRC" ] && [ "$REAL_DEV" = "$BOOT_SRC" ] && continue
+
+    # Skip already mounted partitions.
+    EXISTING_MP="$(findmnt -n -o TARGET "$REAL_DEV" 2>/dev/null || true)"
+    [ -n "$EXISTING_MP" ] && continue
+
+    FSTYPE="$(blkid -o value -s TYPE "$REAL_DEV" 2>/dev/null || true)"
+    case "$FSTYPE" in
+        ext4|ext3|ext2|ntfs|ntfs3|exfat|vfat|btrfs|xfs)
+            ;;
+        *)
+            continue
+            ;;
+    esac
+
+    # Skip EFI System Partition and BIOS boot partition.
+    PARTTYPE="$(blkid -o value -s PART_ENTRY_TYPE "$REAL_DEV" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+    case "$PARTTYPE" in
+        c12a7328-f81f-11d2-ba4b-00a0c93ec93b|21686148-6449-6e6f-744e-656564454649|0xef|ef)
+            continue
+            ;;
+    esac
+
+    LABEL="$(blkid -o value -s LABEL "$REAL_DEV" 2>/dev/null || true)"
+    case "$LABEL" in
+        NEOTV|NEOTV_BOOT|NEOTV_ROOT)
+            continue
+            ;;
+    esac
+
+    DEVBASE="$(basename "$REAL_DEV")"
+    SAFE_LABEL="$(sanitize_label "$LABEL")"
+    if [ -n "$SAFE_LABEL" ]; then
+        MP="${MEDIA_ROOT}/${SAFE_LABEL}"
+        if mountpoint -q "$MP" 2>/dev/null; then
+            MP="${MEDIA_ROOT}/${SAFE_LABEL}-${DEVBASE}"
+        fi
+    else
+        MP="${MEDIA_ROOT}/${DEVBASE}"
+    fi
+
+    mkdir -p "$MP" 2>/dev/null || continue
+    MOUNTED=0
+
+    case "$FSTYPE" in
+        ntfs|ntfs3)
+            if command -v ntfs-3g >/dev/null 2>&1; then
+                if ntfs-3g -o "uid=${HOME_UID},gid=${HOME_GID},umask=0002,big_writes,nofail" "$REAL_DEV" "$MP" >/dev/null 2>&1; then
+                    MOUNTED=1
+                fi
+            fi
+            if [ "$MOUNTED" -eq 0 ] && mount -t ntfs3 -o "uid=${HOME_UID},gid=${HOME_GID},umask=0002,nofail" "$REAL_DEV" "$MP" >/dev/null 2>&1; then
+                MOUNTED=1
+            fi
+            if [ "$MOUNTED" -eq 0 ] && mount -o ro,nofail "$REAL_DEV" "$MP" >/dev/null 2>&1; then
+                MOUNTED=1
+            fi
+            ;;
+        exfat|vfat)
+            if mount -t "$FSTYPE" -o "uid=${HOME_UID},gid=${HOME_GID},umask=0002,nofail" "$REAL_DEV" "$MP" >/dev/null 2>&1; then
+                MOUNTED=1
+            fi
+            ;;
+        ext4|ext3|ext2|btrfs|xfs)
+            if mount -t "$FSTYPE" -o "defaults,noatime,nofail" "$REAL_DEV" "$MP" >/dev/null 2>&1; then
+                MOUNTED=1
+            fi
+            ;;
+    esac
+
+    if [ "$MOUNTED" -eq 1 ]; then
+        log "Mounted ${REAL_DEV} (${FSTYPE}) -> ${MP}"
+    else
+        rmdir "$MP" 2>/dev/null || true
+        log "Skipped/failed ${REAL_DEV} (${FSTYPE}) -> ${MP}"
+    fi
+done
+
+exit 0

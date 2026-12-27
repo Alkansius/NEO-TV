@@ -149,4 +149,9 @@ launch_mod() {
     ) &
 }
 
+# Auto-mount external USB/HDD media drives if udiskie is available.
+if command -v udiskie >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x udiskie >/dev/null 2>&1; then
+    udiskie --no-tray --automount --no-notify >/dev/null 2>&1 &
+fi
+
 launch_mod neotv-shell

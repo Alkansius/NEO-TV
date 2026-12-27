@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+# Mount secondary internal HDD/SSD partitions (sda1..sda5, sdb*, nvme*, etc.) under /media/
+
+name="neotv-hdd-automount"
+description="NeoTV Internal HDD Automounter"
+
+depend() {
+	need localmount udev
+	after udev-settle udev-postmount
+	before neotv-greeter
+}
+
+start() {
+	ebegin "Mounting secondary internal media drives"
+	/usr/libexec/neotv-hdd-automount
+	eend 0
+}
+
+stop() {
+	ebegin "Unmounting secondary internal media drives"
+	/usr/libexec/neotv-hdd-automount --stop
+	eend 0
+}

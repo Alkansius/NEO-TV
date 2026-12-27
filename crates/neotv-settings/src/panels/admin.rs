@@ -5,6 +5,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Button, DropDown, Label, Orientation, StringList};
 
+use crate::i18n::tr;
 use super::{
     gsettings_get, gsettings_set, make_card, make_group_title, make_info_row, make_page_container,
     make_row_with_widget, make_switch_row, run_cmd, run_cmd_status,
@@ -197,14 +198,7 @@ fn find_media_storage() -> Option<(PathBuf, String)> {
     None
 }
 
-fn is_ukrainian() -> bool {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        .is_some_and(|v| v.to_ascii_lowercase().starts_with("uk"))
-}
-
-fn read_last_ota_sync(uk: bool) -> String {
+fn read_last_ota_sync() -> String {
     if let Ok(raw) = fs::read_to_string("/var/lib/neotv-update/state") {
         for line in raw.lines() {
             if let Some(val) = line.strip_prefix("NEOTV_LAST_SYNC=") {
@@ -215,31 +209,22 @@ fn read_last_ota_sync(uk: bool) -> String {
             }
         }
     }
-    if uk {
-        "Автоматичне OTA увімкнено".to_string()
-    } else {
-        "Automatic OTA enabled".to_string()
-    }
+    tr("Automatic OTA enabled").to_string()
 }
 
 pub fn build_system_panel() -> GtkBox {
     let page = make_page_container();
-    let uk = is_ukrainian();
 
     // GitHub OTA + Alpine System Updates
-    page.append(&make_group_title(if uk { "Оновлення системи" } else { "System Updates" }));
-    let last_sync = read_last_ota_sync(uk);
+    page.append(&make_group_title("System Updates"));
+    let last_sync = read_last_ota_sync();
     let ota_status = Label::new(None);
     ota_status.set_halign(Align::Start);
     ota_status.set_margin_top(4);
     ota_status.set_wrap(true);
     ota_status.set_visible(false);
 
-    let check_btn = Button::with_label(if uk {
-        "Перевірити оновлення"
-    } else {
-        "Check for Updates"
-    });
+    let check_btn = Button::with_label(tr("Check for Updates"));
     check_btn.add_css_class("eon-btn-primary");
 
     let btn_c = check_btn.clone();
@@ -249,11 +234,7 @@ pub fn build_system_panel() -> GtkBox {
         st_c.set_visible(true);
         st_c.remove_css_class("eon-status-err");
         st_c.add_css_class("eon-status-ok");
-        st_c.set_text(if uk {
-            "Перевірка оновлень на GitHub..."
-        } else {
-            "Checking GitHub for updates..."
-        });
+        st_c.set_text(tr("Checking GitHub for updates..."));
 
         let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
         std::thread::spawn(move || {
@@ -274,11 +255,7 @@ pub fn build_system_panel() -> GtkBox {
                     st_r.remove_css_class("eon-status-err");
                     st_r.add_css_class("eon-status-ok");
                     st_r.set_text(if msg.is_empty() {
-                        if uk {
-                            "Система актуальна."
-                        } else {
-                            "System is up to date."
-                        }
+                        tr("System is up to date.")
                     } else {
                         &msg
                     });
@@ -303,14 +280,10 @@ pub fn build_system_panel() -> GtkBox {
     let upd_box = GtkBox::new(Orientation::Horizontal, 10);
     upd_box.append(&check_btn);
     page.append(&make_card(vec![
-        make_info_row(if uk { "Остання синхронізація" } else { "Last Sync" }, &last_sync),
+        make_info_row("Last Sync", &last_sync),
         make_row_with_widget(
-            if uk { "NeoTV GitHub OTA" } else { "NeoTV GitHub OTA" },
-            Some(if uk {
-                "Автоматичне оновлення оболонки, конфігів та пакунків Alpine"
-            } else {
-                "Automatic background updates for shell, configs, and Alpine packages"
-            }),
+            "NeoTV GitHub OTA",
+            Some("Automatic background updates for shell, configs, and Alpine packages"),
             &upd_box,
         ),
     ]));

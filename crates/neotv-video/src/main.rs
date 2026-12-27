@@ -30,6 +30,7 @@ use gtk4::{
 };
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
+use neotv_core::i18n::{Lang, current_lang, pick};
 use neotv_core::telemetry;
 
 use artist_backdrop::ArtistBackdrop;
@@ -84,16 +85,19 @@ impl VideoTab {
         }
     }
 
-    fn label(self, uk: bool) -> &'static str {
-        match (self, uk) {
-            (Self::Movies, true) => "Фільми",
-            (Self::MusicVideo, true) => "Музичні відео",
-            (Self::TvShow, true) => "Серіали",
-            (Self::Videos, true) => "Відео",
-            (Self::Movies, false) => "Movies",
-            (Self::MusicVideo, false) => "Music video",
-            (Self::TvShow, false) => "TV Show",
-            (Self::Videos, false) => "Videos",
+    fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Movies => pick(lang, "Movies", "Фільми", "Filmy", "Filme", "Films"),
+            Self::MusicVideo => pick(
+                lang,
+                "Music video",
+                "Музичні відео",
+                "Teledyski",
+                "Musikvideos",
+                "Clips musicaux",
+            ),
+            Self::TvShow => pick(lang, "TV Show", "Серіали", "Seriale", "Serien", "Séries"),
+            Self::Videos => pick(lang, "Videos", "Відео", "Wideo", "Videos", "Vidéos"),
         }
     }
 
@@ -132,7 +136,7 @@ struct AppState {
     hwdec_idx: usize,
     aspect_idx: usize,
     speed_idx: usize,
-    uk: bool,
+    lang: Lang,
     settings_open: bool,
     settings_focused: usize,
     transient_msg: Option<(String, Instant)>,
@@ -302,18 +306,6 @@ fn load_cropped_texture(path: &Path, tw: i32, th: i32) -> Option<Texture> {
         c.borrow_mut().insert(key, tex.clone());
     });
     Some(tex)
-}
-
-fn is_ukrainian() -> bool {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_ascii_lowercase().starts_with("uk");
-            }
-        }
-    }
-    false
 }
 
 fn home_dir() -> PathBuf {
@@ -781,14 +773,14 @@ impl PlayerUi {
 
     fn refresh_settings(&self, state: &Rc<RefCell<AppState>>) {
         let snap = self.backend.poll_state();
-        let (focused, hwdec_idx, aspect_idx, speed_idx, uk) = {
+        let (focused, hwdec_idx, aspect_idx, speed_idx, lang) = {
             let st = state.borrow();
             (
                 st.settings_focused,
                 st.hwdec_idx,
                 st.aspect_idx,
                 st.speed_idx,
-                st.uk,
+                st.lang,
             )
         };
         for (i, row) in self.settings_rows.iter().enumerate() {
@@ -798,26 +790,22 @@ impl PlayerUi {
                 row.remove_css_class("is-focused");
             }
         }
-        let audio_lbl = if uk {
-            format!("#{}", snap.aid.max(1))
-        } else {
-            format!("Track {}", snap.aid.max(1))
+        let audio_lbl = match lang {
+            Lang::Uk => format!("#{}", snap.aid.max(1)),
+            Lang::Pl => format!("Ścieżka {}", snap.aid.max(1)),
+            Lang::De => format!("Spur {}", snap.aid.max(1)),
+            Lang::Fr => format!("Piste {}", snap.aid.max(1)),
+            Lang::En => format!("Track {}", snap.aid.max(1)),
         };
         let sub_lbl = if snap.sid <= 0 {
-            if uk { "Вимк." } else { "Off" }.to_string()
+            pick(lang, "Off", "Вимк.", "Wył.", "Aus", "Désact.").to_string()
         } else {
             format!("#{}", snap.sid)
         };
         let hw_lbl = HWDEC_MODES[hwdec_idx].to_string();
         let spd_lbl = format_speed(SPEED_STEPS[speed_idx]);
         let asp_lbl = match ASPECT_MODES[aspect_idx] {
-            "auto" => {
-                if uk {
-                    "Авто"
-                } else {
-                    "Auto"
-                }
-            }
+            "auto" => pick(lang, "Auto", "Авто", "Auto", "Auto", "Auto"),
             other => other,
         }
         .to_string();
@@ -849,7 +837,7 @@ impl PlayerUi {
         self.seek_scale.set_value(frac);
         self.seek_updating.set(false);
 
-        let (uk, transient) = {
+        let (lang, transient) = {
             let mut st = state.borrow_mut();
             let msg = match &st.transient_msg {
                 Some((m, t)) if t.elapsed() < Duration::from_millis(1400) => Some(m.clone()),
@@ -858,7 +846,7 @@ impl PlayerUi {
                     None
                 }
             };
-            (st.uk, msg)
+            (st.lang, msg)
         };
 
         let text = if let Some(msg) = transient {
@@ -873,9 +861,13 @@ impl PlayerUi {
                 parts.push(format_speed(snap.speed));
             }
             if snap.paused {
-                parts.push(if uk { "Пауза" } else { "Paused" }.to_string());
+                parts.push(
+                    pick(lang, "Paused", "Пауза", "Pauza", "Pause", "Pause").to_string(),
+                );
             } else if !self.backend.is_live() {
-                parts.push(if uk { "Превʼю" } else { "Preview" }.to_string());
+                parts.push(
+                    pick(lang, "Preview", "Превʼю", "Podgląd", "Vorschau", "Aperçu").to_string(),
+                );
             }
             parts.join("   •   ")
         };
@@ -1001,15 +993,20 @@ impl PlayerUi {
         let paused = self.backend.toggle_pause();
         pulse_wheel_btn(&self.btn_play);
         self.wake_osd();
-        let uk = state.borrow().uk;
+        let lang = state.borrow().lang;
         self.set_transient(
             state,
             if paused {
-                if uk { "Пауза" } else { "Paused" }
-            } else if uk {
-                "Відтворення"
+                pick(lang, "Paused", "Пауза", "Pauza", "Pause", "Pause")
             } else {
-                "Playing"
+                pick(
+                    lang,
+                    "Playing",
+                    "Відтворення",
+                    "Odtwarzanie",
+                    "Wiedergabe",
+                    "Lecture",
+                )
             }
             .to_string(),
         );
@@ -1100,7 +1097,7 @@ fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
         ui.list.remove(&child);
     }
 
-    let (active_tab, filtered, roots_disp, uk) = {
+    let (active_tab, filtered, roots_disp, lang) = {
         let mut st = state.borrow_mut();
         let tab = st.active_tab;
         let vis: Vec<usize> = st
@@ -1118,7 +1115,7 @@ fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
             .map(|r| r.path.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        (tab, vis, joined, st.uk)
+        (tab, vis, joined, st.lang)
     };
 
     for (i, btn) in ui.tab_btns.iter().enumerate() {
@@ -1133,17 +1130,27 @@ fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
     ui.empty_lbl.set_visible(is_empty);
     ui.scroll.set_visible(!is_empty);
     if is_empty {
-        ui.empty_lbl.set_text(&if roots_disp.is_empty() {
-            if uk {
-                "Додайте відео у папку Media/Video".to_string()
-            } else {
-                "Add videos to Media/Video".to_string()
-            }
-        } else if uk {
-            format!("Поки порожньо в «{}» ({roots_disp})", active_tab.label(true))
+        let msg = if roots_disp.is_empty() {
+            pick(
+                lang,
+                "Add videos to Media/Video",
+                "Додайте відео у папку Media/Video",
+                "Dodaj wideo do folderu Media/Video",
+                "Videos in Media/Video hinzufügen",
+                "Ajoutez des vidéos dans Media/Video",
+            )
+            .to_string()
         } else {
-            format!("Nothing in {} yet ({roots_disp})", active_tab.label(false))
-        });
+            let tab_lbl = active_tab.label(lang);
+            match lang {
+                Lang::Uk => format!("Поки порожньо в «{tab_lbl}» ({roots_disp})"),
+                Lang::Pl => format!("Brak plików w „{tab_lbl}” ({roots_disp})"),
+                Lang::De => format!("Noch nichts in „{tab_lbl}“ ({roots_disp})"),
+                Lang::Fr => format!("Rien dans « {tab_lbl} » pour l'instant ({roots_disp})"),
+                Lang::En => format!("Nothing in {tab_lbl} yet ({roots_disp})"),
+            }
+        };
+        ui.empty_lbl.set_text(&msg);
         return;
     }
 
@@ -1256,7 +1263,7 @@ fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
 fn build_player_ui(
     state: &Rc<RefCell<AppState>>,
     stack: &Stack,
-    uk: bool,
+    lang: Lang,
 ) -> (Overlay, PlayerUi) {
     let (backend, gl_area) = VideoBackend::new();
 
@@ -1359,32 +1366,27 @@ fn build_player_ui(
     let settings_box = gtk4::Box::new(Orientation::Vertical, 6);
     settings_box.add_css_class("neotv-settings-panel");
 
-    let settings_title = Label::new(Some(if uk { "Налаштування" } else { "Settings" }));
+    let settings_title = Label::new(Some(pick(
+        lang,
+        "Settings",
+        "Налаштування",
+        "Ustawienia",
+        "Einstellungen",
+        "Paramètres",
+    )));
     settings_title.add_css_class("neotv-settings-title");
     settings_title.set_halign(Align::Start);
     settings_box.append(&settings_title);
 
-    let row_labels: [&str; SETTINGS_ROW_COUNT] = if uk {
-        [
-            "Аудіодоріжка",
-            "Субтитри",
-            "VA-API",
-            "Швидкість",
-            "Співвідношення",
-            "Наступне відео",
-            "До відеотеки",
-        ]
-    } else {
-        [
-            "Audio Track",
-            "Subtitles",
-            "VA-API",
-            "Speed",
-            "Aspect Ratio",
-            "Next Video",
-            "Video Library",
-        ]
-    };
+    let row_labels: [&str; SETTINGS_ROW_COUNT] = [
+        pick(lang, "Audio Track", "Аудіодоріжка", "Ścieżka audio", "Audiospur", "Piste audio"),
+        pick(lang, "Subtitles", "Субтитри", "Napisy", "Untertitel", "Sous-titres"),
+        "VA-API",
+        pick(lang, "Speed", "Швидкість", "Prędkość", "Geschwindigkeit", "Vitesse"),
+        pick(lang, "Aspect Ratio", "Співвідношення", "Proporcje", "Seitenverhältnis", "Format d'image"),
+        pick(lang, "Next Video", "Наступне відео", "Następne wideo", "Nächstes Video", "Vidéo suivante"),
+        pick(lang, "Video Library", "До відеотеки", "Biblioteka wideo", "Videobibliothek", "Bibliothèque vidéo"),
+    ];
 
     let mut settings_rows_vec = Vec::with_capacity(SETTINGS_ROW_COUNT);
     let mut settings_vals_vec = Vec::with_capacity(SETTINGS_ROW_COUNT);
@@ -1560,7 +1562,7 @@ fn build_player_ui(
 fn build_ui(app: &adw::Application, cli_target: Option<String>) {
     neotv_core::init_dark_theme(VIDEO_CSS);
 
-    let uk = is_ukrainian();
+    let lang = current_lang();
     let roots = discover_video_roots();
     let initial_fp = video_fingerprint(&roots);
     let all_items = scan_videos_multi(&roots);
@@ -1579,7 +1581,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
         hwdec_idx: 0,
         aspect_idx: 0,
         speed_idx: 3, // 1.0x
-        uk,
+        lang,
         settings_open: false,
         settings_focused: 0,
         transient_msg: None,
@@ -1587,7 +1589,14 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title(if uk { "NeoTV Відео" } else { "NeoTV Video" })
+        .title(pick(
+            lang,
+            "NeoTV Video",
+            "NeoTV Відео",
+            "NeoTV Wideo",
+            "NeoTV Video",
+            "NeoTV Vidéo",
+        ))
         .default_width(1280)
         .default_height(720)
         .build();
@@ -1599,7 +1608,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
     stack.set_hexpand(true);
     stack.set_vexpand(true);
 
-    let (player_root, player_ui) = build_player_ui(&state, &stack, uk);
+    let (player_root, player_ui) = build_player_ui(&state, &stack, lang);
 
     let last_mouse_move: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
     let last_mouse_pos: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
@@ -1637,32 +1646,44 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
 
     let menu_box = gtk4::Box::new(Orientation::Vertical, 6);
     menu_box.add_css_class("neotv-v-pop-box");
-    let pick_btn = Button::with_label(if uk {
-        "Вибрати папку відео..."
-    } else {
-        "Choose Video Folder..."
-    });
+    let pick_btn = Button::with_label(pick(
+        lang,
+        "Choose Video Folder...",
+        "Вибрати папку відео...",
+        "Wybierz folder wideo...",
+        "Videoordner wählen...",
+        "Choisir le dossier vidéo...",
+    ));
     pick_btn.add_css_class("neotv-v-pop-item");
-    let rescan_btn = Button::with_label(if uk {
-        "Оновити список"
-    } else {
-        "Rescan Folder"
-    });
+    let rescan_btn = Button::with_label(pick(
+        lang,
+        "Rescan Folder",
+        "Оновити список",
+        "Odśwież folder",
+        "Ordner neu scannen",
+        "Actualiser le dossier",
+    ));
     rescan_btn.add_css_class("neotv-v-pop-item");
-    let fetch_meta_btn = Button::with_label(if uk {
-        "Підтягнути метадані фільмів/кліпів"
-    } else {
-        "Fetch Video Metadata"
-    });
+    let fetch_meta_btn = Button::with_label(pick(
+        lang,
+        "Fetch Video Metadata",
+        "Підтягнути метадані фільмів/кліпів",
+        "Pobierz metadane wideo",
+        "Video-Metadaten laden",
+        "Récupérer les métadonnées vidéo",
+    ));
     fetch_meta_btn.add_css_class("neotv-v-pop-item");
     let hw_btn = Button::with_label("VA-API: auto-safe");
     hw_btn.add_css_class("neotv-v-pop-item");
     let url_entry = Entry::builder()
-        .placeholder_text(if uk {
-            "URL / потік (Enter)"
-        } else {
-            "Stream URL (Enter)"
-        })
+        .placeholder_text(pick(
+            lang,
+            "Stream URL (Enter)",
+            "URL / потік (Enter)",
+            "URL strumienia (Enter)",
+            "Stream-URL (Enter)",
+            "URL du flux (Entrée)",
+        ))
         .build();
     url_entry.add_css_class("neotv-url-entry");
 
@@ -1672,7 +1693,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
     menu_box.append(&hw_btn);
     menu_box.append(&url_entry);
 
-    let title_lbl = Label::new(Some(if uk { "Відео" } else { "Video" }));
+    let title_lbl = Label::new(Some(pick(lang, "Video", "Відео", "Wideo", "Video", "Vidéo")));
     title_lbl.add_css_class("neotv-video-header-title");
     title_lbl.set_halign(Align::Start);
 
@@ -1683,10 +1704,10 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
 
     let tabs_row = gtk4::Box::new(Orientation::Horizontal, 36);
     tabs_row.add_css_class("neotv-v-tabs-row");
-    let tab_movies = Button::with_label(VideoTab::Movies.label(uk));
-    let tab_clips = Button::with_label(VideoTab::MusicVideo.label(uk));
-    let tab_tv = Button::with_label(VideoTab::TvShow.label(uk));
-    let tab_videos = Button::with_label(VideoTab::Videos.label(uk));
+    let tab_movies = Button::with_label(VideoTab::Movies.label(lang));
+    let tab_clips = Button::with_label(VideoTab::MusicVideo.label(lang));
+    let tab_tv = Button::with_label(VideoTab::TvShow.label(lang));
+    let tab_videos = Button::with_label(VideoTab::Videos.label(lang));
     for b in [&tab_movies, &tab_clips, &tab_tv, &tab_videos] {
         b.add_css_class("neotv-v-tab-btn");
         b.set_has_frame(false);
@@ -1877,11 +1898,14 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
         pick_btn.connect_clicked(move |_| {
             pop_c.popdown();
             let dialog = FileDialog::builder()
-                .title(if st_c.borrow().uk {
-                    "Виберіть папку з відео"
-                } else {
-                    "Select Video Folder"
-                })
+                .title(pick(
+                    st_c.borrow().lang,
+                    "Select Video Folder",
+                    "Виберіть папку з відео",
+                    "Wybierz folder z wideo",
+                    "Videoordner auswählen",
+                    "Sélectionner le dossier vidéo",
+                ))
                 .modal(true)
                 .build();
             let st_d = st_c.clone();

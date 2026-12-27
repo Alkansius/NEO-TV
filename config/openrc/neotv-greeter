@@ -1,0 +1,20 @@
+#!/sbin/openrc-run
+# OpenRC service for NeoTV passwordless autologin (greetd)
+
+name="neotv-greeter"
+description="NeoTV Wayland Autologin Session (greetd)"
+supervisor=supervise-daemon
+command=/usr/sbin/greetd
+command_args="--config /etc/greetd/config.toml"
+output_log="/run/neotv-greeter/greetd.log"
+error_log="/run/neotv-greeter/greetd.log"
+
+depend() {
+	provide display-manager
+	need dbus elogind polkit udev localmount
+	after plymouth-quit modules
+}
+
+start_pre() {
+	checkpath -d -m 0755 /run/neotv-greeter
+}

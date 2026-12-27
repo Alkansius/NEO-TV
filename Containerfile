@@ -48,11 +48,46 @@ RUN apk update && apk add --no-cache \
     wireplumber \
     wireplumber-logind \
     epiphany \
+    epiphany-lang \
     shotwell \
+    shotwell-lang \
     mpv \
     mpv-libs \
     yt-dlp \
     nautilus \
+    nautilus-lang \
+    gtk4.0-lang \
+    libadwaita-lang \
+    lang \
+    musl-locales \
+    musl-locales-lang \
+    gvfs \
+    gvfs-lang \
+    gvfs-fuse \
+    gvfs-mtp \
+    gvfs-gphoto2 \
+    gvfs-afc \
+    gvfs-smb \
+    udisks2 \
+    udisks2-lang \
+    udiskie \
+    ntfs-3g \
+    ntfs-3g-progs \
+    exfatprogs \
+    dosfstools \
+    e2fsprogs \
+    e2fsprogs-extra \
+    btrfs-progs \
+    xfsprogs \
+    cryptsetup \
+    gptfdisk \
+    smartmontools \
+    fuse3 \
+    file-roller \
+    gnome-disk-utility \
+    glycin-thumbnailer \
+    glycin-heif \
+    glycin-jxl \
     font-inter \
     font-dejavu \
     ca-certificates \

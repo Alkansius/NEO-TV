@@ -624,33 +624,20 @@ pub fn build_personalization_panel() -> GtkBox {
 
     // 3b. Dynamic Live Wallpaper / Screensaver (rotates every 5 minutes)
     page.append(&make_group_title("Live Wallpaper (5 min)"));
-    let uk = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| {
-        std::env::var(k).ok().filter(|v| !v.trim().is_empty())
-    }).is_some_and(|v| v.to_ascii_lowercase().starts_with("uk"));
 
     let cur_mode = read_wallpaper_mode();
     let mode_box = GtkBox::new(Orientation::Horizontal, 8);
-    let modes: &[(&str, &str)] = if uk {
-        &[
-            ("static", "Статичні"),
-            ("unsplash", "Unsplash"),
-            ("movies", "Фільми"),
-            ("music", "Музика"),
-            ("shuffle", "Shuffle"),
-        ]
-    } else {
-        &[
-            ("static", "Static"),
-            ("unsplash", "Unsplash"),
-            ("movies", "Movies"),
-            ("music", "Music Artists"),
-            ("shuffle", "Shuffle"),
-        ]
-    };
+    let modes: &[(&str, &str)] = &[
+        ("static", "Static"),
+        ("unsplash", "Unsplash"),
+        ("movies", "Movies"),
+        ("music", "Music Artists"),
+        ("shuffle", "Shuffle"),
+    ];
 
     let mode_btns: std::rc::Rc<std::cell::RefCell<Vec<(String, Button)>>> =
         std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let next_btn = Button::with_label(if uk { "Наступні" } else { "Next" });
+    let next_btn = Button::with_label(tr("Next"));
     next_btn.add_css_class("eon-btn");
     next_btn.set_sensitive(cur_mode != "static");
     next_btn.connect_clicked(|_| {
@@ -658,7 +645,7 @@ pub fn build_personalization_panel() -> GtkBox {
     });
 
     for &(id, label) in modes {
-        let btn = Button::with_label(label);
+        let btn = Button::with_label(tr(label));
         btn.add_css_class("eon-seg-btn");
         if cur_mode == id {
             btn.add_css_class("is-active");
@@ -681,24 +668,15 @@ pub fn build_personalization_panel() -> GtkBox {
         mode_box.append(&btn);
     }
 
-    let mode_sub = if uk {
-        "Кожні 5 хвилин змінює фон: Unsplash, фільми, виконавці або випадковий Shuffle"
-    } else {
-        "Rotates every 5 minutes using Unsplash, movies, music artists, or random Shuffle"
-    };
     let live_rows = vec![
         make_row_with_widget(
-            if uk { "Джерело заставки" } else { "Screensaver Source" },
-            Some(mode_sub),
+            "Screensaver Source",
+            Some("Rotates every 5 minutes using Unsplash, movies, music artists, or random Shuffle"),
             &mode_box,
         ),
         make_row_with_widget(
-            if uk { "Змінити зараз" } else { "Refresh Now" },
-            Some(if uk {
-                "Завантажити наступне фонове зображення"
-            } else {
-                "Fetch and display the next background image"
-            }),
+            "Refresh Now",
+            Some("Fetch and display the next background image"),
             &next_btn,
         ),
     ];
@@ -940,20 +918,90 @@ pub fn build_language_panel() -> GtkBox {
 
     page.append(&make_card(vec![make_row_with_widget(
         "Switch Input Source",
-        Some("Applied immediately to EON Frame"),
+        Some("Applied immediately to NeoTV"),
         &dropdown,
     )]));
 
-    // Current system locale display
+    // System Language selector + active locale indicator
     page.append(&make_group_title("Region"));
-    let lang = std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".to_string());
-    let lang_pill = Label::new(Some(&lang));
+    let lang_choices: &[(&str, &str)] = &[
+        ("uk_UA.UTF-8", "Українська"),
+        ("en_US.UTF-8", "English"),
+        ("pl_PL.UTF-8", "Polski"),
+        ("de_DE.UTF-8", "Deutsch"),
+        ("fr_FR.UTF-8", "Français"),
+    ];
+    let cur_lang_env = std::fs::read_to_string(neotv_core::i18n::locale_env_path())
+        .ok()
+        .and_then(|raw| {
+            raw.lines().find_map(|line| {
+                let t = line.trim().strip_prefix("export ").unwrap_or(line.trim()).trim();
+                t.strip_prefix("LANG=")
+                    .or_else(|| t.strip_prefix("LC_ALL="))
+                    .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_string())
+            })
+        })
+        .or_else(|| std::env::var("LANG").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "en_US.UTF-8".to_string());
+    let lang_prefix = cur_lang_env
+        .split(['_', '.', '-', '@'])
+        .next()
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    let cur_lang_idx = lang_choices
+        .iter()
+        .position(|(loc, _)| {
+            loc.split('_')
+                .next()
+                .unwrap_or("")
+                .eq_ignore_ascii_case(&lang_prefix)
+        })
+        .unwrap_or(1) as u32;
+
+    let lang_labels: Vec<&str> = lang_choices.iter().map(|(_, l)| *l).collect();
+    let lang_dd = DropDown::new(Some(StringList::new(&lang_labels)), gtk4::Expression::NONE);
+    lang_dd.set_selected(cur_lang_idx);
+
+    let lang_status = Label::new(None);
+    lang_status.set_halign(Align::Start);
+    lang_status.set_margin_top(6);
+    lang_status.set_visible(false);
+
+    let lang_pill = Label::new(Some(&cur_lang_env));
     lang_pill.add_css_class("eon-pill-muted");
-    page.append(&make_card(vec![make_row_with_widget(
-        "System Locale",
-        Some("Active language & formatting environment"),
-        &lang_pill,
-    )]));
+
+    let status_c = lang_status.clone();
+    let pill_c = lang_pill.clone();
+    lang_dd.connect_selected_notify(move |dd| {
+        if let Some(&(loc, _)) = lang_choices.get(dd.selected() as usize) {
+            let p = neotv_core::i18n::locale_env_path();
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let content = format!("export LANG={loc}\nexport LC_ALL={loc}\n");
+            if std::fs::write(&p, content).is_ok() {
+                pill_c.set_text(loc);
+                status_c.remove_css_class("eon-status-err");
+                status_c.add_css_class("eon-status-ok");
+                status_c.set_text(tr("Language saved. Restart apps or reboot to apply."));
+                status_c.set_visible(true);
+            }
+        }
+    });
+
+    page.append(&make_card(vec![
+        make_row_with_widget(
+            "System Language",
+            Some("Active interface language (applies on next launch or reboot)"),
+            &lang_dd,
+        ),
+        make_row_with_widget(
+            "System Locale",
+            Some("Active language & formatting environment"),
+            &lang_pill,
+        ),
+    ]));
+    page.append(&lang_status);
 
     let _ = glib::ExitCode::SUCCESS;
     page

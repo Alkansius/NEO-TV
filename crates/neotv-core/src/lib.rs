@@ -1,4 +1,5 @@
 pub mod accent;
+pub mod i18n;
 pub mod ipc;
 pub mod menu;
 pub mod pins;

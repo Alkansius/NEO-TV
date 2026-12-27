@@ -8,19 +8,8 @@ use gtk4::{
     Align, Button, EventControllerMotion, Image, Label, Orientation, Revealer,
     RevealerTransitionType,
 };
+use neotv_core::i18n::{Lang, pick};
 use neotv_core::telemetry;
-
-fn is_ukrainian() -> bool {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_ascii_lowercase().starts_with("uk");
-            }
-        }
-    }
-    false
-}
 
 struct PowerRow {
     btn: Button,
@@ -35,8 +24,7 @@ pub struct PowerMenuBox {
 }
 
 impl PowerMenuBox {
-    pub fn new(margin_top: i32) -> Self {
-        let uk = is_ukrainian();
+    pub fn new(margin_top: i32, lang: Lang) -> Self {
         let container = gtk4::Box::new(Orientation::Vertical, 4);
         container.add_css_class("neotv-power-menu");
         container.set_halign(Align::Start);
@@ -56,29 +44,32 @@ impl PowerMenuBox {
         let specs: [(&str, &str, bool, fn()); 4] = [
             (
                 "system-shutdown-symbolic",
-                if uk { "Вимкнути" } else { "Power Off" },
+                pick(lang, "Power Off", "Вимкнути", "Wyłącz", "Ausschalten", "Éteindre"),
                 true,
                 telemetry::run_power_shutdown,
             ),
             (
                 "system-reboot-symbolic",
-                if uk {
-                    "Перезавантажити"
-                } else {
-                    "Restart"
-                },
+                pick(
+                    lang,
+                    "Restart",
+                    "Перезавантажити",
+                    "Uruchom ponownie",
+                    "Neustart",
+                    "Redémarrer",
+                ),
                 false,
                 telemetry::run_power_reboot,
             ),
             (
                 "weather-clear-night-symbolic",
-                if uk { "Сон" } else { "Suspend" },
+                pick(lang, "Suspend", "Сон", "Uśpij", "Bereitschaft", "Mettre en veille"),
                 false,
                 telemetry::run_power_suspend,
             ),
             (
                 "system-log-out-symbolic",
-                if uk { "Вийти" } else { "Log Out" },
+                pick(lang, "Log Out", "Вийти", "Wyloguj", "Abmelden", "Se déconnecter"),
                 false,
                 telemetry::run_power_logout,
             ),
