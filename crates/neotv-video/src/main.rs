@@ -18,15 +18,14 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gtk4::gdk::{Key, Texture};
-use gtk4::gdk_pixbuf::{InterpType, Pixbuf};
 use gtk4::gio::prelude::FileExt;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Adjustment, Align, Button, Entry, EventControllerKey, FileDialog,
+    Adjustment, Align, Button, ContentFit, Entry, EventControllerKey, FileDialog,
     GestureClick, Image, Justification, Label, ListBox, ListBoxRow, Orientation, Overlay, Overflow,
-    PolicyType, Popover, PropagationPhase, Revealer, RevealerTransitionType, Scale, ScrolledWindow,
-    SelectionMode, Stack, StackTransitionType, gio, pango,
+    Picture, PolicyType, Popover, PropagationPhase, Revealer, RevealerTransitionType, Scale,
+    ScrolledWindow, SelectionMode, Stack, StackTransitionType, gio, pango,
 };
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
@@ -125,6 +124,7 @@ struct VideoItem {
     path: PathBuf,
     title: String,
     query_key: String,
+    hint_year: Option<u32>,
     folder: String,
     poster_path: Option<PathBuf>,
     kind: VideoKind,
@@ -264,8 +264,15 @@ impl GalleryLoader {
         &self.backdrop
     }
 
-    fn request(&self, is_music_video: bool, query_key: String, roots: Vec<PathBuf>) {
-        let full_key = format!("{is_music_video}:{query_key}");
+    fn request(
+        &self,
+        is_music_video: bool,
+        query_key: String,
+        hint_year: Option<u32>,
+        video_path: Option<PathBuf>,
+        roots: Vec<PathBuf>,
+    ) {
+        let full_key = format!("{is_music_video}:{query_key}:{hint_year:?}");
         if query_key.is_empty()
             || (*self.current_key.borrow() == full_key && self.backdrop.gallery_len() > 1)
         {
@@ -287,6 +294,8 @@ impl GalleryLoader {
                     metadata::resolve_video_gallery(
                         is_music_video,
                         &query_key,
+                        hint_year,
+                        video_path.as_deref(),
                         &roots,
                         |path, is_bd| {
                             let _ = tx.send((ticket, path, is_bd));
@@ -299,37 +308,35 @@ impl GalleryLoader {
 }
 
 thread_local! {
-    static POSTER_CACHE: RefCell<HashMap<(PathBuf, i32, i32), Texture>> = RefCell::new(HashMap::new());
+    static POSTER_CACHE: RefCell<HashMap<(PathBuf, Option<std::time::SystemTime>, u64), Texture>> =
+        RefCell::new(HashMap::new());
 }
 
-fn load_cropped_texture(path: &Path, tw: i32, th: i32) -> Option<Texture> {
-    let key = (path.to_path_buf(), tw, th);
+fn load_texture_cached(path: &Path) -> Option<Texture> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    let key = (path.to_path_buf(), mtime, len);
     if let Some(tex) = POSTER_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return Some(tex);
     }
-    let pb = Pixbuf::from_file(path).ok()?;
-    let w = pb.width();
-    let h = pb.height();
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    let target_ratio = tw as f64 / th as f64;
-    let src_ratio = w as f64 / h as f64;
-    let (cw, ch) = if src_ratio > target_ratio {
-        (((h as f64) * target_ratio).round() as i32, h)
-    } else {
-        (w, ((w as f64) / target_ratio).round() as i32)
-    };
-    let ox = ((w - cw) / 2).max(0);
-    let oy = ((h - ch) / 2).max(0);
-    let cropped = pb.new_subpixbuf(ox, oy, cw.max(1).min(w), ch.max(1).min(h));
-    let scaled = cropped.scale_simple(tw, th, InterpType::Bilinear)?;
-    #[allow(deprecated)]
-    let tex = Texture::for_pixbuf(&scaled);
+    let tex = Texture::from_filename(path).ok()?;
     POSTER_CACHE.with(|c| {
         c.borrow_mut().insert(key, tex.clone());
     });
     Some(tex)
+}
+
+fn make_cover_picture(tex: &Texture, pw: i32, ph: i32) -> Picture {
+    let pic = Picture::for_paintable(tex);
+    pic.set_content_fit(ContentFit::Cover);
+    pic.set_can_shrink(true);
+    pic.set_size_request(pw, ph);
+    pic.set_hexpand(true);
+    pic.set_vexpand(true);
+    pic.set_halign(Align::Fill);
+    pic.set_valign(Align::Fill);
+    pic
 }
 
 fn home_dir() -> PathBuf {
@@ -665,7 +672,17 @@ fn collect_videos(
             } else {
                 metadata::clean_movie_query(&stem)
             };
+            let hint_year = if is_mv {
+                None
+            } else {
+                metadata::extract_movie_year(&stem)
+            };
             let cached = metadata::cached_video_meta(is_mv, &query_key, plain_roots);
+            let local_poster = if is_mv {
+                None
+            } else {
+                metadata::local_movie_sidecars(&path).0
+            };
             let title = cached.title.unwrap_or_else(|| {
                 if kind == VideoKind::Video || is_mv {
                     stem
@@ -677,8 +694,9 @@ fn collect_videos(
                 path,
                 title,
                 query_key,
+                hint_year,
                 folder,
-                poster_path: cached.poster_path,
+                poster_path: local_poster.or(cached.poster_path),
                 kind,
             });
         }
@@ -761,14 +779,26 @@ fn update_backdrop(state: &AppState, gallery: &GalleryLoader) {
         && let Some(ref it) = state.current_item
     {
         let plain_roots: Vec<PathBuf> = state.roots.iter().map(|r| r.path.clone()).collect();
-        gallery.request(it.is_music_video(), it.query_key.clone(), plain_roots);
+        gallery.request(
+            it.is_music_video(),
+            it.query_key.clone(),
+            it.hint_year,
+            Some(it.path.clone()),
+            plain_roots,
+        );
         return;
     }
     if let Some(&item_idx) = state.active_items().get(state.active_focused())
         && let Some(item) = state.all_items.get(item_idx)
     {
         let plain_roots: Vec<PathBuf> = state.roots.iter().map(|r| r.path.clone()).collect();
-        gallery.request(item.is_music_video(), item.query_key.clone(), plain_roots);
+        gallery.request(
+            item.is_music_video(),
+            item.query_key.clone(),
+            item.hint_year,
+            Some(item.path.clone()),
+            plain_roots,
+        );
     }
 }
 
@@ -952,14 +982,10 @@ impl PlayerUi {
         }
         if let Some(it) = item
             && let Some(ref pp) = it.poster_path
-            && let Some(tex) = load_cropped_texture(pp, 166, 248)
+            && let Some(tex) = load_texture_cached(pp)
         {
-            let img = Image::from_paintable(Some(&tex));
-            img.set_pixel_size(248);
-            img.set_size_request(166, 248);
-            img.set_halign(Align::Center);
-            img.set_valign(Align::Center);
-            self.poster_holder.append(&img);
+            let pic = make_cover_picture(&tex, 166, 248);
+            self.poster_holder.append(&pic);
             return;
         }
         let icon = Image::from_icon_name(if item.is_some_and(VideoItem::is_music_video) {
@@ -994,8 +1020,13 @@ impl PlayerUi {
             st.is_playing = true;
         }
         if let Some(it) = item {
-            self.player_gallery
-                .request(it.is_music_video(), it.query_key.clone(), plain_roots);
+            self.player_gallery.request(
+                it.is_music_video(),
+                it.query_key.clone(),
+                it.hint_year,
+                Some(it.path.clone()),
+                plain_roots,
+            );
         }
         {
             let st = state.borrow();
@@ -1344,14 +1375,11 @@ fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
             poster_box.add_css_class("neotv-video-poster");
 
             if let Some(ref pp) = item.poster_path
-                && let Some(tex) = load_cropped_texture(pp, pw, ph)
+                && let Some(tex) = load_texture_cached(pp)
             {
-                let img = Image::from_paintable(Some(&tex));
-                img.set_pixel_size(pw.max(ph));
-                img.set_size_request(pw, ph);
-                img.set_halign(Align::Center);
-                img.set_valign(Align::Center);
-                poster_box.append(&img);
+                poster_box.add_css_class("has-cover");
+                let pic = make_cover_picture(&tex, pw, ph);
+                poster_box.append(&pic);
             } else {
                 let icon = Image::from_icon_name(if item.is_music_video() {
                     "multimedia-audio-player"
@@ -2021,14 +2049,14 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         let st_s = state.clone();
         let ui_s = ui.clone();
         Rc::new(move || {
-            let (roots, jobs): (Vec<VideoRoot>, Vec<(bool, String)>) = {
+            let (roots, jobs): (Vec<VideoRoot>, Vec<(bool, String, Option<u32>, PathBuf)>) = {
                 let st = st_s.borrow();
                 let mut seen = HashSet::new();
                 let mut out = Vec::new();
                 for item in &st.all_items {
                     let is_mv = item.is_music_video();
                     if item.kind != VideoKind::Video && seen.insert((is_mv, item.query_key.clone())) {
-                        out.push((is_mv, item.query_key.clone()));
+                        out.push((is_mv, item.query_key.clone(), item.hint_year, item.path.clone()));
                     }
                 }
                 (st.roots.clone(), out)
@@ -2038,8 +2066,15 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
             thread::Builder::new()
                 .name("neotv-video-meta".into())
                 .spawn(move || {
-                    for (is_mv, qk) in jobs {
-                        metadata::resolve_video_gallery(is_mv, &qk, &plain_roots, |_, _| {});
+                    for (is_mv, qk, hy, vp) in jobs {
+                        metadata::resolve_video_gallery(
+                            is_mv,
+                            &qk,
+                            hy,
+                            Some(&vp),
+                            &plain_roots,
+                            |_, _| {},
+                        );
                         thread::sleep(Duration::from_millis(500));
                     }
                     let _ = tx.send(scan_videos_multi(&roots));

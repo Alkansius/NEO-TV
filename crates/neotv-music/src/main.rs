@@ -23,15 +23,14 @@ use std::thread;
 use std::time::Duration;
 
 use gtk4::gdk::{Key, Texture};
-use gtk4::gdk_pixbuf::{InterpType, Pixbuf};
 use gtk4::gio::prelude::FileExt;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Button, CenterBox, EventControllerKey, FileDialog, Image, Label,
-    ListBox, ListBoxRow, Orientation, Overlay, Overflow, PolicyType, Popover, PropagationPhase,
-    Range, Revealer, RevealerTransitionType, Scale, ScrolledWindow, SelectionMode, Stack,
-    StackTransitionType, gio, pango,
+    Align, Button, CenterBox, ContentFit, EventControllerKey, FileDialog, Image, Label,
+    ListBox, ListBoxRow, Orientation, Overlay, Overflow, Picture, PolicyType, Popover,
+    PropagationPhase, Range, Revealer, RevealerTransitionType, Scale, ScrolledWindow, SelectionMode,
+    Stack, StackTransitionType, gio, pango,
 };
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
@@ -432,27 +431,17 @@ fn register_icon_paths() {
 }
 
 thread_local! {
-    static THUMB_CACHE: RefCell<HashMap<(PathBuf, i32), Texture>> = RefCell::new(HashMap::new());
+    static THUMB_CACHE: RefCell<HashMap<(PathBuf, Option<std::time::SystemTime>, u64), Texture>> =
+        RefCell::new(HashMap::new());
 }
 
-fn load_square_texture(path: &Path, size: i32) -> Option<Texture> {
-    let key = (path.to_path_buf(), size);
+fn load_square_texture(path: &Path, _size: i32) -> Option<Texture> {
+    let meta = std::fs::metadata(path).ok()?;
+    let key = (path.to_path_buf(), meta.modified().ok(), meta.len());
     if let Some(tex) = THUMB_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return Some(tex);
     }
-    let pb = Pixbuf::from_file(path).ok()?;
-    let w = pb.width();
-    let h = pb.height();
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    let side = w.min(h);
-    let ox = (w - side) / 2;
-    let oy = (h - side) / 2;
-    let cropped = pb.new_subpixbuf(ox, oy, side, side);
-    let scaled = cropped.scale_simple(size, size, InterpType::Bilinear)?;
-    #[allow(deprecated)]
-    let tex = Texture::for_pixbuf(&scaled);
+    let tex = Texture::from_filename(path).ok()?;
     THUMB_CACHE.with(|c| {
         c.borrow_mut().insert(key, tex.clone());
     });
@@ -476,14 +465,15 @@ fn make_cover_widget(path: Option<&Path>, size: i32, circular: bool) -> gtk4::Bo
     if let Some(p) = path
         && let Some(tex) = load_square_texture(p, size)
     {
-        let img = Image::from_paintable(Some(&tex));
-        img.set_pixel_size(size);
-        img.set_size_request(size, size);
-        img.set_halign(Align::Center);
-        img.set_valign(Align::Center);
-        img.set_hexpand(false);
-        img.set_vexpand(false);
-        frame.append(&img);
+        let pic = Picture::for_paintable(&tex);
+        pic.set_content_fit(ContentFit::Cover);
+        pic.set_can_shrink(true);
+        pic.set_size_request(size, size);
+        pic.set_hexpand(true);
+        pic.set_vexpand(true);
+        pic.set_halign(Align::Fill);
+        pic.set_valign(Align::Fill);
+        frame.append(&pic);
     } else {
         let icon = Image::from_icon_name(if circular {
             "avatar-default-symbolic"

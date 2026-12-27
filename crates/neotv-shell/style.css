@@ -307,7 +307,7 @@ window.neotv-volume-osd-window {
 
 .neotv-vol-osd-outer {
     background-color: transparent;
-    padding: 20px 28px 28px 28px;
+    padding: 4px 20px 18px 20px;
 }
 
 .neotv-vol-pill {

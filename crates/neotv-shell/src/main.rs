@@ -18,7 +18,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1481,6 +1482,78 @@ fn create_monitor_window(
     (win, picture, ui)
 }
 
+fn apply_startup_display_scale() {
+    let cfg_home = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+        });
+    let displays_cfg = cfg_home.join("eon-de").join("displays.sh");
+    if displays_cfg.is_file() {
+        let _ = Command::new("sh")
+            .arg(&displays_cfg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return;
+    }
+
+    for attempt in 0..2 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_secs(2));
+        }
+        let Ok(out) = Command::new("wlr-randr")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut cur_out: Option<String> = None;
+        let mut enabled_outputs = Vec::new();
+        for line in txt.lines() {
+            if !line.starts_with(char::is_whitespace) && !line.trim().is_empty() {
+                cur_out = line.split_whitespace().next().map(ToString::to_string);
+            } else if line.trim_start().starts_with("Enabled:")
+                && line.contains("yes")
+                && let Some(name) = cur_out.take()
+            {
+                enabled_outputs.push(name);
+            }
+        }
+        if !enabled_outputs.is_empty() {
+            for name in enabled_outputs {
+                let _ = Command::new("wlr-randr")
+                    .args(["--output", &name, "--scale", "1.25"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            return;
+        }
+    }
+}
+
+fn find_app_spec(kind: AppKind) -> Option<&'static AppSpec> {
+    DOCK_APPS.iter().find(|s| s.kind == kind)
+}
+
+fn encode_osd_vol(pct: u8, muted: bool) -> u16 {
+    (u16::from(muted) << 8) | u16::from(pct.min(100))
+}
+
 fn build_ui(app: &adw::Application) {
     if !app.windows().is_empty() {
         return;
@@ -1589,18 +1662,67 @@ fn build_ui(app: &adw::Application) {
         sync_labwc_accent(palette);
     });
 
-    let volume_osd = volume_osd::VolumeOsd::new(app, monitors.first());
+    let _ = thread::Builder::new()
+        .name("neotv-display-scale".into())
+        .spawn(apply_startup_display_scale);
+
+    let volume_osd = volume_osd::VolumeOsd::new(app);
+    let last_osd_state = Arc::new(AtomicU16::new(u16::MAX));
     let vol_ipc = volume_osd.clone();
+    let last_ipc = Arc::clone(&last_osd_state);
     neotv_core::ipc::listen(neotv_core::ipc::SOCK_SHELL, move |msg| {
         if let Some(rest) = msg.strip_prefix("osd:volume:") {
             let mut parts = rest.split(':');
             if let Some(pct_s) = parts.next()
                 && let Ok(pct) = pct_s.parse::<u8>()
             {
+                let pct = pct.min(100);
                 let muted = parts.next().is_some_and(|v| v == "1" || v == "true");
-                vol_ipc.show(pct.min(100), muted);
+                last_ipc.store(encode_osd_vol(pct, muted), Ordering::Relaxed);
+                vol_ipc.show(pct, muted);
             }
         }
+    });
+
+    // Universal volume watcher so hardware remote / PipeWire changes always show the OSD pill.
+    let (vol_tx, vol_rx) = mpsc::channel::<(u8, bool)>();
+    let last_watch = Arc::clone(&last_osd_state);
+    let _ = thread::Builder::new()
+        .name("neotv-vol-watch".into())
+        .spawn(move || {
+            let mut last = telemetry::read_system_volume().map(|(v, m)| {
+                ((v * 100.0).round().clamp(0.0, 100.0) as u8, m)
+            });
+            loop {
+                thread::sleep(Duration::from_millis(200));
+                if let Some((vol, muted)) = telemetry::read_system_volume() {
+                    let pct = (vol * 100.0).round().clamp(0.0, 100.0) as u8;
+                    if last.is_none() {
+                        last = Some((pct, muted));
+                        continue;
+                    }
+                    if last != Some((pct, muted)) {
+                        last = Some((pct, muted));
+                        let code = encode_osd_vol(pct, muted);
+                        if last_watch.swap(code, Ordering::Relaxed) != code
+                            && vol_tx.send((pct, muted)).is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    let vol_watch = volume_osd.clone();
+    glib::timeout_add_local(Duration::from_millis(80), move || {
+        let mut latest = None;
+        while let Ok(evt) = vol_rx.try_recv() {
+            latest = Some(evt);
+        }
+        if let Some((pct, muted)) = latest {
+            vol_watch.show(pct, muted);
+        }
+        glib::ControlFlow::Continue
     });
 
     // Background telemetry polling every 2 seconds (clock, date, Wi-Fi, Bluetooth).
@@ -1647,9 +1769,12 @@ fn build_ui(app: &adw::Application) {
             glib::ControlFlow::Continue
         });
 
-        // Update running dots & dynamically claim/yield exclusive remote focus on the desktop dock.
+        // Update running dots, claim/yield exclusive remote focus, and mutually unload minimized players.
         if let Some(rx) = toplevel_rx {
             let ui_t = ui.clone();
+            let tracker_unload = tracker.clone();
+            let last_close_music: Cell<Option<Instant>> = Cell::new(None);
+            let last_close_video: Cell<Option<Instant>> = Cell::new(None);
             glib::timeout_add_local(Duration::from_millis(50), move || {
                 let mut latest = None;
                 while let Ok(snap) = rx.try_recv() {
@@ -1658,6 +1783,50 @@ fn build_ui(app: &adw::Application) {
                 if let Some(snap) = latest {
                     update_running_dots(&ui_t.slots, &snap.windows);
                     *ui_t.latest_wins.borrow_mut() = snap.windows;
+                }
+                if let Some(ref client) = tracker_unload
+                    && let (Some(music_spec), Some(video_spec)) =
+                        (find_app_spec(AppKind::Music), find_app_spec(AppKind::Video))
+                {
+                    let wins = ui_t.latest_wins.borrow();
+                    let music_win = wins
+                        .iter()
+                        .find(|w| matches_app_id(&w.app_id, music_spec.app_id_matches));
+                    let video_win = wins
+                        .iter()
+                        .find(|w| matches_app_id(&w.app_id, video_spec.app_id_matches));
+                    let now = Instant::now();
+                    if let (Some(mw), Some(vw)) = (music_win, video_win) {
+                        let active_np = neotv_core::now_playing::read_active();
+                        let video_playing = active_np
+                            .as_ref()
+                            .is_some_and(|np| np.kind == "video" && np.playing);
+                        let music_playing = active_np
+                            .as_ref()
+                            .is_some_and(|np| np.kind == "music" && np.playing);
+
+                        // Close minimized & non-playing Music when Video starts playing.
+                        if mw.minimized && !music_playing && video_playing {
+                            let ready = last_close_music
+                                .get()
+                                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2));
+                            if ready {
+                                last_close_music.set(Some(now));
+                                client.send(ToplevelCmd::Close(mw.id));
+                            }
+                        }
+
+                        // Close minimized Video when Music is opened/active.
+                        if vw.minimized && !mw.minimized {
+                            let ready = last_close_video
+                                .get()
+                                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2));
+                            if ready {
+                                last_close_video.set(Some(now));
+                                client.send(ToplevelCmd::Close(vw.id));
+                            }
+                        }
+                    }
                 }
                 let has_visible = ui_t.latest_wins.borrow().iter().any(|w| !w.minimized);
                 if has_visible {

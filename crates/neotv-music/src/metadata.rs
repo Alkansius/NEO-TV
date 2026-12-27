@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 const USER_AGENT: &str = "NeoTV-Music/0.1 (https://github.com/alkansius/NeoTV)";
 const MISS_TTL_SECS: u64 = 12 * 3600;
 const MAX_GALLERY_PHOTOS: usize = 20;
-const FETCH_MARKER: &str = ".fetched-v2";
+const FETCH_MARKER: &str = ".fetched-v3";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -409,6 +409,25 @@ fn is_good_photo_url(url: &str) -> bool {
         "autograph",
         "logo",
         "wordmark",
+        "football",
+        "soccer",
+        "fifa",
+        "uefa",
+        "stadium",
+        "jersey",
+        "nwfb",
+        "kmb_",
+        "mtr_",
+        "bus_",
+        "tram_",
+        "train_",
+        "locomotive",
+        "aircraft",
+        "boeing",
+        "airbus",
+        "coat_of_arms",
+        "diagram",
+        "chart",
     ] {
         if lower.contains(bad) {
             return false;
@@ -486,11 +505,53 @@ fn fetch_from_theaudiodb(artist: &str, saw_online: &mut bool) -> Vec<String> {
     urls
 }
 
+fn is_music_wikipedia_summary(json: &Value) -> bool {
+    let desc = json
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let extract = json
+        .get("extract")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let first_sentence = extract.split('.').next().unwrap_or("");
+    let combined = format!("{desc} {first_sentence}");
+
+    const MUSIC_TERMS: &[&str] = &[
+        "band", "music", "musician", "singer", "songwriter", "rapper", "composer",
+        "vocalist", "guitarist", "drummer", "pianist", "producer", "dj", "orchestra",
+        "ensemble", "duo", "duet", "trio", "quartet", "rock", "metal", "hip hop",
+        "hip-hop", "electronic", "jazz", "punk", "opera", "soundtrack", "recording artist",
+        "record producer", "synth", "pop star", "pop group",
+        "гурт", "музик", "співа", "вокаліст", "композитор", "репер", "виконав",
+        "оркестр", "ансамбл", "дует", "рок", "метал", "діджей",
+    ];
+    const BAD_TERMS: &[&str] = &[
+        "football", "footballer", "soccer", "midfielder", "striker", "goalkeeper",
+        "defender", "winger", "athlete", "basketball", "tennis", "boxer", "swimmer",
+        "cyclist", "hockey", "cricket", "baseball", "rugby", "politician", "bus route",
+        "railway", "train station", "video game",
+        "футбол", "футболіст", "спортсмен", "баскетбол", "хокей", "теніс", "політик",
+    ];
+
+    let has_music = MUSIC_TERMS.iter().any(|t| combined.contains(t));
+    let has_bad = BAD_TERMS.iter().any(|t| desc.contains(t));
+    if has_bad && !MUSIC_TERMS.iter().any(|t| desc.contains(t)) {
+        return false;
+    }
+    has_music
+}
+
 fn fetch_wikipedia_for_title(lang: &str, raw_title: &str, saw_online: &mut bool) -> Option<Vec<String>> {
     let title = percent_encode(&raw_title.replace(' ', "_"));
     let summary_url = format!("https://{lang}.wikipedia.org/api/rest_v1/page/summary/{title}");
     let json = curl_json(&summary_url, saw_online)?;
     if json.get("type").and_then(Value::as_str) == Some("disambiguation") {
+        return None;
+    }
+    if !is_music_wikipedia_summary(&json) {
         return None;
     }
 
@@ -538,17 +599,18 @@ fn fetch_wikipedia_for_title(lang: &str, raw_title: &str, saw_online: &mut bool)
 fn fetch_from_wikipedia(artist: &str, saw_online: &mut bool) -> Vec<String> {
     let mut urls = Vec::new();
     let en_candidates = [
-        artist.to_string(),
         format!("{artist} (band)"),
         format!("{artist} (musician)"),
         format!("{artist} (singer)"),
         format!("{artist} (rapper)"),
+        format!("{artist} (composer)"),
+        artist.to_string(),
     ];
     let uk_candidates = [
-        artist.to_string(),
         format!("{artist} (гурт)"),
         format!("{artist} (співак)"),
         format!("{artist} (співачка)"),
+        artist.to_string(),
     ];
 
     for (lang, cands) in [("en", en_candidates.as_slice()), ("uk", uk_candidates.as_slice())] {
@@ -608,9 +670,10 @@ fn extract_wikimedia_pages(json: &Value, urls: &mut Vec<String>) {
 fn fetch_from_wikimedia_category(artist: &str, saw_online: &mut bool) -> Vec<String> {
     let mut urls = Vec::new();
     for cat in [
-        artist.to_string(),
         format!("{artist} (band)"),
         format!("{artist} (musical group)"),
+        format!("{artist} (musician)"),
+        format!("{artist} (singer)"),
     ] {
         let enc = percent_encode(&cat.replace(' ', "_"));
         let url = format!(
@@ -656,16 +719,8 @@ fn fetch_from_wikimedia_commons(
     let mut urls = fetch_from_wikimedia_category(artist, saw_online);
     if urls.len() < 14 {
         urls.extend(fetch_from_wikimedia_commons_query(
-            &format!("\"{artist}\""),
-            30,
-            saw_online,
-            wikimedia_errored,
-        ));
-    }
-    if urls.len() < 14 {
-        urls.extend(fetch_from_wikimedia_commons_query(
-            &format!("\"{artist}\" concert OR live OR stage"),
-            18,
+            &format!("\"{artist}\" concert OR live OR band OR musician OR singer OR stage"),
+            28,
             saw_online,
             wikimedia_errored,
         ));
@@ -795,15 +850,33 @@ pub fn resolve_artist_gallery<F>(
         let gallery_dir = artist_cache_dir(&artist);
         let _ = fs::create_dir_all(&gallery_dir);
 
-        // First emit already-cached unique photos from writable HDD mirror or local cache (100% offline!).
+        let done_marker = gallery_dir.join(FETCH_MARKER);
+        let marker_exists = done_marker.is_file();
+
+        // First emit already-cached unique photos from writable HDD mirror or local cache.
+        // Without `.fetched-v3`, skip legacy slots so non-music (e.g. footballer/bus) images get replaced.
         let mut emitted = HashSet::new();
         let mut used_slots = [false; MAX_GALLERY_PHOTOS];
         let mut cached_unique = 0usize;
-        for root in roots {
-            let mirror = root.join(".neotv-meta").join("music").join(&rel_dir);
+        if marker_exists {
+            for root in roots {
+                let mirror = root.join(".neotv-meta").join("music").join(&rel_dir);
+                for (i, slot_used) in used_slots.iter_mut().enumerate() {
+                    let fname = format!("{i:02}.img");
+                    let p = mirror.join(&fname);
+                    if p.is_file() && emitted.insert(fname) {
+                        *slot_used = true;
+                        if hash_file_bytes(&p).is_some_and(|h| seen_hashes.insert(h)) {
+                            on_photo(p, true);
+                            cached_unique += 1;
+                            emitted_total += 1;
+                        }
+                    }
+                }
+            }
             for (i, slot_used) in used_slots.iter_mut().enumerate() {
                 let fname = format!("{i:02}.img");
-                let p = mirror.join(&fname);
+                let p = gallery_dir.join(&fname);
                 if p.is_file() && emitted.insert(fname) {
                     *slot_used = true;
                     if hash_file_bytes(&p).is_some_and(|h| seen_hashes.insert(h)) {
@@ -814,24 +887,11 @@ pub fn resolve_artist_gallery<F>(
                 }
             }
         }
-        for (i, slot_used) in used_slots.iter_mut().enumerate() {
-            let fname = format!("{i:02}.img");
-            let p = gallery_dir.join(&fname);
-            if p.is_file() && emitted.insert(fname) {
-                *slot_used = true;
-                if hash_file_bytes(&p).is_some_and(|h| seen_hashes.insert(h)) {
-                    on_photo(p, true);
-                    cached_unique += 1;
-                    emitted_total += 1;
-                }
-            }
-        }
 
         if cached_unique >= 14 {
             return;
         }
 
-        let done_marker = gallery_dir.join(FETCH_MARKER);
         let recently_fetched = fs::metadata(&done_marker)
             .and_then(|m| m.modified())
             .ok()
@@ -856,19 +916,28 @@ pub fn resolve_artist_gallery<F>(
             if let Some(u) = fetch_lastfm_artist_image(&artist, &cfg.lastfm_api_key, &mut saw_online) {
                 push_unique(u, &mut seen_urls, &mut candidates);
             }
+            if let Some(u) = fetch_from_deezer(&artist, &mut saw_online) {
+                push_unique(u, &mut seen_urls, &mut candidates);
+            }
             for u in fetch_from_wikipedia(&artist, &mut saw_online) {
                 push_unique(u, &mut seen_urls, &mut candidates);
             }
             for u in fetch_from_wikimedia_commons(&artist, &mut saw_online, &mut wikimedia_errored) {
                 push_unique(u, &mut seen_urls, &mut candidates);
             }
-            if let Some(u) = fetch_from_deezer(&artist, &mut saw_online) {
-                push_unique(u, &mut seen_urls, &mut candidates);
-            }
             if candidates.len() < 14
                 && let Some(u) = fetch_from_musicbrainz_wikidata(&artist, &mut saw_online)
             {
                 push_unique(u, &mut seen_urls, &mut candidates);
+            }
+
+            if !marker_exists && !candidates.is_empty() {
+                for i in 0..MAX_GALLERY_PHOTOS {
+                    let old = gallery_dir.join(format!("{i:02}.img"));
+                    if old.is_file() {
+                        let _ = fs::remove_file(old);
+                    }
+                }
             }
 
             let mut next_slot = 0usize;

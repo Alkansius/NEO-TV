@@ -7,7 +7,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gtk4::cairo;
-use gtk4::gdk::Monitor;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{Align, DrawingArea, Image, Label, Orientation, Revealer, RevealerTransitionType, Window};
@@ -73,11 +72,13 @@ fn volume_icon_name(pct: u8, muted: bool) -> &'static str {
 }
 
 impl VolumeOsd {
-    pub fn new(app: &adw::Application, monitor: Option<&Monitor>) -> Self {
+    pub fn new(app: &adw::Application) -> Self {
         let window = Window::builder()
             .application(app)
             .title("NeoTV Volume OSD")
             .decorated(false)
+            .default_width(440)
+            .default_height(88)
             .visible(false)
             .build();
         window.add_css_class("neotv-volume-osd-window");
@@ -86,11 +87,8 @@ impl VolumeOsd {
             window.init_layer_shell();
             window.set_namespace(Some("neotv-volume-osd"));
             window.set_layer(Layer::Overlay);
-            if let Some(mon) = monitor {
-                window.set_monitor(Some(mon));
-            }
             window.set_anchor(Edge::Top, true);
-            window.set_margin(Edge::Top, 0);
+            window.set_margin(Edge::Top, 16);
             window.set_exclusive_zone(0);
             window.set_keyboard_mode(KeyboardMode::None);
         }
@@ -185,6 +183,7 @@ impl VolumeOsd {
 
         let outer = gtk4::Box::new(Orientation::Vertical, 0);
         outer.add_css_class("neotv-vol-osd-outer");
+        outer.set_size_request(440, 88);
         outer.set_halign(Align::Center);
         outer.set_valign(Align::Start);
         outer.set_can_target(false);
@@ -295,18 +294,10 @@ impl VolumeOsd {
 
             let rev = self.revealer.clone();
             let anim_gen_c = Rc::clone(&self.anim_gen);
-            let ticks = Cell::new(0u8);
-            self.window.add_tick_callback(move |_, _| {
-                if anim_gen_c.get() != anim_ticket {
-                    return glib::ControlFlow::Break;
-                }
-                let n = ticks.get().saturating_add(1);
-                ticks.set(n);
-                if n >= 2 {
+            glib::timeout_add_local_once(Duration::from_millis(16), move || {
+                if anim_gen_c.get() == anim_ticket {
                     rev.set_reveal_child(true);
-                    return glib::ControlFlow::Break;
                 }
-                glib::ControlFlow::Continue
             });
         } else {
             self.revealer.set_reveal_child(true);

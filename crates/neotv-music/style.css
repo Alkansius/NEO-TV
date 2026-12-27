@@ -138,18 +138,30 @@ row.neotv-list-row {
     padding: 0;
     margin: 5px 0;
     border-radius: 10px;
-    border: 2px solid transparent;
-    transition: background-color 140ms ease, border-color 140ms ease;
+    border: none;
+    box-shadow: none;
+    outline: none;
 }
 
-row.neotv-list-row.is-focused {
-    background-color: rgba(255, 255, 255, 0.08);
-    border-color: rgba(75, 195, 242, 0.65);
+row.neotv-list-row.is-focused,
+row.neotv-list-row:hover {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
 }
 
-row.neotv-list-row.is-focused .neotv-row-title {
+row.neotv-list-row.is-focused .neotv-row-title,
+row.neotv-list-row:hover .neotv-row-title {
     color: #56d7f7;
-    text-shadow: 0 0 18px rgba(75, 195, 242, 0.55);
+    text-shadow: 0 0 22px rgba(75, 195, 242, 0.65), 0 1px 6px rgba(0, 0, 0, 0.72);
+    transform: translateX(6px);
+}
+
+row.neotv-list-row.is-focused .neotv-row-sub,
+row.neotv-list-row:hover .neotv-row-sub {
+    color: rgba(226, 232, 240, 0.95);
+    transform: translateX(6px);
 }
 
 .neotv-lib-row-inner {
@@ -180,14 +192,15 @@ row.neotv-list-row.is-focused .neotv-row-title {
 .neotv-row-title {
     font-size: 25px;
     font-weight: 400;
-    color: rgba(248, 250, 252, 0.94);
+    color: rgba(248, 250, 252, 0.86);
     text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65);
-    transition: color 140ms ease, text-shadow 140ms ease;
+    transition: color 180ms ease, text-shadow 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .neotv-row-sub {
     font-size: 15px;
     color: rgba(203, 213, 225, 0.78);
+    transition: color 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .neotv-empty-label {

@@ -461,7 +461,7 @@ fn read_pactl_volume() -> Option<(f64, bool)> {
     Some(((pct / 100.0).clamp(0.0, 1.0), muted))
 }
 
-fn read_system_volume() -> Option<(f64, bool)> {
+pub fn read_system_volume() -> Option<(f64, bool)> {
     read_wpctl_volume().or_else(read_pactl_volume)
 }
 
