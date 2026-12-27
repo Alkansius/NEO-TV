@@ -87,6 +87,10 @@ impl MpvEngine {
     pub fn stop(&self) {
         let _ = self.cmd_tx.send(MpvCmd::Stop);
     }
+
+    pub fn quit(&self) {
+        let _ = self.cmd_tx.send(MpvCmd::Quit);
+    }
 }
 
 impl Drop for MpvEngine {

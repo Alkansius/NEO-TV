@@ -19,14 +19,14 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::gdk::{Key, Monitor};
 use gtk4::gio::prelude::{ListModelExt, SettingsExt};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Button, CenterBox, ContentFit, EventControllerKey, EventControllerMotion, GestureClick,
+    Align, Button, CenterBox, ContentFit, EventControllerKey, GestureClick,
     Image, Label, Orientation, Overlay, Picture, Window, gio,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -223,6 +223,9 @@ struct StatusOverlay {
 
 #[derive(Clone)]
 struct LauncherUi {
+    shell_win: Window,
+    desktop_focused: Rc<Cell<bool>>,
+    launch_grace_until: Rc<Cell<Option<Instant>>>,
     slots: Rc<Vec<DockSlot>>,
     focused_idx: Rc<Cell<usize>>,
     power_menu: PowerMenuBox,
@@ -234,6 +237,29 @@ struct LauncherUi {
     tracker: Option<ToplevelClient>,
     latest_wins: Rc<RefCell<Vec<ToplevelInfo>>>,
     lang: Lang,
+}
+
+fn sync_desktop_remote_focus(ui: &LauncherUi, has_visible_app: bool) {
+    let want_desktop = !has_visible_app;
+    if ui.desktop_focused.get() == want_desktop {
+        return;
+    }
+    ui.desktop_focused.set(want_desktop);
+    if gtk4_layer_shell::is_supported() {
+        if has_visible_app {
+            ui.shell_win.set_layer(Layer::Background);
+            ui.shell_win.set_keyboard_mode(KeyboardMode::None);
+        } else {
+            ui.shell_win.set_layer(Layer::Top);
+            ui.shell_win.set_keyboard_mode(KeyboardMode::Exclusive);
+        }
+    }
+}
+
+fn yield_focus_to_app(ui: &LauncherUi) {
+    ui.launch_grace_until
+        .set(Some(Instant::now() + Duration::from_millis(1500)));
+    sync_desktop_remote_focus(ui, true);
 }
 
 fn home_dir() -> PathBuf {
@@ -445,10 +471,18 @@ fn matches_app_id(win_app_id: &str, patterns: &[&str]) -> bool {
 }
 
 fn launch_or_activate(
+    ui: &LauncherUi,
     spec: &AppSpec,
     tracker: Option<&ToplevelClient>,
     wins: &[ToplevelInfo],
 ) {
+    yield_focus_to_app(ui);
+    match spec.kind {
+        AppKind::Music => write_app_cmd("music-cmd", "show"),
+        AppKind::Video => write_app_cmd("video-cmd", "show"),
+        _ => {}
+    }
+
     if let Some(client) = tracker
         && let Some(existing) = wins
             .iter()
@@ -698,6 +732,11 @@ fn spawn_cmd(bin: &str, args: &[&str]) {
 }
 
 fn close_app(spec: AppSpec, tracker: Option<&ToplevelClient>, wins: &[ToplevelInfo]) {
+    match spec.kind {
+        AppKind::Music => write_app_cmd("music-cmd", "quit"),
+        AppKind::Video => write_app_cmd("video-cmd", "quit"),
+        _ => {}
+    }
     if let Some(client) = tracker {
         for w in wins {
             if matches_app_id(&w.app_id, spec.app_id_matches) {
@@ -765,50 +804,61 @@ fn open_settings_panel(panel: &str) {
 
 fn build_context_actions(
     kind: &SlotKind,
-    lang: Lang,
-    tracker: Option<ToplevelClient>,
-    latest_wins: Rc<RefCell<Vec<ToplevelInfo>>>,
+    ui: &LauncherUi,
 ) -> Option<Vec<ContextMenuAction>> {
+    let lang = ui.lang;
+    let tracker = ui.tracker.clone();
+    let latest_wins = ui.latest_wins.clone();
     match kind {
         SlotKind::Power => None,
-        SlotKind::Home => Some(vec![
-            ContextMenuAction {
-                label_markup: pick(
-                    lang,
-                    "Next wallpaper",
-                    "Наступні шпалери",
-                    "Następna tapeta",
-                    "Nächstes Hintergrundbild",
-                    "Fond d'écran suivant",
-                )
-                .to_string(),
-                action: Box::new(wallpaper_rotator::trigger_next_wallpaper),
-            },
-            ContextMenuAction {
-                label_markup: pick(
-                    lang,
-                    "Customisation",
-                    "Персоналізація",
-                    "Personalizacja",
-                    "Personalisierung",
-                    "Personnalisation",
-                )
-                .to_string(),
-                action: Box::new(|| open_settings_panel("personalization")),
-            },
-            ContextMenuAction {
-                label_markup: pick(
-                    lang,
-                    "Display settings",
-                    "Налаштування дисплея",
-                    "Ustawienia ekranu",
-                    "Anzeigeeinstellungen",
-                    "Paramètres d'affichage",
-                )
-                .to_string(),
-                action: Box::new(|| open_settings_panel("displays")),
-            },
-        ]),
+        SlotKind::Home => {
+            let ui_cust = ui.clone();
+            let ui_disp = ui.clone();
+            Some(vec![
+                ContextMenuAction {
+                    label_markup: pick(
+                        lang,
+                        "Next wallpaper",
+                        "Наступні шпалери",
+                        "Następna tapeta",
+                        "Nächstes Hintergrundbild",
+                        "Fond d'écran suivant",
+                    )
+                    .to_string(),
+                    action: Box::new(wallpaper_rotator::trigger_next_wallpaper),
+                },
+                ContextMenuAction {
+                    label_markup: pick(
+                        lang,
+                        "Customisation",
+                        "Персоналізація",
+                        "Personalizacja",
+                        "Personalisierung",
+                        "Personnalisation",
+                    )
+                    .to_string(),
+                    action: Box::new(move || {
+                        yield_focus_to_app(&ui_cust);
+                        open_settings_panel("personalization");
+                    }),
+                },
+                ContextMenuAction {
+                    label_markup: pick(
+                        lang,
+                        "Display settings",
+                        "Налаштування дисплея",
+                        "Ustawienia ekranu",
+                        "Anzeigeeinstellungen",
+                        "Paramètres d'affichage",
+                    )
+                    .to_string(),
+                    action: Box::new(move || {
+                        yield_focus_to_app(&ui_disp);
+                        open_settings_panel("displays");
+                    }),
+                },
+            ])
+        }
         SlotKind::App(spec) => {
             let spec_c = *spec;
             let tr_close = tracker.clone();
@@ -834,8 +884,10 @@ fn build_context_actions(
                 AppKind::Video => {
                     let tr_1 = tracker.clone();
                     let w_1 = latest_wins.clone();
+                    let ui_1 = ui.clone();
                     let tr_2 = tracker;
                     let w_2 = latest_wins;
+                    let ui_2 = ui.clone();
                     Some(vec![
                         ContextMenuAction {
                             label_markup: pick(
@@ -849,7 +901,7 @@ fn build_context_actions(
                             .to_string(),
                             action: Box::new(move || {
                                 write_app_cmd("video-cmd", "player");
-                                launch_or_activate(&spec_c, tr_1.as_ref(), &w_1.borrow());
+                                launch_or_activate(&ui_1, &spec_c, tr_1.as_ref(), &w_1.borrow());
                             }),
                         },
                         ContextMenuAction {
@@ -864,7 +916,7 @@ fn build_context_actions(
                             .to_string(),
                             action: Box::new(move || {
                                 write_app_cmd("video-cmd", "rescan");
-                                launch_or_activate(&spec_c, tr_2.as_ref(), &w_2.borrow());
+                                launch_or_activate(&ui_2, &spec_c, tr_2.as_ref(), &w_2.borrow());
                             }),
                         },
                         close_item,
@@ -873,8 +925,10 @@ fn build_context_actions(
                 AppKind::Music => {
                     let tr_1 = tracker.clone();
                     let w_1 = latest_wins.clone();
+                    let ui_1 = ui.clone();
                     let tr_2 = tracker;
                     let w_2 = latest_wins;
+                    let ui_2 = ui.clone();
                     Some(vec![
                         ContextMenuAction {
                             label_markup: pick(
@@ -888,7 +942,7 @@ fn build_context_actions(
                             .to_string(),
                             action: Box::new(move || {
                                 write_app_cmd("music-cmd", "now-playing");
-                                launch_or_activate(&spec_c, tr_1.as_ref(), &w_1.borrow());
+                                launch_or_activate(&ui_1, &spec_c, tr_1.as_ref(), &w_1.borrow());
                             }),
                         },
                         ContextMenuAction {
@@ -903,7 +957,7 @@ fn build_context_actions(
                             .to_string(),
                             action: Box::new(move || {
                                 write_app_cmd("music-cmd", "rescan");
-                                launch_or_activate(&spec_c, tr_2.as_ref(), &w_2.borrow());
+                                launch_or_activate(&ui_2, &spec_c, tr_2.as_ref(), &w_2.borrow());
                             }),
                         },
                         close_item,
@@ -912,6 +966,8 @@ fn build_context_actions(
                 AppKind::Photos => {
                     let tr_1 = tracker;
                     let w_1 = latest_wins;
+                    let ui_1 = ui.clone();
+                    let ui_2 = ui.clone();
                     Some(vec![
                         ContextMenuAction {
                             label_markup: pick(
@@ -924,7 +980,7 @@ fn build_context_actions(
                             )
                             .to_string(),
                             action: Box::new(move || {
-                                launch_or_activate(&spec_c, tr_1.as_ref(), &w_1.borrow());
+                                launch_or_activate(&ui_1, &spec_c, tr_1.as_ref(), &w_1.borrow());
                             }),
                         },
                         ContextMenuAction {
@@ -937,7 +993,8 @@ fn build_context_actions(
                                 "Dossier Images",
                             )
                             .to_string(),
-                            action: Box::new(|| {
+                            action: Box::new(move || {
+                                yield_focus_to_app(&ui_2);
                                 let dir = find_media_root(Some("Pictures"));
                                 spawn_cmd("nautilus", &[&dir]);
                             }),
@@ -945,63 +1002,81 @@ fn build_context_actions(
                         close_item,
                     ])
                 }
-                AppKind::Browser => Some(vec![
-                    ContextMenuAction {
-                        label_markup: pick(
-                            lang,
-                            "New Window",
-                            "Нове вікно",
-                            "Nowe okno",
-                            "Neues Fenster",
-                            "Nouvelle fenêtre",
-                        )
-                        .to_string(),
-                        action: Box::new(|| spawn_cmd("epiphany", &["--new-window"])),
-                    },
-                    ContextMenuAction {
-                        label_markup: pick(
-                            lang,
-                            "Incognito Window",
-                            "Приватне вікно",
-                            "Okno prywatne",
-                            "Privates Fenster",
-                            "Navigation privée",
-                        )
-                        .to_string(),
-                        action: Box::new(|| spawn_cmd("epiphany", &["--incognito-mode"])),
-                    },
-                    close_item,
-                ]),
-                AppKind::Files => Some(vec![
-                    ContextMenuAction {
-                        label_markup: pick(
-                            lang,
-                            "Media folder",
-                            "Папка Media",
-                            "Folder Media",
-                            "Media-Ordner",
-                            "Dossier Media",
-                        )
-                        .to_string(),
-                        action: Box::new(|| {
-                            let dir = find_media_root(None);
-                            spawn_cmd("nautilus", &[&dir]);
-                        }),
-                    },
-                    ContextMenuAction {
-                        label_markup: pick(
-                            lang,
-                            "Disks",
-                            "Диски",
-                            "Dyski",
-                            "Laufwerke",
-                            "Disques",
-                        )
-                        .to_string(),
-                        action: Box::new(|| spawn_cmd("gnome-disks", &[])),
-                    },
-                    close_item,
-                ]),
+                AppKind::Browser => {
+                    let ui_1 = ui.clone();
+                    let ui_2 = ui.clone();
+                    Some(vec![
+                        ContextMenuAction {
+                            label_markup: pick(
+                                lang,
+                                "New Window",
+                                "Нове вікно",
+                                "Nowe okno",
+                                "Neues Fenster",
+                                "Nouvelle fenêtre",
+                            )
+                            .to_string(),
+                            action: Box::new(move || {
+                                yield_focus_to_app(&ui_1);
+                                spawn_cmd("epiphany", &["--new-window"]);
+                            }),
+                        },
+                        ContextMenuAction {
+                            label_markup: pick(
+                                lang,
+                                "Incognito Window",
+                                "Приватне вікно",
+                                "Okno prywatne",
+                                "Privates Fenster",
+                                "Navigation privée",
+                            )
+                            .to_string(),
+                            action: Box::new(move || {
+                                yield_focus_to_app(&ui_2);
+                                spawn_cmd("epiphany", &["--incognito-mode"]);
+                            }),
+                        },
+                        close_item,
+                    ])
+                }
+                AppKind::Files => {
+                    let ui_1 = ui.clone();
+                    let ui_2 = ui.clone();
+                    Some(vec![
+                        ContextMenuAction {
+                            label_markup: pick(
+                                lang,
+                                "Media folder",
+                                "Папка Media",
+                                "Folder Media",
+                                "Media-Ordner",
+                                "Dossier Media",
+                            )
+                            .to_string(),
+                            action: Box::new(move || {
+                                yield_focus_to_app(&ui_1);
+                                let dir = find_media_root(None);
+                                spawn_cmd("nautilus", &[&dir]);
+                            }),
+                        },
+                        ContextMenuAction {
+                            label_markup: pick(
+                                lang,
+                                "Disks",
+                                "Диски",
+                                "Dyski",
+                                "Laufwerke",
+                                "Disques",
+                            )
+                            .to_string(),
+                            action: Box::new(move || {
+                                yield_focus_to_app(&ui_2);
+                                spawn_cmd("gnome-disks", &[]);
+                            }),
+                        },
+                        close_item,
+                    ])
+                }
             }
         }
     }
@@ -1011,12 +1086,7 @@ fn open_slot_menu(ui: &LauncherUi, idx: usize) -> bool {
     let Some(slot) = ui.slots.get(idx) else {
         return false;
     };
-    let Some(items) = build_context_actions(
-        &slot.kind,
-        ui.lang,
-        ui.tracker.clone(),
-        ui.latest_wins.clone(),
-    ) else {
+    let Some(items) = build_context_actions(&slot.kind, ui) else {
         return false;
     };
     let top_y = slot
@@ -1044,7 +1114,11 @@ fn minimize_all_windows(tracker: Option<&ToplevelClient>, wins: &[ToplevelInfo])
     minimized_any
 }
 
-fn build_launcher_ui(mon_h: i32, tracker: Option<ToplevelClient>) -> (gtk4::Box, LauncherUi) {
+fn build_launcher_ui(
+    mon_h: i32,
+    tracker: Option<ToplevelClient>,
+    shell_win: &Window,
+) -> (gtk4::Box, LauncherUi) {
     let lang = current_lang();
     let dock_margin_v = ((mon_h as f64) * 0.11).round().clamp(56.0, 128.0) as i32;
 
@@ -1115,7 +1189,13 @@ fn build_launcher_ui(mon_h: i32, tracker: Option<ToplevelClient>) -> (gtk4::Box,
 
     apply_dock_focus(&slots, 0);
 
+    let desktop_focused = Rc::new(Cell::new(tracker.is_some()));
+    let launch_grace_until = Rc::new(Cell::new(None));
+
     let ui = LauncherUi {
+        shell_win: shell_win.clone(),
+        desktop_focused,
+        launch_grace_until,
         slots: slots.clone(),
         focused_idx: focused_idx.clone(),
         power_menu: power_menu.clone(),
@@ -1146,23 +1226,24 @@ fn build_launcher_ui(mon_h: i32, tracker: Option<ToplevelClient>) -> (gtk4::Box,
                 }
                 SlotKind::Home => {
                     ui_click.power_menu.close();
-                    if !minimize_all_windows(
+                    if minimize_all_windows(
                         ui_click.tracker.as_ref(),
                         &ui_click.latest_wins.borrow(),
                     ) {
-                        if ui_click.context_menu.is_revealed() {
-                            ui_click.context_menu.close();
-                        } else {
-                            open_slot_menu(&ui_click, idx);
-                        }
-                    } else {
+                        ui_click.launch_grace_until.set(None);
+                        sync_desktop_remote_focus(&ui_click, false);
                         ui_click.context_menu.close();
+                    } else if ui_click.context_menu.is_revealed() {
+                        ui_click.context_menu.close();
+                    } else {
+                        open_slot_menu(&ui_click, idx);
                     }
                 }
                 SlotKind::App(spec) => {
                     ui_click.power_menu.close();
                     ui_click.context_menu.close();
                     launch_or_activate(
+                        &ui_click,
                         spec,
                         ui_click.tracker.as_ref(),
                         &ui_click.latest_wins.borrow(),
@@ -1182,15 +1263,6 @@ fn build_launcher_ui(mon_h: i32, tracker: Option<ToplevelClient>) -> (gtk4::Box,
             open_slot_menu(&ui_rc, idx);
         });
         slot.btn.add_controller(rclick);
-
-        let motion = EventControllerMotion::new();
-        let focused_m = focused_idx.clone();
-        let slots_m = slots.clone();
-        motion.connect_enter(move |_, _, _| {
-            focused_m.set(idx);
-            apply_dock_focus(&slots_m, idx);
-        });
-        slot.btn.add_controller(motion);
     }
 
     (root, ui)
@@ -1210,7 +1282,7 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
                     ui_c.power_menu.move_focus(1);
                     return glib::Propagation::Stop;
                 }
-                Key::Return | Key::KP_Enter | Key::space => {
+                Key::Return | Key::KP_Enter | Key::Select | Key::space => {
                     ui_c.power_menu.activate_focused();
                     return glib::Propagation::Stop;
                 }
@@ -1232,7 +1304,7 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
                     ui_c.context_menu.move_focus(1);
                     return glib::Propagation::Stop;
                 }
-                Key::Return | Key::KP_Enter | Key::space => {
+                Key::Return | Key::KP_Enter | Key::Select | Key::space => {
                     ui_c.context_menu.activate_focused();
                     return glib::Propagation::Stop;
                 }
@@ -1270,21 +1342,25 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
                 }
                 glib::Propagation::Proceed
             }
-            Key::Return | Key::KP_Enter | Key::space => {
+            Key::Return | Key::KP_Enter | Key::Select | Key::space => {
                 let idx = ui_c.focused_idx.get();
                 if let Some(slot) = ui_c.slots.get(idx) {
                     match &slot.kind {
                         SlotKind::Power => ui_c.power_menu.open(),
                         SlotKind::Home => {
-                            if !minimize_all_windows(
+                            if minimize_all_windows(
                                 ui_c.tracker.as_ref(),
                                 &ui_c.latest_wins.borrow(),
                             ) {
+                                ui_c.launch_grace_until.set(None);
+                                sync_desktop_remote_focus(&ui_c, false);
+                            } else {
                                 open_slot_menu(&ui_c, idx);
                             }
                         }
                         SlotKind::App(spec) => {
                             launch_or_activate(
+                                &ui_c,
                                 spec,
                                 ui_c.tracker.as_ref(),
                                 &ui_c.latest_wins.borrow(),
@@ -1343,7 +1419,11 @@ fn create_monitor_window(
         } else {
             "neotv-wallpaper"
         }));
-        win.set_layer(Layer::Background);
+        win.set_layer(if interactive && tracker.is_some() {
+            Layer::Top
+        } else {
+            Layer::Background
+        });
         if let Some(mon) = monitor {
             win.set_monitor(Some(mon));
         }
@@ -1353,7 +1433,11 @@ fn create_monitor_window(
         win.set_anchor(Edge::Right, true);
         win.set_exclusive_zone(0);
         win.set_keyboard_mode(if interactive {
-            KeyboardMode::OnDemand
+            if tracker.is_some() {
+                KeyboardMode::Exclusive
+            } else {
+                KeyboardMode::OnDemand
+            }
         } else {
             KeyboardMode::None
         });
@@ -1368,11 +1452,12 @@ fn create_monitor_window(
     picture.set_vexpand(true);
 
     let ui = if interactive {
+        neotv_core::remote::install_remote_first_cursor(&win);
         let mon_h = monitor
             .map(|m| m.geometry().height())
             .filter(|&h| h > 0)
             .unwrap_or(720);
-        let (root, ui) = build_launcher_ui(mon_h, tracker);
+        let (root, ui) = build_launcher_ui(mon_h, tracker, &win);
         let overlay = Overlay::new();
         overlay.set_hexpand(true);
         overlay.set_vexpand(true);
@@ -1529,10 +1614,10 @@ fn build_ui(app: &adw::Application) {
             glib::ControlFlow::Continue
         });
 
-        // Update running dot indicators from Wayland foreign-toplevel events.
+        // Update running dots & dynamically claim/yield exclusive remote focus on the desktop dock.
         if let Some(rx) = toplevel_rx {
             let ui_t = ui.clone();
-            glib::timeout_add_local(Duration::from_millis(200), move || {
+            glib::timeout_add_local(Duration::from_millis(50), move || {
                 let mut latest = None;
                 while let Ok(snap) = rx.try_recv() {
                     latest = Some(snap);
@@ -1540,6 +1625,20 @@ fn build_ui(app: &adw::Application) {
                 if let Some(snap) = latest {
                     update_running_dots(&ui_t.slots, &snap.windows);
                     *ui_t.latest_wins.borrow_mut() = snap.windows;
+                }
+                let has_visible = ui_t.latest_wins.borrow().iter().any(|w| !w.minimized);
+                if has_visible {
+                    ui_t.launch_grace_until.set(None);
+                    sync_desktop_remote_focus(&ui_t, true);
+                } else {
+                    let in_grace = ui_t
+                        .launch_grace_until
+                        .get()
+                        .is_some_and(|t| Instant::now() < t);
+                    if !in_grace {
+                        ui_t.launch_grace_until.set(None);
+                        sync_desktop_remote_focus(&ui_t, false);
+                    }
                 }
                 glib::ControlFlow::Continue
             });

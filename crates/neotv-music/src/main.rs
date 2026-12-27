@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gtk4::gdk::{Key, Texture};
 use gtk4::gdk_pixbuf::{InterpType, Pixbuf};
@@ -28,7 +28,7 @@ use gtk4::gio::prelude::FileExt;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Button, CenterBox, EventControllerKey, EventControllerMotion, FileDialog, Image, Label,
+    Align, Button, CenterBox, EventControllerKey, FileDialog, Image, Label,
     ListBox, ListBoxRow, Orientation, Overlay, Overflow, PolicyType, Popover, PropagationPhase,
     Range, Revealer, RevealerTransitionType, Scale, ScrolledWindow, SelectionMode, Stack,
     StackTransitionType, gio, pango,
@@ -175,10 +175,6 @@ impl SmoothScroller {
         }
     }
 
-    fn is_animating(&self) -> bool {
-        self.running.get()
-    }
-
     fn reset(&self) {
         self.target.set(None);
         self.running.set(false);
@@ -322,7 +318,6 @@ struct Widgets {
     list_box: ListBox,
     lib_scroll: ScrolledWindow,
     lib_scroller: SmoothScroller,
-    last_mouse_move: Rc<Cell<Option<Instant>>>,
     empty_label: Label,
 
     np_cover: Image,
@@ -879,36 +874,6 @@ fn rebuild_library_list(
         });
         row.add_controller(click);
 
-        let motion = EventControllerMotion::new();
-        let st_m = state_rc.clone();
-        let w_m = w.clone();
-        motion.connect_motion(move |_, _, _| {
-            if w_m.lib_scroller.is_animating() {
-                return;
-            }
-            let recently_moved = w_m
-                .last_mouse_move
-                .get()
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(120));
-            if !recently_moved {
-                return;
-            }
-            let changed = {
-                let mut st = st_m.borrow_mut();
-                if st.focused_row != row_idx {
-                    st.focused_row = row_idx;
-                    true
-                } else {
-                    false
-                }
-            };
-            if changed {
-                highlight_library_row(&w_m, row_idx, false);
-                update_backdrop_from_row(&st_m.borrow(), &w_m);
-            }
-        });
-        row.add_controller(motion);
-
         w.list_box.append(&row);
     }
 
@@ -1051,7 +1016,7 @@ fn toggle_play_pause(state_rc: &Rc<RefCell<PlayerState>>, w: &Widgets, engine: &
     sync_now_playing_ui(&st, w);
 }
 
-fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
+fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, Vec<PathBuf>)> {
     neotv_core::init_dark_theme(MUSIC_CSS);
     register_icon_paths();
 
@@ -1077,6 +1042,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
         .default_height(720)
         .build();
     window.add_css_class("neotv-music-window");
+    neotv_core::remote::install_remote_first_cursor(&window);
 
     // ── View 1: Library (matches Figma Images 1 & 2) ──────────────────────
     let lib_bd_widget = ArtistBackdrop::default();
@@ -1473,14 +1439,6 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
         });
     }
     {
-        let motion = EventControllerMotion::new();
-        let poke = poke_idle.clone();
-        motion.connect_motion(move |_, _, _| {
-            poke();
-        });
-        np_overlay.add_controller(motion);
-    }
-    {
         let click = gtk4::GestureClick::new();
         let poke = poke_idle.clone();
         click.connect_pressed(move |_, _, _, _| {
@@ -1490,24 +1448,6 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
     }
 
     window.set_content(Some(&stack));
-
-    // Track real pointer movement (>3px delta) so stationary cursors never hijack tab focus.
-    let last_mouse_move: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
-    let last_mouse_pos: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
-    {
-        let win_motion = EventControllerMotion::new();
-        let lm = last_mouse_move.clone();
-        let lp = last_mouse_pos.clone();
-        win_motion.connect_motion(move |_, x, y| {
-            if let Some((px, py)) = lp.get()
-                && (x - px).abs() + (y - py).abs() > 3.0
-            {
-                lm.set(Some(Instant::now()));
-            }
-            lp.set(Some((x, y)));
-        });
-        window.add_controller(win_motion);
-    }
 
     let state = Rc::new(RefCell::new(PlayerState {
         library: lib,
@@ -1551,7 +1491,6 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
         list_box,
         lib_scroll,
         lib_scroller,
-        last_mouse_move,
         empty_label,
         np_cover,
         np_cover_fallback,
@@ -1577,32 +1516,89 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
     rebuild_library_list(&state, &widgets, &engine);
     sync_now_playing_ui(&state.borrow(), &widgets);
 
+    // Minimize instead of closing while actively playing so reopening restores the UI seamlessly.
+    let force_quit = Rc::new(Cell::new(false));
+    {
+        let fq_c = force_quit.clone();
+        let st_c = state.clone();
+        let eng_c = engine.clone();
+        window.connect_close_request(move |win| {
+            let playing = {
+                let st = st_c.borrow();
+                st.queue_pos.is_some() && !st.paused
+            };
+            if !fq_c.get() && playing {
+                win.minimize();
+                return glib::Propagation::Stop;
+            }
+            eng_c.quit();
+            glib::Propagation::Proceed
+        });
+    }
+
+    let play_cli_files: Rc<dyn Fn(Vec<PathBuf>)> = {
+        let st_f = state.clone();
+        let w_f = widgets.clone();
+        let eng_f = engine.clone();
+        let unk_f = unknown_lbl.to_string();
+        Rc::new(move |paths: Vec<PathBuf>| {
+            if let Some(first_file) = paths.into_iter().find(|p| p.is_file()) {
+                let track = Track {
+                    title: first_file
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Track")
+                        .to_string(),
+                    artist: unk_f.clone(),
+                    album: unk_f.clone(),
+                    genre: unk_f.clone(),
+                    year: None,
+                    track_number: 1,
+                    cover_path: None,
+                    backdrop_path: None,
+                    path: first_file,
+                };
+                let idx = {
+                    let mut st = st_f.borrow_mut();
+                    let i = st.library.tracks.len();
+                    st.library.tracks.push(track);
+                    st.queue = vec![i];
+                    i
+                };
+                play_queue_index(&st_f, &w_f, &eng_f, 0.min(idx));
+                st_f.borrow_mut().np_focus = 2;
+                apply_np_focus(&w_f, 2);
+                w_f.stack.set_visible_child_name("now-playing");
+            }
+        })
+    };
+
+    let reveal_fn: Rc<dyn Fn(bool, Vec<PathBuf>)> = {
+        let win_r = window.clone();
+        let st_r = state.clone();
+        let w_r = widgets.clone();
+        let poke_r = poke_idle.clone();
+        let play_r = play_cli_files.clone();
+        Rc::new(move |prefer_now_playing: bool, files: Vec<PathBuf>| {
+            win_r.set_visible(true);
+            win_r.unminimize();
+            if !files.is_empty() {
+                play_r(files);
+                poke_r();
+            } else if prefer_now_playing || st_r.borrow().queue_pos.is_some() {
+                st_r.borrow_mut().np_focus = 2;
+                apply_np_focus(&w_r, 2);
+                w_r.queue_revealer.set_reveal_child(false);
+                w_r.stack.set_visible_child_name("now-playing");
+                poke_r();
+            }
+            win_r.present();
+        })
+    };
+
     // Optional CLI file playback support
-    if let Some(first_file) = cli_paths.into_iter().find(|p| p.is_file()) {
-        let track = Track {
-            title: first_file
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Track")
-                .to_string(),
-            artist: unknown_lbl.to_string(),
-            album: unknown_lbl.to_string(),
-            genre: unknown_lbl.to_string(),
-            year: None,
-            track_number: 1,
-            cover_path: None,
-            backdrop_path: None,
-            path: first_file,
-        };
-        let idx = {
-            let mut st = state.borrow_mut();
-            let i = st.library.tracks.len();
-            st.library.tracks.push(track);
-            st.queue = vec![i];
-            i
-        };
-        play_queue_index(&state, &widgets, &engine, 0.min(idx));
-        widgets.stack.set_visible_child_name("now-playing");
+    if !cli_paths.is_empty() {
+        play_cli_files(cli_paths);
     }
 
     // Wire tab clicks
@@ -1860,6 +1856,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
     let w_k = widgets.clone();
     let eng_k = engine.clone();
     let poke_k = poke_idle.clone();
+    let fq_k = force_quit.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
         let on_np = w_k.stack.visible_child_name().as_deref() == Some("now-playing");
         if on_np {
@@ -1926,7 +1923,17 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
                     st_k.borrow_mut().drill = DrillState::None;
                     rebuild_library_list(&st_k, &w_k, &eng_k);
                 } else {
-                    w_k.window.close();
+                    let playing = {
+                        let st = st_k.borrow();
+                        st.queue_pos.is_some() && !st.paused
+                    };
+                    if playing {
+                        w_k.window.minimize();
+                    } else {
+                        fq_k.set(true);
+                        eng_k.quit();
+                        w_k.window.close();
+                    }
                 }
                 glib::Propagation::Stop
             }
@@ -2065,7 +2072,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
                 }
                 glib::Propagation::Stop
             }
-            Key::Return | Key::KP_Enter => {
+            Key::Return | Key::KP_Enter | Key::Select => {
                 if on_np {
                     if w_k.queue_revealer.reveals_child() {
                         let qf = st_k.borrow().queue_focus;
@@ -2236,6 +2243,8 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
         let eng_cmd = engine.clone();
         let win_cmd = window.clone();
         let poke_cmd = poke_idle.clone();
+        let reveal_cmd = reveal_fn.clone();
+        let fq_cmd = force_quit.clone();
         glib::timeout_add_local(Duration::from_millis(350), move || {
             let cache_base = std::env::var("XDG_CACHE_HOME")
                 .ok()
@@ -2250,9 +2259,15 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
                 let _ = std::fs::remove_file(&cmd_path);
                 match raw.trim() {
                     "now-playing" => {
-                        w_cmd.stack.set_visible_child_name("now-playing");
-                        poke_cmd();
-                        win_cmd.present();
+                        reveal_cmd(true, Vec::new());
+                    }
+                    "show" => {
+                        reveal_cmd(false, Vec::new());
+                    }
+                    "quit" => {
+                        fq_cmd.set(true);
+                        eng_cmd.quit();
+                        win_cmd.close();
                     }
                     "rescan" => {
                         let roots = library::discover_music_roots();
@@ -2289,17 +2304,36 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
 
     let _ = Range::static_type();
     window.present();
+    reveal_fn
 }
 
 fn main() {
-    let cli_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let app = adw::Application::builder()
         .application_id(APP_ID)
-        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .flags(gtk4::gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
+
+    let pending_paths: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+    let reveal_ref: Rc<RefCell<Option<Rc<dyn Fn(bool, Vec<PathBuf>)>>>> =
+        Rc::new(RefCell::new(None));
+
+    let pending_cmd = Rc::clone(&pending_paths);
+    app.connect_command_line(move |app, cmd| {
+        let paths: Vec<PathBuf> = cmd.arguments().into_iter().skip(1).map(PathBuf::from).collect();
+        if !paths.is_empty() {
+            *pending_cmd.borrow_mut() = paths;
+        }
+        app.activate();
+        0.into()
+    });
+
     app.connect_activate(move |app| {
-        if app.windows().is_empty() {
-            build_ui(app, cli_paths.clone());
+        let paths = std::mem::take(&mut *pending_paths.borrow_mut());
+        if let Some(reveal) = reveal_ref.borrow().as_ref() {
+            reveal(false, paths);
+        } else {
+            let reveal = build_ui(app, paths);
+            *reveal_ref.borrow_mut() = Some(reveal);
         }
     });
     app.run();

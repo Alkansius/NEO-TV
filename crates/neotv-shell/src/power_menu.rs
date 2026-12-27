@@ -4,10 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use gtk4::{
-    Align, Button, EventControllerMotion, Image, Label, Orientation, Revealer,
-    RevealerTransitionType,
-};
+use gtk4::{Align, Button, Image, Label, Orientation, Revealer, RevealerTransitionType};
 use neotv_core::i18n::{Lang, pick};
 use neotv_core::telemetry;
 
@@ -115,22 +112,13 @@ impl PowerMenuBox {
         let rows_rc = Rc::new(rows);
         let focused_idx = Rc::new(Cell::new(0));
 
-        for (idx, row) in rows_rc.iter().enumerate() {
+        for row in rows_rc.iter() {
             let rev_c = revealer.clone();
             let action = row.action;
             row.btn.connect_clicked(move |_| {
                 rev_c.set_reveal_child(false);
                 action();
             });
-
-            let motion = EventControllerMotion::new();
-            let rows_m = rows_rc.clone();
-            let focused_m = focused_idx.clone();
-            motion.connect_enter(move |_, _, _| {
-                focused_m.set(idx);
-                apply_focus(&rows_m, idx);
-            });
-            row.btn.add_controller(motion);
         }
 
         let menu = Self {

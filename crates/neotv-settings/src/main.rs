@@ -5,7 +5,6 @@ mod panels;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 use i18n::tr;
 
@@ -13,9 +12,9 @@ use gtk4::gdk::Key;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CenterBox, Entry, EventControllerKey, EventControllerMotion,
-    Grid, Image, Label, Orientation, PolicyType, PropagationPhase, ScrolledWindow, Stack,
-    StackTransitionType, WindowHandle, pango,
+    Align, Box as GtkBox, Button, CenterBox, Entry, EventControllerKey, Grid, Image, Label,
+    Orientation, PolicyType, PropagationPhase, ScrolledWindow, Stack, StackTransitionType,
+    WindowHandle, pango,
 };
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
@@ -186,24 +185,7 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
         .build();
     window.set_size_request(520, 420);
     window.add_css_class("eon-settings-window");
-
-    // Window-level real pointer movement tracker (prevents stationary cursor stealing remote focus).
-    let last_mouse_move: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
-    let last_mouse_pos: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
-    {
-        let win_motion = EventControllerMotion::new();
-        let lm = last_mouse_move.clone();
-        let lp = last_mouse_pos.clone();
-        win_motion.connect_motion(move |_, x, y| {
-            if let Some((px, py)) = lp.get()
-                && (x - px).abs() + (y - py).abs() > 3.0
-            {
-                lm.set(Some(Instant::now()));
-            }
-            lp.set(Some((x, y)));
-        });
-        window.add_controller(win_motion);
-    }
+    neotv_core::remote::install_remote_first_cursor(&window);
 
     // Header bar
     let back_icon = Image::from_icon_name("go-previous-symbolic");
@@ -334,29 +316,6 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
                 }
                 open_ref(spec);
             });
-        }
-
-        {
-            let motion = EventControllerMotion::new();
-            let lm = last_mouse_move.clone();
-            let vis_c = Rc::clone(&visible_indices);
-            let foc_c = Rc::clone(&focused_pos);
-            let tiles_c = Rc::clone(&tiles_vec);
-            motion.connect_motion(move |_, _, _| {
-                let recent = lm
-                    .get()
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(120));
-                if !recent {
-                    return;
-                }
-                if let Some(pos) = vis_c.borrow().iter().position(|&i| i == panel_idx)
-                    && foc_c.get() != pos
-                {
-                    foc_c.set(pos);
-                    apply_tile_focus(&tiles_c.borrow(), &vis_c.borrow(), pos);
-                }
-            });
-            btn.add_controller(motion);
         }
 
         tiles_vec.borrow_mut().push(btn);
@@ -505,7 +464,7 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
                     apply_tile_focus(&tiles_k.borrow(), &vis_k.borrow(), next);
                     glib::Propagation::Stop
                 }
-                Key::Return | Key::KP_Enter | Key::space => {
+                Key::Return | Key::KP_Enter | Key::Select | Key::space => {
                     if let Some(&panel_idx) = vis_k.borrow().get(cur) {
                         open_k(PANELS[panel_idx]);
                     }

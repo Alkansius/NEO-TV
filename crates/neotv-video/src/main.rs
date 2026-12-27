@@ -23,7 +23,7 @@ use gtk4::gio::prelude::FileExt;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Adjustment, Align, Button, Entry, EventControllerKey, EventControllerMotion, FileDialog,
+    Adjustment, Align, Button, Entry, EventControllerKey, FileDialog,
     GestureClick, Image, Justification, Label, ListBox, ListBoxRow, Orientation, Overlay, Overflow,
     PolicyType, Popover, PropagationPhase, Revealer, RevealerTransitionType, Scale, ScrolledWindow,
     SelectionMode, Stack, StackTransitionType, gio, pango,
@@ -156,10 +156,6 @@ impl SmoothScroller {
             target: Rc::new(Cell::new(None)),
             running: Rc::new(Cell::new(false)),
         }
-    }
-
-    fn is_animating(&self) -> bool {
-        self.running.get()
     }
 
     fn reset(&self) {
@@ -1087,7 +1083,6 @@ struct UiCtx {
     scroller: SmoothScroller,
     tab_btns: Rc<[Button; 4]>,
     gallery: GalleryLoader,
-    last_mouse_move: Rc<Cell<Option<Instant>>>,
     empty_lbl: Label,
     player: PlayerUi,
 }
@@ -1221,36 +1216,6 @@ fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
             player_c.open_target(&st_c, &target_p, Some(&item_c));
         });
         row.add_controller(click);
-
-        let motion = EventControllerMotion::new();
-        let st_m = state.clone();
-        let ui_m = ui.clone();
-        motion.connect_motion(move |_, _, _| {
-            if ui_m.scroller.is_animating() {
-                return;
-            }
-            let recently_moved = ui_m
-                .last_mouse_move
-                .get()
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(120));
-            if !recently_moved {
-                return;
-            }
-            let changed = {
-                let mut st = st_m.borrow_mut();
-                if st.focused_idx != vis_idx {
-                    st.focused_idx = vis_idx;
-                    true
-                } else {
-                    false
-                }
-            };
-            if changed {
-                highlight_row(&ui_m.list, &ui_m.scroll, &ui_m.scroller, vis_idx, false);
-                update_backdrop(&st_m.borrow(), &ui_m.gallery);
-            }
-        });
-        row.add_controller(motion);
 
         ui.list.append(&row);
     }
@@ -1559,7 +1524,7 @@ fn build_player_ui(
     (player_root, player_ui)
 }
 
-fn build_ui(app: &adw::Application, cli_target: Option<String>) {
+fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Option<String>)> {
     neotv_core::init_dark_theme(VIDEO_CSS);
 
     let lang = current_lang();
@@ -1601,6 +1566,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
         .default_height(720)
         .build();
     window.add_css_class("neotv-video-window");
+    neotv_core::remote::install_remote_first_cursor(&window);
 
     let stack = Stack::new();
     stack.set_transition_type(StackTransitionType::Crossfade);
@@ -1609,28 +1575,6 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
     stack.set_vexpand(true);
 
     let (player_root, player_ui) = build_player_ui(&state, &stack, lang);
-
-    let last_mouse_move: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
-    let last_mouse_pos: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
-    {
-        let win_motion = EventControllerMotion::new();
-        let lm = last_mouse_move.clone();
-        let lp = last_mouse_pos.clone();
-        let p_wake = player_ui.clone();
-        let st_wake = stack.clone();
-        win_motion.connect_motion(move |_, x, y| {
-            if let Some((px, py)) = lp.get()
-                && (x - px).abs() + (y - py).abs() > 3.0
-            {
-                lm.set(Some(Instant::now()));
-                if st_wake.visible_child_name().as_deref() == Some("player") {
-                    p_wake.wake_osd();
-                }
-            }
-            lp.set(Some((x, y)));
-        });
-        window.add_controller(win_motion);
-    }
 
     let bd_widget = ArtistBackdrop::default();
     bd_widget.set_hexpand(true);
@@ -1767,7 +1711,6 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
         scroller: scroller.clone(),
         tab_btns: tab_btns.clone(),
         gallery: gallery.clone(),
-        last_mouse_move: last_mouse_move.clone(),
         empty_lbl: empty_lbl.clone(),
         player: player_ui.clone(),
     };
@@ -1991,7 +1934,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
                         p.activate_settings_row(&st_k, row, -1);
                         glib::Propagation::Stop
                     }
-                    Key::Right | Key::KP_Right | Key::Return | Key::KP_Enter | Key::space => {
+                    Key::Right | Key::KP_Right | Key::Return | Key::KP_Enter | Key::Select | Key::space => {
                         let row = st_k.borrow().settings_focused;
                         p.activate_settings_row(&st_k, row, 1);
                         glib::Propagation::Stop
@@ -2011,7 +1954,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
                 }
             } else {
                 match key {
-                    Key::Return | Key::KP_Enter | Key::space | Key::AudioPlay | Key::AudioPause => {
+                    Key::Return | Key::KP_Enter | Key::Select | Key::space | Key::AudioPlay | Key::AudioPause => {
                         p.toggle_pause(&st_k);
                         glib::Propagation::Stop
                     }
@@ -2105,7 +2048,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
                     update_backdrop(&st_k.borrow(), &ui_k.gallery);
                     glib::Propagation::Stop
                 }
-                Key::Return | Key::KP_Enter | Key::space => {
+                Key::Return | Key::KP_Enter | Key::Select | Key::space => {
                     let item_opt = {
                         let st = st_k.borrow();
                         st.visible_items
@@ -2224,9 +2167,19 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
                 let _ = fs::remove_file(&cmd_path);
                 match raw.trim() {
                     "player" => {
+                        win_cmd.set_visible(true);
+                        win_cmd.unminimize();
                         p_cmd.stack.set_visible_child_name("player");
                         p_cmd.wake_osd();
                         win_cmd.present();
+                    }
+                    "show" => {
+                        win_cmd.set_visible(true);
+                        win_cmd.unminimize();
+                        win_cmd.present();
+                    }
+                    "quit" => {
+                        win_cmd.close();
                     }
                     "rescan" => {
                         let roots = discover_video_roots();
@@ -2259,18 +2212,56 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
         });
     }
 
+    let reveal_fn: Rc<dyn Fn(Option<String>)> = {
+        let win_r = window.clone();
+        let st_r = state.clone();
+        let p_r = player_ui.clone();
+        Rc::new(move |target_opt: Option<String>| {
+            win_r.set_visible(true);
+            win_r.unminimize();
+            if let Some(target) = target_opt {
+                let decoded = decode_cli_target(&target);
+                if !decoded.is_empty() {
+                    p_r.open_target(&st_r, &decoded, None);
+                }
+            }
+            win_r.present();
+        })
+    };
+
     window.present();
+    reveal_fn
 }
 
 fn main() {
-    let cli_target = std::env::args().nth(1);
     let app = adw::Application::builder()
         .application_id(APP_ID)
-        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .flags(gtk4::gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
+
+    let pending_target: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let reveal_ref: Rc<RefCell<Option<Rc<dyn Fn(Option<String>)>>>> =
+        Rc::new(RefCell::new(None));
+
+    let pending_cmd = Rc::clone(&pending_target);
+    app.connect_command_line(move |app, cmd| {
+        let args = cmd.arguments();
+        if args.len() > 1
+            && let Some(s) = args[1].to_str()
+        {
+            *pending_cmd.borrow_mut() = Some(s.to_string());
+        }
+        app.activate();
+        0.into()
+    });
+
     app.connect_activate(move |app| {
-        if app.windows().is_empty() {
-            build_ui(app, cli_target.clone());
+        let target = pending_target.borrow_mut().take();
+        if let Some(reveal) = reveal_ref.borrow().as_ref() {
+            reveal(target);
+        } else {
+            let reveal = build_ui(app, target);
+            *reveal_ref.borrow_mut() = Some(reveal);
         }
     });
     app.run();

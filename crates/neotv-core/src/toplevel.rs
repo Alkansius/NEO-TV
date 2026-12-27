@@ -125,9 +125,7 @@ impl State {
                 if let Some(seat) = self.seat.as_ref()
                     && let Some(w) = self.windows.iter().find(|w| w.id == id)
                 {
-                    if w.minimized {
-                        w.handle.unset_minimized();
-                    }
+                    w.handle.unset_minimized();
                     w.handle.activate(seat);
                 }
             }

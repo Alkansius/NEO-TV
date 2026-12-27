@@ -4,9 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use gtk4::{
-    Align, Button, EventControllerMotion, Label, Orientation, Revealer, RevealerTransitionType,
-};
+use gtk4::{Align, Button, Label, Orientation, Revealer, RevealerTransitionType};
 
 pub struct ContextMenuAction {
     pub label_markup: String,
@@ -78,10 +76,8 @@ impl DockContextMenu {
         self.rows.borrow_mut().clear();
 
         let rev_c = self.revealer.clone();
-        let rows_rc = self.rows.clone();
-        let focused_rc = self.focused_idx.clone();
 
-        for (idx, item) in items.into_iter().enumerate() {
+        for item in items.into_iter() {
             let lbl = Label::new(None);
             lbl.set_markup(&item.label_markup);
             lbl.set_halign(Align::Start);
@@ -101,15 +97,6 @@ impl DockContextMenu {
                 rev_click.set_reveal_child(false);
                 act_click();
             });
-
-            let motion = EventControllerMotion::new();
-            let rows_m = rows_rc.clone();
-            let focused_m = focused_rc.clone();
-            motion.connect_enter(move |_, _, _| {
-                focused_m.set(idx);
-                apply_focus(&rows_m.borrow(), idx);
-            });
-            btn.add_controller(motion);
 
             self.panel.append(&btn);
             self.rows.borrow_mut().push(MenuRow { btn, action: act });
