@@ -14,8 +14,8 @@ use gtk4::{
 
 use crate::i18n::tr;
 use super::{
-    make_card, make_group_title, make_page_container, make_row_with_widget, run_cmd,
-    run_cmd_status,
+    make_card, make_group_title, make_page_container, make_row_with_widget, make_switch_row,
+    run_cmd, run_cmd_status,
 };
 
 #[derive(Clone, Debug)]
@@ -493,11 +493,16 @@ struct BtDevice {
     kind_label: &'static str,
     battery_pct: Option<u8>,
     is_audio: bool,
+    profiles: Vec<&'static str>,
 }
 
 fn bt_kind_and_icon(bt_icon: &str) -> (&'static str, &'static str) {
     let low = bt_icon.trim().to_ascii_lowercase();
-    if low.contains("mouse") {
+    if low.contains("gaming") || low.contains("gamepad") || low.contains("joystick") {
+        ("Gamepad", "input-gaming-symbolic")
+    } else if low.contains("remote") {
+        ("Remote", "input-keyboard-symbolic")
+    } else if low.contains("mouse") {
         ("Mouse", "input-mouse-symbolic")
     } else if low.contains("keyboard") {
         ("Keyboard", "input-keyboard-symbolic")
@@ -512,6 +517,38 @@ fn bt_kind_and_icon(bt_icon: &str) -> (&'static str, &'static str) {
     } else {
         ("Device", "bluetooth-active-symbolic")
     }
+}
+
+fn parse_bt_profiles(info: &str) -> Vec<&'static str> {
+    let low = info.to_ascii_lowercase();
+    let mut profs = Vec::new();
+    let mut push_unique = |name: &'static str| {
+        if !profs.contains(&name) {
+            profs.push(name);
+        }
+    };
+    if low.contains("0000110b") || low.contains("0000110a") || low.contains("audio sink") || low.contains("audio source") {
+        push_unique("A2DP");
+    }
+    if low.contains("0000110e") || low.contains("0000110c") || low.contains("a/v remote") {
+        push_unique("AVRCP");
+    }
+    if low.contains("0000111e") || low.contains("00001108") || low.contains("handsfree") || low.contains("headset") {
+        push_unique("HFP");
+    }
+    if low.contains("00001124") || low.contains("00001812") || low.contains("human interface") {
+        push_unique("HID");
+    }
+    if low.contains("0000184e") || low.contains("00001850") {
+        push_unique("LE Audio");
+    }
+    if low.contains("00001105") || low.contains("00001106") || low.contains("obex") {
+        push_unique("OBEX");
+    }
+    if low.contains("00001116") || low.contains("00001115") || low.contains("nap") {
+        push_unique("PAN");
+    }
+    profs
 }
 
 fn parse_bt_battery(info: &str) -> Option<u8> {
@@ -552,12 +589,16 @@ fn list_bt_devices() -> Vec<BtDevice> {
         let (kind_label, icon_name) = bt_kind_and_icon(raw_icon);
         let battery_pct = parse_bt_battery(&info);
         let info_low = info.to_ascii_lowercase();
+        let profiles = parse_bt_profiles(&info);
         let is_audio = raw_icon.to_ascii_lowercase().starts_with("audio-")
             || info_low.contains("audio sink")
+            || info_low.contains("audio source")
             || info_low.contains("handsfree")
             || info_low.contains("headset")
             || info_low.contains("0000110b")
-            || info_low.contains("0000111e");
+            || info_low.contains("0000110a")
+            || info_low.contains("0000111e")
+            || info_low.contains("0000184e");
         out.push(BtDevice {
             mac: mac.to_string(),
             name,
@@ -567,6 +608,7 @@ fn list_bt_devices() -> Vec<BtDevice> {
             kind_label,
             battery_pct,
             is_audio,
+            profiles,
         });
     }
     out.sort_by(|a, b| {
@@ -590,6 +632,28 @@ fn friendly_bt_profile_label(profile: &str) -> String {
         return format!(
             "{} [{}]",
             tr("High-Fidelity Audio (A2DP)"),
+            codec.replace('_', "-").to_ascii_uppercase()
+        );
+    }
+    if let Some(rest) = profile.strip_prefix("a2dp-source") {
+        let codec = rest.trim_start_matches(['-', '_']);
+        if codec.is_empty() {
+            return tr("Phone Audio Input (A2DP Source)").to_string();
+        }
+        return format!(
+            "{} [{}]",
+            tr("Phone Audio Input (A2DP Source)"),
+            codec.replace('_', "-").to_ascii_uppercase()
+        );
+    }
+    if let Some(rest) = profile.strip_prefix("bap-sink") {
+        let codec = rest.trim_start_matches(['-', '_']);
+        if codec.is_empty() {
+            return tr("LE Audio (BAP)").to_string();
+        }
+        return format!(
+            "{} [{}]",
+            tr("LE Audio (BAP)"),
             codec.replace('_', "-").to_ascii_uppercase()
         );
     }
@@ -724,9 +788,9 @@ pub fn build_bluetooth_panel() -> GtkBox {
     scan_btn.add_css_class("eon-btn");
     scan_btn.set_valign(Align::End);
 
-    let powered = run_cmd("bluetoothctl", &["show"])
-        .map(|s| s.contains("Powered: yes"))
-        .unwrap_or(false);
+    let bt_show = run_cmd("bluetoothctl", &["show"]).unwrap_or_default();
+    let powered = bt_show.contains("Powered: yes");
+    let discoverable = bt_show.contains("Discoverable: yes");
     let bt_sw = Switch::new();
     bt_sw.set_active(powered);
     bt_sw.set_valign(Align::Center);
@@ -735,6 +799,16 @@ pub fn build_bluetooth_panel() -> GtkBox {
     hdr.append(&scan_btn);
     hdr.append(&bt_sw);
     page.append(&hdr);
+
+    page.append(&make_card(vec![make_switch_row(
+        "Discoverable",
+        Some("Allow nearby phones, speakers, and remotes to find NeoTV"),
+        discoverable,
+        |on| {
+            let _ = run_cmd("bluetoothctl", &["pairable", "on"]);
+            let _ = run_cmd("bluetoothctl", &["discoverable", if on { "on" } else { "off" }]);
+        },
+    )]));
 
     let list_card = GtkBox::new(Orientation::Vertical, 0);
     list_card.add_css_class("eon-card");
@@ -819,8 +893,8 @@ pub fn build_bluetooth_panel() -> GtkBox {
                                         &mac_w,
                                     ],
                                 );
-                                let _ = run_cmd_status("bluetoothctl", &["trust", &mac_w]);
                             }
+                            let _ = run_cmd_status("bluetoothctl", &["trust", &mac_w]);
                             run_cmd_status("bluetoothctl", &["--timeout", "15", "connect", &mac_w])?;
                             Ok(format!("{name_w}: {}", tr("Connected")))
                         }
@@ -854,10 +928,15 @@ pub fn build_bluetooth_panel() -> GtkBox {
                 } else {
                     tr("Available")
                 };
-                let sub = if let Some(pct) = dev.battery_pct {
-                    format!("{} · {}% · {}", tr(dev.kind_label), pct, state_str)
+                let prof_str = if dev.profiles.is_empty() {
+                    String::new()
                 } else {
-                    format!("{} · {} · {}", tr(dev.kind_label), dev.mac, state_str)
+                    format!(" · {}", dev.profiles.join(", "))
+                };
+                let sub = if let Some(pct) = dev.battery_pct {
+                    format!("{}{} · {}% · {}", tr(dev.kind_label), prof_str, pct, state_str)
+                } else {
+                    format!("{}{} · {} · {}", tr(dev.kind_label), prof_str, dev.mac, state_str)
                 };
 
                 let row = GtkBox::new(Orientation::Horizontal, 12);

@@ -96,7 +96,12 @@ RUN apk update && apk add --no-cache \
     dbus-x11 \
     curl \
     avahi \
-    avahi-tools
+    avahi-tools \
+    bluez \
+    bluez-obexd \
+    sbc \
+    libldac \
+    libfreeaptx
 
 RUN mkdir -p /cache/cargo /cache/target /cache/ccache /workspace /run/host-user \
     && chmod -R 1777 /cache /run/host-user

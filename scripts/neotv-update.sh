@@ -205,6 +205,7 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$REMOTE_SHA" != "$NEOTV_RE
         [ -f "${SRC}/scripts/neotv-audio-tv-init" ] && install -m 0755 "${SRC}/scripts/neotv-audio-tv-init" /usr/libexec/neotv-audio-tv-init
         [ -f "${SRC}/config/openrc/neotv-hdd-automount" ] && install -m 0755 "${SRC}/config/openrc/neotv-hdd-automount" /etc/init.d/neotv-hdd-automount
         [ -d "${SRC}/config/wireplumber/wireplumber.conf.d" ] && mkdir -p /etc/wireplumber/wireplumber.conf.d && cp -af "${SRC}/config/wireplumber/wireplumber.conf.d/." /etc/wireplumber/wireplumber.conf.d/
+        [ -d "${SRC}/config/bluetooth" ] && mkdir -p /etc/bluetooth && cp -af "${SRC}/config/bluetooth/." /etc/bluetooth/
         [ -d "${SRC}/config/wayland" ] && mkdir -p /etc/neotv/wayland && cp -af "${SRC}/config/wayland/." /etc/neotv/wayland/
         [ -d "${SRC}/config/pipewire" ] && mkdir -p /etc/neotv/pipewire && cp -af "${SRC}/config/pipewire/." /etc/neotv/pipewire/
         [ -d "${SRC}/config/mpv" ] && mkdir -p /etc/mpv && cp -af "${SRC}/config/mpv/." /etc/mpv/

@@ -31,3 +31,21 @@ podman run --rm --privileged \
         export OUT_DIR=/workspace/out
         bash /workspace/scripts/build.sh "$@"
     ' neotv-iso-builder "${BUILD_ARGS[@]}"
+
+# Optional host-side GPG detached signing (never mounts ~/.gnupg into the container).
+ISO_OUT="${PROJECT_DIR}/out/NeoTV.iso"
+GPG_KEY="${NEOTV_GPG_KEY:-414C1CED1AFD8F22A46A5F4844112BC76C978871}"
+if [ -f "$ISO_OUT" ] && command -v gpg >/dev/null 2>&1; then
+    if gpg --list-secret-keys "$GPG_KEY" >/dev/null 2>&1; then
+        echo "[neotv-sign] Signing NeoTV.iso and NeoTV.iso.sha256 with GPG key ${GPG_KEY}"
+        if gpg --batch --yes --armor --detach-sign -u "$GPG_KEY" -o "${ISO_OUT}.asc" "$ISO_OUT" \
+            && gpg --batch --yes --armor --detach-sign -u "$GPG_KEY" -o "${ISO_OUT}.sha256.asc" "${ISO_OUT}.sha256"; then
+            gpg --verify "${ISO_OUT}.asc" "$ISO_OUT"
+            gpg --verify "${ISO_OUT}.sha256.asc" "${ISO_OUT}.sha256"
+        else
+            echo "[neotv-sign] WARN: GPG signing failed (unlock key in gpg-agent and retry)." >&2
+        fi
+    else
+        echo "[neotv-sign] Secret key ${GPG_KEY} not found on host; skipping ISO signature." >&2
+    fi
+fi

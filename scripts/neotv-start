@@ -66,6 +66,14 @@ elif command -v pipewire >/dev/null 2>&1; then
     (sleep 0.4 && pipewire-pulse >/dev/null 2>&1 &)
 fi
 
+# Start Bluetooth AVRCP media-control proxy and OBEX daemon for phone/headset profiles.
+if command -v mpris-proxy >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x mpris-proxy >/dev/null 2>&1; then
+    mpris-proxy >/dev/null 2>&1 &
+fi
+if [ -x /usr/libexec/bluetooth/obexd ] && ! pgrep -u "$(id -u)" -x obexd >/dev/null 2>&1; then
+    /usr/libexec/bluetooth/obexd >/dev/null 2>&1 &
+fi
+
 # Start EON Connect daemon for Sailfish OS smartphone remote playback & volume control.
 if command -v neotv-connect >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x neotv-connect >/dev/null 2>&1; then
     /usr/bin/neotv-connect >/dev/null 2>&1 &

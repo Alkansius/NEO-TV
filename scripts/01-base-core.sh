@@ -169,6 +169,11 @@ chroot_exec apk add --no-cache \
     bluez-openrc \
     bluez-firmware \
     bluez-hid2hci \
+    bluez-obexd \
+    bluez-btmgmt \
+    sbc \
+    libldac \
+    libfreeaptx \
     upower \
     upower-udev \
     power-profiles-daemon \
@@ -382,6 +387,8 @@ i2c-hid-acpi
 hid-multitouch
 uhid
 hidp
+bluetooth
+btusb
 rfcomm
 bnep
 EOF

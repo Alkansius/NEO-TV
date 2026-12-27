@@ -156,6 +156,14 @@ elif [ -x /usr/libexec/neotv-audio-tv-init ]; then
     /usr/libexec/neotv-audio-tv-init >/dev/null 2>&1 &
 fi
 
+# Start Bluetooth AVRCP media-control proxy and OBEX daemon for phone/headset profiles.
+if command -v mpris-proxy >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x mpris-proxy >/dev/null 2>&1; then
+    mpris-proxy >/dev/null 2>&1 &
+fi
+if [ -x /usr/libexec/bluetooth/obexd ] && ! pgrep -u "$(id -u)" -x obexd >/dev/null 2>&1; then
+    /usr/libexec/bluetooth/obexd >/dev/null 2>&1 &
+fi
+
 # Start EON Connect daemon for Sailfish OS smartphone remote playback control.
 if ! pgrep -u "$(id -u)" -x neotv-connect >/dev/null 2>&1; then
     for cand in neotv-connect /workspace/build/bin/neotv-connect; do
