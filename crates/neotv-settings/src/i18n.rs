@@ -298,7 +298,6 @@ fn tr_uk(s: &str) -> &str {
         "Headset" => "Гарнітура",
         "Gamepad" => "Геймпад",
         "Remote" => "Пульт",
-        "Mouse" => "Миша",
         "Discoverable" => "Видимість пристрою",
         "Allow nearby phones, speakers, and remotes to find NeoTV" => "Дозволити телефонам, колонкам і пультам знаходити NeoTV",
         "Phone Audio Input (A2DP Source)" => "Аудіо з телефону (A2DP Source)",
