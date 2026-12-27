@@ -153,6 +153,47 @@ button.neotv-power-item.is-danger.is-focused {
     -gtk-icon-style: symbolic;
 }
 
+/* Thematic dark-glass context menu anchored beside the dock */
+.neotv-ctx-wrap {
+    background-color: transparent;
+}
+
+.neotv-ctx-arrow {
+    font-size: 26px;
+    font-weight: 300;
+    color: rgba(241, 245, 249, 0.85);
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+}
+
+.neotv-ctx-menu {
+    min-width: 196px;
+    padding: 6px;
+    border-radius: 10px;
+    background-color: rgba(34, 38, 46, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.62);
+}
+
+button.neotv-ctx-row {
+    min-height: 36px;
+    padding: 6px 12px;
+    border-radius: 6px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    color: rgba(248, 250, 252, 0.94);
+    font-size: 14px;
+    font-weight: 400;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+
+button.neotv-ctx-row.is-focused,
+button.neotv-ctx-row:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+}
+
 /* Right-side vertically centered frameless monthly calendar with hairline dividers */
 .neotv-calendar-block {
     padding: 0;

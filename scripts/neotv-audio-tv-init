@@ -1,0 +1,143 @@
+#!/bin/sh
+# NeoTV HDMI / DisplayPort-to-HDMI TV Audio Auto-Configurator.
+# Unmutes ALSA IEC958 digital pins (Intel HDA on HP EliteDesk 800 G3 & similar),
+# applies any user-saved card profile, or automatically selects the connected
+# HDMI/DP stereo output profile, unmutes it, sets it as default, and moves active streams.
+
+set -eu
+
+FORCE=0
+if [ "${1:-}" = "--force" ]; then
+    FORCE=1
+fi
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+LOG_FILE="${RUNTIME_DIR}/neotv-audio-tv.log"
+CFG_FILE="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/neotv/audio-profile"
+
+log() {
+    printf '[neotv-audio-tv] %s %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo now)" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+# 1. Unmute Master/PCM and all digital IEC958/HDMI/DP pins across every ALSA card.
+if command -v amixer >/dev/null 2>&1; then
+    for c in 0 1 2 3 4 5 6 7; do
+        [ -d "/proc/asound/card${c}" ] || continue
+        amixer -q -c "$c" sset 'Master' unmute 2>/dev/null || true
+        amixer -q -c "$c" sset 'PCM' unmute 2>/dev/null || true
+        for suffix in '' ',1' ',2' ',3' ',4'; do
+            amixer -q -c "$c" sset "IEC958${suffix}" unmute 2>/dev/null || true
+        done
+    done
+    log "Unmuted ALSA Master/PCM/IEC958 controls across present cards."
+fi
+
+command -v pactl >/dev/null 2>&1 || exit 0
+
+# 2. Wait up to 6 seconds for PipeWire/Pulse ALSA cards to register.
+tries=0
+CARDS_RAW=""
+while [ "$tries" -lt 30 ]; do
+    CARDS_RAW="$(pactl list cards 2>/dev/null || true)"
+    if printf '%s\n' "$CARDS_RAW" | grep -q 'Name: alsa_card\.'; then
+        break
+    fi
+    sleep 0.2
+    tries=$((tries + 1))
+done
+
+[ -n "$CARDS_RAW" ] || { log "No ALSA cards visible in pactl."; exit 0; }
+
+activate_hdmi_or_card_sink() {
+    target_card="$1"
+    target_prof="$2"
+    sleep 0.4
+    sink=""
+    if printf '%s' "$target_prof" | grep -q 'hdmi'; then
+        sink="$(pactl list short sinks 2>/dev/null | awk '$2 ~ /hdmi/ {print $2; exit}')"
+    fi
+    if [ -z "$sink" ]; then
+        card_suffix="${target_card#alsa_card.}"
+        sink="$(pactl list short sinks 2>/dev/null | awk -v cs="$card_suffix" 'index($2, cs) {print $2; exit}')"
+    fi
+    if [ -z "$sink" ]; then
+        sink="$(pactl list short sinks 2>/dev/null | awk 'NR==1 {print $2}')"
+    fi
+    [ -n "$sink" ] || return 1
+
+    pactl set-default-sink "$sink" >/dev/null 2>&1 || true
+    pactl set-sink-mute "$sink" 0 >/dev/null 2>&1 || true
+    cur_vol="$(pactl get-sink-volume "$sink" 2>/dev/null | awk 'NR==1 {for(i=1;i<=NF;i++) if($i ~ /%$/) {gsub(/%/,"",$i); print $i; exit}}' || echo 80)"
+    if [ "${cur_vol:-80}" -eq 0 ]; then
+        pactl set-sink-volume "$sink" 80% >/dev/null 2>&1 || true
+    fi
+    pactl list short sink-inputs 2>/dev/null | awk '{print $1}' | while read -r si; do
+        [ -n "$si" ] && pactl move-sink-input "$si" "$sink" >/dev/null 2>&1 || true
+    done
+    log "Activated default sink: ${sink} (card=${target_card} profile=${target_prof})"
+    return 0
+}
+
+# 3. Respect user-selected manual profile unless --force was requested.
+if [ "$FORCE" -eq 0 ] && [ -r "$CFG_FILE" ]; then
+    SAVED_CARD="$(awk -F'\t' 'NR==1 {print $1}' "$CFG_FILE" 2>/dev/null || true)"
+    SAVED_PROF="$(awk -F'\t' 'NR==1 {print $2}' "$CFG_FILE" 2>/dev/null || true)"
+    if [ -n "$SAVED_CARD" ] && [ -n "$SAVED_PROF" ]; then
+        if pactl set-card-profile "$SAVED_CARD" "$SAVED_PROF" >/dev/null 2>&1; then
+            activate_hdmi_or_card_sink "$SAVED_CARD" "$SAVED_PROF" || true
+            log "Applied saved profile: ${SAVED_CARD} -> ${SAVED_PROF}"
+            exit 0
+        fi
+    fi
+fi
+
+# 4. Auto-detect connected HDMI / DisplayPort stereo output (handles DP->HDMI adapters on extra1/2/3).
+PICK="$(printf '%s\n' "$CARDS_RAW" | awk '
+    /^Card #/ { card=""; in_prof=0; next }
+    /^[[:space:]]*Name:[[:space:]]*alsa_card\./ {
+        sub(/^[[:space:]]*Name:[[:space:]]*/, "", $0); card=$0; next
+    }
+    /^[[:space:]]*Profiles:/ { in_prof=1; next }
+    /^[[:space:]]*Active Profile:/ { in_prof=0; next }
+    in_prof && card != "" {
+        line=$0
+        sub(/^[[:space:]]+/, "", line)
+        if (line ~ /^output:hdmi-/) {
+            prof=line
+            sub(/:.*/, "", prof)
+            avail_yes = (line ~ /available: yes/)
+            avail_no  = (line ~ /available: no/)
+            is_stereo = (prof ~ /^output:hdmi-stereo/)
+            if (avail_yes && is_stereo && best_pri < 4) {
+                best_pri=4; best_card=card; best_prof=prof
+            } else if (avail_yes && best_pri < 3) {
+                best_pri=3; best_card=card; best_prof=prof
+            } else if (!avail_no && is_stereo && best_pri < 2) {
+                best_pri=2; best_card=card; best_prof=prof
+            } else if (!avail_no && best_pri < 1) {
+                best_pri=1; best_card=card; best_prof=prof
+            }
+        }
+    }
+    END {
+        if (best_card != "" && best_prof != "") {
+            print best_card "\t" best_prof
+        }
+    }
+')"
+
+if [ -n "$PICK" ]; then
+    CARD="$(printf '%s' "$PICK" | awk -F'\t' '{print $1}')"
+    PROF="$(printf '%s' "$PICK" | awk -F'\t' '{print $2}')"
+    if pactl set-card-profile "$CARD" "$PROF" >/dev/null 2>&1; then
+        activate_hdmi_or_card_sink "$CARD" "$PROF" || true
+        printf 'TV audio configured: %s (%s)\n' "$PROF" "$CARD"
+        exit 0
+    fi
+fi
+
+# Fallback: unmute current default sink even if only analog is reported.
+pactl set-sink-mute @DEFAULT_SINK@ 0 >/dev/null 2>&1 || true
+log "No available HDMI/DP profile detected; unmuted default sink."
+printf 'No connected HDMI/DP audio profile found.\n'
+exit 0

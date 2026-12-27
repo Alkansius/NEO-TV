@@ -128,6 +128,9 @@ chroot_exec apk add --no-cache \
     libva-intel-driver \
     mesa-va-gallium \
     alsa-ucm-conf \
+    alsa-utils \
+    alsa-plugins-pulse \
+    sof-firmware \
     ffmpeg-libs \
     dav1d \
     gst-plugins-base \
@@ -170,6 +173,7 @@ chroot_exec apk add --no-cache \
     upower-udev \
     power-profiles-daemon \
     pipewire \
+    pipewire-tools \
     pipewire-pulse \
     pipewire-alsa \
     pipewire-spa-bluez \
@@ -354,6 +358,13 @@ options drm_kms_helper poll=1
 EOF
 chmod 0644 "${ROOTFS}/etc/modprobe.d/neotv-drm.conf"
 
+cat > "${ROOTFS}/etc/modprobe.d/neotv-audio.conf" <<'EOF'
+# Keep Intel HDA HDMI/DisplayPort audio codecs awake (prevents silent DP->HDMI adapters
+# on HP EliteDesk 800 G3 and similar set-top PCs).
+options snd_hda_intel power_save=0 power_save_controller=N
+EOF
+chmod 0644 "${ROOTFS}/etc/modprobe.d/neotv-audio.conf"
+
 cat > "${ROOTFS}/etc/udev/rules.d/86-neotv-drm-hotplug.rules" <<'EOF'
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*", GROUP="video", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", GROUP="render", MODE="0666", TAG+="uaccess"
@@ -363,6 +374,8 @@ chmod 0644 "${ROOTFS}/etc/udev/rules.d/86-neotv-drm-hotplug.rules"
 cat > "${ROOTFS}/etc/modules" <<'EOF'
 af_packet
 ipv6
+snd_hda_intel
+snd_hda_codec_hdmi
 i2c-dev
 i2c-hid
 i2c-hid-acpi

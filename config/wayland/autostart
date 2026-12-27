@@ -149,6 +149,26 @@ launch_mod() {
     ) &
 }
 
+# Ensure PipeWire + WirePlumber + HDMI/DP TV audio init are running.
+if [ -x /usr/libexec/neotv-pipewire-start ] && ! pgrep -u "$(id -u)" -x pipewire >/dev/null 2>&1; then
+    /usr/libexec/neotv-pipewire-start >/dev/null 2>&1 &
+elif [ -x /usr/libexec/neotv-audio-tv-init ]; then
+    /usr/libexec/neotv-audio-tv-init >/dev/null 2>&1 &
+fi
+
+# Start EON Connect daemon for Sailfish OS smartphone remote playback control.
+if ! pgrep -u "$(id -u)" -x neotv-connect >/dev/null 2>&1; then
+    for cand in neotv-connect /workspace/build/bin/neotv-connect; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            "$cand" >/dev/null 2>&1 &
+            break
+        elif [ -x "$cand" ]; then
+            "$cand" >/dev/null 2>&1 &
+            break
+        fi
+    done
+fi
+
 # Auto-mount external USB/HDD media drives if udiskie is available.
 if command -v udiskie >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x udiskie >/dev/null 2>&1; then
     udiskie --no-tray --automount --no-notify >/dev/null 2>&1 &

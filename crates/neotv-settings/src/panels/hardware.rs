@@ -525,6 +525,97 @@ fn read_source_volume() -> (u8, bool) {
     (60, false)
 }
 
+fn parse_card_profiles() -> Vec<(String, String, String, String, bool, bool)> {
+    // Returns (card_name, card_desc, profile_name, profile_desc, available, active)
+    let Some(raw) = run_cmd("pactl", &["list", "cards"]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cur_card = String::new();
+    let mut cur_card_desc = String::new();
+    let mut in_profiles = false;
+    let mut active_profile = String::new();
+    let mut pending: Vec<(String, String, bool)> = Vec::new();
+
+    let flush = |out: &mut Vec<(String, String, String, String, bool, bool)>,
+                 card: &str,
+                 card_desc: &str,
+                 active: &str,
+                 items: &mut Vec<(String, String, bool)>| {
+        if !card.is_empty() {
+            for (pname, pdesc, avail) in items.drain(..) {
+                let is_active = pname == active;
+                out.push((
+                    card.to_string(),
+                    card_desc.to_string(),
+                    pname.clone(),
+                    pdesc,
+                    avail,
+                    is_active,
+                ));
+            }
+        } else {
+            items.clear();
+        }
+    };
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("Card #") {
+            flush(&mut out, &cur_card, &cur_card_desc, &active_profile, &mut pending);
+            cur_card.clear();
+            cur_card_desc.clear();
+            active_profile.clear();
+            in_profiles = false;
+            continue;
+        }
+        if let Some(name) = t.strip_prefix("Name:") {
+            cur_card = name.trim().to_string();
+        } else if let Some(desc) = t.strip_prefix("device.description = ") {
+            cur_card_desc = desc.trim().trim_matches('"').to_string();
+        } else if t == "Profiles:" {
+            in_profiles = true;
+        } else if let Some(act) = t.strip_prefix("Active Profile:") {
+            in_profiles = false;
+            active_profile = act.trim().to_string();
+        } else if in_profiles && cur_card.starts_with("alsa_card.") {
+            // Example: output:hdmi-stereo-extra1: Digital Stereo (HDMI 2) Output (sinks: 1, ..., available: yes)
+            if let Some((pname, rest)) = t.split_once(": ") {
+                if pname.starts_with("output:") {
+                    let pdesc = rest
+                        .split(" (sinks:")
+                        .next()
+                        .unwrap_or(rest)
+                        .trim()
+                        .to_string();
+                    let avail = !rest.contains("available: no");
+                    pending.push((pname.trim().to_string(), pdesc, avail));
+                }
+            }
+        }
+    }
+    flush(&mut out, &cur_card, &cur_card_desc, &active_profile, &mut pending);
+    out.sort_by_key(|(_, _, pname, _, avail, _)| {
+        let hdmi_rank = if pname.starts_with("output:hdmi-stereo") {
+            0
+        } else if pname.starts_with("output:hdmi-") {
+            1
+        } else {
+            2
+        };
+        (!*avail, hdmi_rank)
+    });
+    out
+}
+
+fn save_audio_profile(card: &str, profile: &str) {
+    let path = xdg_config_home().join("neotv").join("audio-profile");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&path, format!("{card}\t{profile}\n"));
+}
+
 fn list_pactl_devices(kind: &str) -> Vec<(String, String)> {
     let Some(raw) = run_cmd("pactl", &["list", kind]) else {
         return Vec::new();
@@ -598,8 +689,11 @@ pub fn build_sound_panel() -> GtkBox {
     ];
 
     // Live output device picker via pactl (friendly descriptions)
-    let sinks = list_pactl_devices("sinks");
-    if !sinks.is_empty() {
+    let sinks_cell: Rc<RefCell<Vec<(String, String)>>> =
+        Rc::new(RefCell::new(list_pactl_devices("sinks")));
+    let sink_dd_ref: Rc<RefCell<Option<DropDown>>> = Rc::new(RefCell::new(None));
+    if !sinks_cell.borrow().is_empty() {
+        let sinks = sinks_cell.borrow().clone();
         let default_sink = run_cmd("pactl", &["get-default-sink"])
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
@@ -610,16 +704,164 @@ pub fn build_sound_panel() -> GtkBox {
         let refs: Vec<&str> = sinks.iter().map(|(_, desc)| desc.as_str()).collect();
         let dd = DropDown::new(Some(StringList::new(&refs)), gtk4::Expression::NONE);
         dd.set_selected(sel);
-        let sink_names: Vec<String> = sinks.iter().map(|(name, _)| name.clone()).collect();
+        let s_ref = Rc::clone(&sinks_cell);
         dd.connect_selected_notify(move |d| {
-            if let Some(name) = sink_names.get(d.selected() as usize) {
+            if let Some((name, _)) = s_ref.borrow().get(d.selected() as usize) {
                 let _ = run_cmd("pactl", &["set-default-sink", name]);
+                let _ = run_cmd("pactl", &["set-sink-mute", name, "0"]);
             }
         });
+        *sink_dd_ref.borrow_mut() = Some(dd.clone());
         out_rows.push(make_row_with_widget("Output Device", None, &dd));
     }
 
+    // HDMI / DisplayPort TV audio profile selector (crucial for HP EliteDesk 800 G3 DP->HDMI)
+    let profiles = parse_card_profiles();
+    if !profiles.is_empty() {
+        let prof_labels: Vec<String> = profiles
+            .iter()
+            .map(|(_, card_desc, pname, pdesc, avail, _)| {
+                let tag = if pname.contains("hdmi") { " [HDMI/DP]" } else { "" };
+                let state = if !*avail { " · Unplugged" } else { "" };
+                if card_desc.is_empty() {
+                    format!("{pdesc}{tag}{state}")
+                } else {
+                    format!("{pdesc}{tag}{state}")
+                }
+            })
+            .collect();
+        let prof_refs: Vec<&str> = prof_labels.iter().map(|s| s.as_str()).collect();
+        let active_idx = profiles.iter().position(|(_, _, _, _, _, act)| *act).unwrap_or(0) as u32;
+        let prof_dd = DropDown::new(Some(StringList::new(&prof_refs)), gtk4::Expression::NONE);
+        prof_dd.set_selected(active_idx);
+        let prof_pairs: Vec<(String, String)> = profiles
+            .iter()
+            .map(|(c, _, p, _, _, _)| (c.clone(), p.clone()))
+            .collect();
+        let s_cell_c = Rc::clone(&sinks_cell);
+        let s_dd_c = Rc::clone(&sink_dd_ref);
+        prof_dd.connect_selected_notify(move |d| {
+            if let Some((card, prof)) = prof_pairs.get(d.selected() as usize) {
+                let _ = run_cmd("pactl", &["set-card-profile", card, prof]);
+                save_audio_profile(card, prof);
+                let _ = run_cmd("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"]);
+                let updated = list_pactl_devices("sinks");
+                let def_sink = run_cmd("pactl", &["get-default-sink"])
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                if let Some(target_dd) = s_dd_c.borrow().as_ref()
+                    && !updated.is_empty()
+                {
+                    let refs: Vec<&str> = updated.iter().map(|(_, desc)| desc.as_str()).collect();
+                    target_dd.set_model(Some(&StringList::new(&refs)));
+                    let sel = updated
+                        .iter()
+                        .position(|(n, _)| n == &def_sink)
+                        .unwrap_or(0) as u32;
+                    target_dd.set_selected(sel);
+                }
+                *s_cell_c.borrow_mut() = updated;
+            }
+        });
+        out_rows.push(make_row_with_widget(
+            "Audio Output Profile",
+            Some("Switch between HDMI / DisplayPort TV audio and analog output"),
+            &prof_dd,
+        ));
+    }
+
+    // TV Audio Auto-Detect + Test Tone
+    let tv_status = Label::new(None);
+    tv_status.set_halign(Align::Start);
+    tv_status.set_margin_top(6);
+    tv_status.set_visible(false);
+
+    let tv_actions = GtkBox::new(Orientation::Horizontal, 8);
+    let detect_btn = Button::with_label(tr("Auto-Detect TV"));
+    detect_btn.add_css_class("eon-btn-primary");
+    let test_btn = Button::with_label(tr("Test Sound"));
+    test_btn.add_css_class("eon-btn");
+    tv_actions.append(&detect_btn);
+    tv_actions.append(&test_btn);
+
+    let st_det = tv_status.clone();
+    let det_btn_c = detect_btn.clone();
+    detect_btn.connect_clicked(move |_| {
+        det_btn_c.set_sensitive(false);
+        st_det.set_visible(true);
+        st_det.remove_css_class("eon-status-err");
+        st_det.add_css_class("eon-status-ok");
+        st_det.set_text(tr("Working…"));
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        std::thread::spawn(move || {
+            let helper = [
+                "/usr/libexec/neotv-audio-tv-init",
+                "/workspace/scripts/neotv-audio-tv-init",
+            ]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).is_file())
+            .unwrap_or("neotv-audio-tv-init");
+            let res = run_cmd_status(helper, &["--force"]);
+            let _ = tx.send(res);
+        });
+        let st_r = st_det.clone();
+        let btn_r = det_btn_c.clone();
+        gtk4::glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+            match rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    btn_r.set_sensitive(true);
+                    st_r.set_text(if msg.is_empty() {
+                        tr("TV audio configured.")
+                    } else {
+                        &msg
+                    });
+                    gtk4::glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    btn_r.set_sensitive(true);
+                    st_r.remove_css_class("eon-status-ok");
+                    st_r.add_css_class("eon-status-err");
+                    st_r.set_text(&err);
+                    gtk4::glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    btn_r.set_sensitive(true);
+                    gtk4::glib::ControlFlow::Break
+                }
+            }
+        });
+    });
+
+    let st_tst = tv_status.clone();
+    test_btn.connect_clicked(move |_| {
+        st_tst.set_visible(true);
+        st_tst.remove_css_class("eon-status-err");
+        st_tst.add_css_class("eon-status-ok");
+        st_tst.set_text(tr("Playing test tone..."));
+        std::thread::spawn(|| {
+            if let Ok(mut child) = std::process::Command::new("speaker-test")
+                .args(["-t", "sine", "-f", "440", "-c", "2", "-l", "1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        });
+    });
+
+    out_rows.push(make_row_with_widget(
+        "TV Audio",
+        Some("Automatically detect DisplayPort / HDMI TV audio or test speakers"),
+        &tv_actions,
+    ));
+
     page.append(&make_card(out_rows));
+    page.append(&tv_status);
 
     // Microphone Input
     page.append(&make_group_title("Input (Microphone)"));

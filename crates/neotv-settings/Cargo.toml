@@ -9,3 +9,4 @@ description = "Native NeoTV System Settings ported from EON OS"
 gtk4.workspace = true
 libadwaita.workspace = true
 neotv-core.workspace = true
+serde_json.workspace = true

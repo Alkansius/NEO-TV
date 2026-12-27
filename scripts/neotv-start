@@ -66,6 +66,11 @@ elif command -v pipewire >/dev/null 2>&1; then
     (sleep 0.4 && pipewire-pulse >/dev/null 2>&1 &)
 fi
 
+# Start EON Connect daemon for Sailfish OS smartphone remote playback & volume control.
+if command -v neotv-connect >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x neotv-connect >/dev/null 2>&1; then
+    /usr/bin/neotv-connect >/dev/null 2>&1 &
+fi
+
 # Auto-mount external USB/HDD drives for Nautilus, Music, Video, and Shotwell.
 if command -v udiskie >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x udiskie >/dev/null 2>&1; then
     udiskie --no-tray --automount --no-notify >/dev/null 2>&1 &

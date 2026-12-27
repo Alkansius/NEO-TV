@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Rootless Podman wrapper to build NeoTV.iso inside a privileged Alpine 3.25 container.
 # Keeps all rootfs build artifacts under /tmp/neotv-build inside the container overlay
-# and writes NeoTV.iso + NeoTV.iso.sha256 straight to ./out/.
+# and writes NeoTV.iso + NeoTV.iso.sha256 straight to ./out/ (owned by the host user
+# because rootless container UID 0 maps directly to the calling host UID).
 
 set -euo pipefail
 
@@ -14,13 +15,8 @@ if [ "${#BUILD_ARGS[@]}" -eq 0 ]; then
     BUILD_ARGS=(--clean)
 fi
 
-HOST_UID="$(id -u)"
-HOST_GID="$(id -g)"
-
 podman run --rm --privileged \
     -v "${PROJECT_DIR}:/workspace" \
-    -e HOST_UID="${HOST_UID}" \
-    -e HOST_GID="${HOST_GID}" \
     docker.io/library/alpine:3.25 \
     /bin/sh -ec '
         printf "%s\n" \
@@ -34,5 +30,4 @@ podman run --rm --privileged \
         export BUILD_DIR=/tmp/neotv-build
         export OUT_DIR=/workspace/out
         bash /workspace/scripts/build.sh "$@"
-        chown -R "${HOST_UID}:${HOST_GID}" /workspace/out 2>/dev/null || true
-    ' -- "${BUILD_ARGS[@]}"
+    ' neotv-iso-builder "${BUILD_ARGS[@]}"

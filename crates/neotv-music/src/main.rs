@@ -2229,6 +2229,64 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) {
         });
     }
 
+    // External command-file listener (used by neotv-shell context menu & neotv-connect Sailfish remote)
+    {
+        let st_cmd = state.clone();
+        let w_cmd = widgets.clone();
+        let eng_cmd = engine.clone();
+        let win_cmd = window.clone();
+        let poke_cmd = poke_idle.clone();
+        glib::timeout_add_local(Duration::from_millis(350), move || {
+            let cache_base = std::env::var("XDG_CACHE_HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let h = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                    PathBuf::from(h).join(".cache")
+                });
+            let cmd_path = cache_base.join("neotv").join("music-cmd");
+            if let Ok(raw) = std::fs::read_to_string(&cmd_path) {
+                let _ = std::fs::remove_file(&cmd_path);
+                match raw.trim() {
+                    "now-playing" => {
+                        w_cmd.stack.set_visible_child_name("now-playing");
+                        poke_cmd();
+                        win_cmd.present();
+                    }
+                    "rescan" => {
+                        let roots = library::discover_music_roots();
+                        let unk = pick(
+                            st_cmd.borrow().lang,
+                            "Unknown",
+                            "Невідомо",
+                            "Nieznany",
+                            "Unbekannt",
+                            "Inconnu",
+                        );
+                        st_cmd.borrow_mut().library = library::scan_libraries(&roots, unk);
+                        st_cmd.borrow_mut().drill = DrillState::None;
+                        rebuild_library_list(&st_cmd, &w_cmd, &eng_cmd);
+                    }
+                    "play-pause" => {
+                        toggle_play_pause(&st_cmd, &w_cmd, &eng_cmd);
+                        poke_cmd();
+                    }
+                    "next" => {
+                        play_next(&st_cmd, &w_cmd, &eng_cmd, false);
+                        poke_cmd();
+                    }
+                    "previous" => {
+                        play_prev(&st_cmd, &w_cmd, &eng_cmd);
+                        poke_cmd();
+                    }
+                    _ => {}
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     let _ = Range::static_type();
     window.present();
 }

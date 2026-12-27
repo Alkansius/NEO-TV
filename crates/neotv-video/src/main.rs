@@ -2204,6 +2204,61 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) {
         });
     }
 
+    // External command-file listener (used by neotv-shell context menu & neotv-connect Sailfish remote)
+    {
+        let st_cmd = state.clone();
+        let ui_cmd = ui.clone();
+        let p_cmd = player_ui.clone();
+        let win_cmd = window.clone();
+        glib::timeout_add_local(Duration::from_millis(350), move || {
+            let cache_base = std::env::var("XDG_CACHE_HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let h = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                    PathBuf::from(h).join(".cache")
+                });
+            let cmd_path = cache_base.join("neotv").join("video-cmd");
+            if let Ok(raw) = fs::read_to_string(&cmd_path) {
+                let _ = fs::remove_file(&cmd_path);
+                match raw.trim() {
+                    "player" => {
+                        p_cmd.stack.set_visible_child_name("player");
+                        p_cmd.wake_osd();
+                        win_cmd.present();
+                    }
+                    "rescan" => {
+                        let roots = discover_video_roots();
+                        {
+                            let mut st = st_cmd.borrow_mut();
+                            st.all_items = scan_videos_multi(&roots);
+                            st.roots = roots;
+                        }
+                        rebuild_list(&st_cmd, &ui_cmd);
+                    }
+                    "play-pause" => {
+                        if p_cmd.stack.visible_child_name().as_deref() == Some("player") {
+                            p_cmd.toggle_pause(&st_cmd);
+                        }
+                    }
+                    "next" => {
+                        if p_cmd.stack.visible_child_name().as_deref() == Some("player") {
+                            p_cmd.switch_relative_video(&st_cmd, 1);
+                        }
+                    }
+                    "previous" => {
+                        if p_cmd.stack.visible_child_name().as_deref() == Some("player") {
+                            p_cmd.switch_relative_video(&st_cmd, -1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     window.present();
 }
 

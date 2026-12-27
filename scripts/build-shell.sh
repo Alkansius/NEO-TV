@@ -20,7 +20,7 @@ cargo build --workspace "${CARGO_FLAGS[@]}"
 
 BIN_DIR="/workspace/build/bin"
 mkdir -p "${BIN_DIR}"
-for bin in neotv-shell neotv-settings neotv-music neotv-video; do
+for bin in neotv-shell neotv-settings neotv-music neotv-video neotv-connect; do
     if [ -x "${CARGO_TARGET_DIR}/${PROFILE}/${bin}" ]; then
         cp -f "${CARGO_TARGET_DIR}/${PROFILE}/${bin}" "${BIN_DIR}/${bin}.new"
         chmod 755 "${BIN_DIR}/${bin}.new"

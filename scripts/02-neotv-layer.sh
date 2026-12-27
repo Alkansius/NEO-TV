@@ -14,7 +14,7 @@ source "${SCRIPT_DIR}/lib/common.sh"
 
 require_root "$@"
 
-for req_bin in neotv-shell neotv-settings neotv-music neotv-video; do
+for req_bin in neotv-shell neotv-settings neotv-music neotv-video neotv-connect; do
     [ -x "${PROJECT_DIR}/build/bin/${req_bin}" ] || die \
         "Missing built NeoTV binary: ${PROJECT_DIR}/build/bin/${req_bin}. Build first with ./scripts/build-shell.sh --release"
 done
@@ -145,13 +145,14 @@ mkdir -p \
     "${ROOTFS}/etc/init.d" \
     "${ROOTFS}/etc/conf.d"
 
-for bin in neotv-shell neotv-settings neotv-music neotv-video; do
+for bin in neotv-shell neotv-settings neotv-music neotv-video neotv-connect; do
     install -m 0755 "${PROJECT_DIR}/build/bin/${bin}" "${ROOTFS}/usr/bin/${bin}"
 done
 
 install -m 0755 "${PROJECT_DIR}/scripts/neotv-update.sh" "${ROOTFS}/usr/bin/neotv-update"
 install -m 0755 "${PROJECT_DIR}/scripts/neotv-start" "${ROOTFS}/usr/libexec/neotv-start"
 install -m 0755 "${PROJECT_DIR}/scripts/neotv-hdd-automount" "${ROOTFS}/usr/libexec/neotv-hdd-automount"
+install -m 0755 "${PROJECT_DIR}/scripts/neotv-audio-tv-init" "${ROOTFS}/usr/libexec/neotv-audio-tv-init"
 
 install -m 0644 "${PROJECT_DIR}/share/applications/org.neotv.Video.desktop" \
     "${ROOTFS}/usr/share/applications/org.neotv.Video.desktop"
@@ -165,6 +166,8 @@ install -m 0644 "${PROJECT_DIR}/config/installer-labwc/rc.xml" "${ROOTFS}/etc/ne
 cp -af "${PROJECT_DIR}/config/mpv/." "${ROOTFS}/etc/mpv/"
 install -m 0644 "${PROJECT_DIR}/config/wireplumber/wireplumber.conf.d/51-neotv-bluetooth-hfp.conf" \
     "${ROOTFS}/etc/wireplumber/wireplumber.conf.d/51-neotv-bluetooth-hfp.conf"
+install -m 0644 "${PROJECT_DIR}/config/wireplumber/wireplumber.conf.d/50-neotv-hdmi-tv.conf" \
+    "${ROOTFS}/etc/wireplumber/wireplumber.conf.d/50-neotv-hdmi-tv.conf"
 install -m 0644 "${PROJECT_DIR}/config/xdg-desktop-portal/portals.conf" \
     "${ROOTFS}/usr/share/xdg-desktop-portal/neotv-portals.conf"
 install -m 0644 "${PROJECT_DIR}/config/xdg-desktop-portal/portals.conf" \

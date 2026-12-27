@@ -383,6 +383,14 @@ fn next_photo_for_mode(mode: WpMode, cursor: usize) -> Option<PathBuf> {
     }
 }
 
+pub fn trigger_next_wallpaper() {
+    let path = refresh_file();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&path, format!("{}\n", stamp()));
+}
+
 pub fn spawn_wallpaper_rotator() -> Receiver<PathBuf> {
     let (tx, rx) = mpsc::channel::<PathBuf>();
     thread::Builder::new()
@@ -401,12 +409,32 @@ pub fn spawn_wallpaper_rotator() -> Receiver<PathBuf> {
                 last_mode = mode;
                 last_refresh = refresh;
 
-                if mode != WpMode::Static
+                let chosen_mode = if force_next && mode == WpMode::Static {
+                    let mut locals = Vec::new();
+                    list_images_recursive(Path::new("/usr/share/backgrounds/neotv"), &mut locals, 2);
+                    list_images_recursive(Path::new("/workspace/assets/wallpapers"), &mut locals, 2);
+                    if locals.len() > 1 {
+                        locals.sort();
+                        let next_wp = locals[cursor % locals.len()].clone();
+                        if tx.send(next_wp).is_err() {
+                            break;
+                        }
+                        cursor = cursor.wrapping_add(1);
+                        last_switch = Instant::now();
+                        thread::sleep(Duration::from_secs(POLL_INTERVAL_SECS));
+                        continue;
+                    }
+                    WpMode::Unsplash
+                } else {
+                    mode
+                };
+
+                if chosen_mode != WpMode::Static
                     && (mode_changed
                         || force_next
                         || last_switch.elapsed() >= Duration::from_secs(ROTATE_INTERVAL_SECS))
                 {
-                    if let Some(path) = next_photo_for_mode(mode, cursor) {
+                    if let Some(path) = next_photo_for_mode(chosen_mode, cursor) {
                         if tx.send(path).is_err() {
                             break;
                         }

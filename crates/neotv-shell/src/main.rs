@@ -7,6 +7,7 @@
 //! - Top-right floating clock (`HH:MM`), date (`DD.MM.YYYY`), Wi-Fi & Bluetooth status icons.
 //! - Remote / D-pad / keyboard navigation + mouse hover/click + PipeWire volume keys.
 
+mod context_menu;
 mod power_menu;
 mod wallpaper_rotator;
 mod widgets;
@@ -25,8 +26,8 @@ use gtk4::gio::prelude::{ListModelExt, SettingsExt};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Button, CenterBox, ContentFit, EventControllerKey, EventControllerMotion, Image, Label,
-    Orientation, Overlay, Picture, Window, gio,
+    Align, Button, CenterBox, ContentFit, EventControllerKey, EventControllerMotion, GestureClick,
+    Image, Label, Orientation, Overlay, Picture, Window, gio,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use libadwaita as adw;
@@ -34,6 +35,7 @@ use neotv_core::i18n::{Lang, current_lang, pick};
 use neotv_core::telemetry::{self, NetKind, TelemetrySnapshot};
 use neotv_core::toplevel::{ToplevelClient, ToplevelCmd, ToplevelInfo};
 
+use context_menu::{ContextMenuAction, DockContextMenu};
 use power_menu::PowerMenuBox;
 use widgets::{CalendarWidget, WeatherWidget};
 
@@ -47,8 +49,19 @@ const WALLPAPER_CANDIDATES: &[&str] = &[
     "/usr/share/backgrounds/eon-os/default.png",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppKind {
+    Video,
+    Music,
+    Photos,
+    Browser,
+    Files,
+    Settings,
+}
+
 #[derive(Clone, Copy)]
 struct AppSpec {
+    kind: AppKind,
     tooltip_en: &'static str,
     tooltip_uk: &'static str,
     tooltip_pl: &'static str,
@@ -58,42 +71,35 @@ struct AppSpec {
     app_id_matches: &'static [&'static str],
     icon_candidates: &'static [&'static str],
     fallback_icon: &'static str,
+    pkill_name: &'static str,
 }
 
 const DOCK_APPS: &[AppSpec] = &[
     AppSpec {
-        tooltip_en: "Browser (Epiphany)",
-        tooltip_uk: "Браузер (Epiphany)",
-        tooltip_pl: "Przeglądarka (Epiphany)",
-        tooltip_de: "Browser (Epiphany)",
-        tooltip_fr: "Navigateur (Epiphany)",
-        launch_candidates: &[("epiphany", &[]), ("chromium", &[])],
-        app_id_matches: &["epiphany", "org.gnome.epiphany", "chromium"],
-        icon_candidates: &[
-            "org.gnome.Epiphany",
-            "web-browser",
-            "web-browser-app",
-            "chromium",
+        kind: AppKind::Video,
+        tooltip_en: "Video (mpv)",
+        tooltip_uk: "Відео (mpv)",
+        tooltip_pl: "Wideo (mpv)",
+        tooltip_de: "Video (mpv)",
+        tooltip_fr: "Vidéo (mpv)",
+        launch_candidates: &[
+            ("neotv-video", &[]),
+            ("/workspace/build/bin/neotv-video", &[]),
+            ("mpv", &["--player-operation-mode=pseudo-gui"]),
         ],
-        fallback_icon: "web-browser",
+        app_id_matches: &["neotv-video", "org.neotv.video", "mpv"],
+        icon_candidates: &[
+            "neotv-video",
+            "multimedia-video-player",
+            "io.github.GnomeMpv",
+            "mpv",
+            "video-x-generic",
+        ],
+        fallback_icon: "video-x-generic",
+        pkill_name: "neotv-video",
     },
     AppSpec {
-        tooltip_en: "Photos (Shotwell)",
-        tooltip_uk: "Зображення (Shotwell)",
-        tooltip_pl: "Zdjęcia (Shotwell)",
-        tooltip_de: "Fotos (Shotwell)",
-        tooltip_fr: "Photos (Shotwell)",
-        launch_candidates: &[("shotwell", &[]), ("loupe", &[])],
-        app_id_matches: &["shotwell", "org.gnome.shotwell", "loupe"],
-        icon_candidates: &[
-            "shotwell",
-            "org.gnome.Shotwell",
-            "accessories-image-viewer",
-            "image-viewer",
-        ],
-        fallback_icon: "image-x-generic",
-    },
-    AppSpec {
+        kind: AppKind::Music,
         tooltip_en: "Music",
         tooltip_uk: "Музика",
         tooltip_pl: "Muzyka",
@@ -114,29 +120,46 @@ const DOCK_APPS: &[AppSpec] = &[
             "audio-x-generic",
         ],
         fallback_icon: "audio-x-generic",
+        pkill_name: "neotv-music",
     },
     AppSpec {
-        tooltip_en: "Video (mpv)",
-        tooltip_uk: "Відео (mpv)",
-        tooltip_pl: "Wideo (mpv)",
-        tooltip_de: "Video (mpv)",
-        tooltip_fr: "Vidéo (mpv)",
-        launch_candidates: &[
-            ("neotv-video", &[]),
-            ("/workspace/build/bin/neotv-video", &[]),
-            ("mpv", &["--player-operation-mode=pseudo-gui"]),
-        ],
-        app_id_matches: &["neotv-video", "org.neotv.video", "mpv"],
+        kind: AppKind::Photos,
+        tooltip_en: "Photos (Shotwell)",
+        tooltip_uk: "Зображення (Shotwell)",
+        tooltip_pl: "Zdjęcia (Shotwell)",
+        tooltip_de: "Fotos (Shotwell)",
+        tooltip_fr: "Photos (Shotwell)",
+        launch_candidates: &[("shotwell", &[]), ("loupe", &[])],
+        app_id_matches: &["shotwell", "org.gnome.shotwell", "loupe"],
         icon_candidates: &[
-            "neotv-video",
-            "multimedia-video-player",
-            "io.github.GnomeMpv",
-            "mpv",
-            "video-x-generic",
+            "shotwell",
+            "org.gnome.Shotwell",
+            "accessories-image-viewer",
+            "image-viewer",
         ],
-        fallback_icon: "video-x-generic",
+        fallback_icon: "image-x-generic",
+        pkill_name: "shotwell",
     },
     AppSpec {
+        kind: AppKind::Browser,
+        tooltip_en: "Browser (Epiphany)",
+        tooltip_uk: "Браузер (Epiphany)",
+        tooltip_pl: "Przeglądarka (Epiphany)",
+        tooltip_de: "Browser (Epiphany)",
+        tooltip_fr: "Navigateur (Epiphany)",
+        launch_candidates: &[("epiphany", &[]), ("chromium", &[])],
+        app_id_matches: &["epiphany", "org.gnome.epiphany", "chromium"],
+        icon_candidates: &[
+            "org.gnome.Epiphany",
+            "web-browser",
+            "web-browser-app",
+            "chromium",
+        ],
+        fallback_icon: "web-browser",
+        pkill_name: "epiphany",
+    },
+    AppSpec {
+        kind: AppKind::Files,
         tooltip_en: "Files",
         tooltip_uk: "Файли",
         tooltip_pl: "Pliki",
@@ -150,10 +173,12 @@ const DOCK_APPS: &[AppSpec] = &[
             "system-file-manager",
         ],
         fallback_icon: "folder",
+        pkill_name: "nautilus",
     },
 ];
 
 const SETTINGS_SPEC: AppSpec = AppSpec {
+    kind: AppKind::Settings,
     tooltip_en: "Settings",
     tooltip_uk: "Налаштування",
     tooltip_pl: "Ustawienia",
@@ -171,11 +196,13 @@ const SETTINGS_SPEC: AppSpec = AppSpec {
         "systemsettings",
     ],
     fallback_icon: "preferences-system-symbolic",
+    pkill_name: "neotv-settings",
 };
 
 #[derive(Clone)]
 enum SlotKind {
     Power,
+    Home,
     App(AppSpec),
 }
 
@@ -199,11 +226,14 @@ struct LauncherUi {
     slots: Rc<Vec<DockSlot>>,
     focused_idx: Rc<Cell<usize>>,
     power_menu: PowerMenuBox,
+    context_menu: DockContextMenu,
+    root_overlay: Overlay,
     status: StatusOverlay,
     calendar: CalendarWidget,
     weather: WeatherWidget,
     tracker: Option<ToplevelClient>,
     latest_wins: Rc<RefCell<Vec<ToplevelInfo>>>,
+    lang: Lang,
 }
 
 fn home_dir() -> PathBuf {
@@ -463,6 +493,15 @@ fn build_slot_button(
     let icon_size = if is_power { 22 } else { 30 };
     let icon_name = match &kind {
         SlotKind::Power => "system-shutdown-symbolic".to_string(),
+        SlotKind::Home => resolve_icon_name(
+            &[
+                "preferences-desktop-wallpaper",
+                "user-desktop",
+                "cs-backgrounds",
+                "go-home",
+            ],
+            "user-desktop",
+        ),
         SlotKind::App(spec) => resolve_icon_name(spec.icon_candidates, spec.fallback_icon),
     };
 
@@ -511,25 +550,38 @@ fn build_slot_button(
         .build();
     btn.set_size_request(54, 54);
     btn.add_css_class("neotv-dock-btn");
-    if is_power {
-        btn.add_css_class("is-power");
-        btn.set_tooltip_text(Some(pick(
-            lang,
-            "Power",
-            "Живлення",
-            "Zasilanie",
-            "Energie",
-            "Alimentation",
-        )));
-    } else if let SlotKind::App(spec) = &kind {
-        btn.set_tooltip_text(Some(pick(
-            lang,
-            spec.tooltip_en,
-            spec.tooltip_uk,
-            spec.tooltip_pl,
-            spec.tooltip_de,
-            spec.tooltip_fr,
-        )));
+    match &kind {
+        SlotKind::Power => {
+            btn.add_css_class("is-power");
+            btn.set_tooltip_text(Some(pick(
+                lang,
+                "Power",
+                "Живлення",
+                "Zasilanie",
+                "Energie",
+                "Alimentation",
+            )));
+        }
+        SlotKind::Home => {
+            btn.set_tooltip_text(Some(pick(
+                lang,
+                "Home Screen",
+                "Домашній екран",
+                "Ekran główny",
+                "Startbildschirm",
+                "Écran d'accueil",
+            )));
+        }
+        SlotKind::App(spec) => {
+            btn.set_tooltip_text(Some(pick(
+                lang,
+                spec.tooltip_en,
+                spec.tooltip_uk,
+                spec.tooltip_pl,
+                spec.tooltip_de,
+                spec.tooltip_fr,
+            )));
+        }
     }
 
     DockSlot {
@@ -618,17 +670,396 @@ fn update_running_dots(slots: &[DockSlot], wins: &[ToplevelInfo]) {
     }
 }
 
+fn xdg_cache_home() -> PathBuf {
+    std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".cache"))
+}
+
+fn write_app_cmd(file_name: &str, cmd: &str) {
+    let path = xdg_cache_home().join("neotv").join(file_name);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, format!("{cmd}\n"));
+}
+
+fn spawn_cmd(bin: &str, args: &[&str]) {
+    if let Some(exec_path) = find_in_path(bin) {
+        let _ = Command::new(exec_path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+fn close_app(spec: AppSpec, tracker: Option<&ToplevelClient>, wins: &[ToplevelInfo]) {
+    if let Some(client) = tracker {
+        for w in wins {
+            if matches_app_id(&w.app_id, spec.app_id_matches) {
+                client.send(ToplevelCmd::Close(w.id));
+            }
+        }
+    }
+    if !spec.pkill_name.is_empty() {
+        spawn_cmd("pkill", &["-x", spec.pkill_name]);
+    }
+}
+
+fn find_media_root(subdir: Option<&str>) -> String {
+    for base in ["/media", "/mnt"] {
+        if let Ok(entries) = fs::read_dir(base) {
+            for e in entries.flatten() {
+                let p = e.path();
+                for mdir in ["Media", "media"] {
+                    let m = p.join(mdir);
+                    if m.is_dir() {
+                        if let Some(sub) = subdir {
+                            let sp = m.join(sub);
+                            if sp.is_dir() {
+                                return sp.to_string_lossy().to_string();
+                            }
+                        } else {
+                            return m.to_string_lossy().to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir("/run/media") {
+        for user_dir in entries.flatten() {
+            if let Ok(disks) = fs::read_dir(user_dir.path()) {
+                for disk in disks.flatten() {
+                    for mdir in ["Media", "media"] {
+                        let m = disk.path().join(mdir);
+                        if m.is_dir() {
+                            if let Some(sub) = subdir {
+                                let sp = m.join(sub);
+                                if sp.is_dir() {
+                                    return sp.to_string_lossy().to_string();
+                                }
+                            } else {
+                                return m.to_string_lossy().to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    home_dir().to_string_lossy().to_string()
+}
+
+fn open_settings_panel(panel: &str) {
+    if find_in_path("neotv-settings").is_some() {
+        spawn_cmd("neotv-settings", &[panel]);
+    } else {
+        spawn_cmd("/workspace/build/bin/neotv-settings", &[panel]);
+    }
+}
+
+fn build_context_actions(
+    kind: &SlotKind,
+    lang: Lang,
+    tracker: Option<ToplevelClient>,
+    latest_wins: Rc<RefCell<Vec<ToplevelInfo>>>,
+) -> Option<Vec<ContextMenuAction>> {
+    match kind {
+        SlotKind::Power => None,
+        SlotKind::Home => Some(vec![
+            ContextMenuAction {
+                label_markup: pick(
+                    lang,
+                    "Next wallpaper",
+                    "Наступні шпалери",
+                    "Następna tapeta",
+                    "Nächstes Hintergrundbild",
+                    "Fond d'écran suivant",
+                )
+                .to_string(),
+                action: Box::new(wallpaper_rotator::trigger_next_wallpaper),
+            },
+            ContextMenuAction {
+                label_markup: pick(
+                    lang,
+                    "Customisation",
+                    "Персоналізація",
+                    "Personalizacja",
+                    "Personalisierung",
+                    "Personnalisation",
+                )
+                .to_string(),
+                action: Box::new(|| open_settings_panel("personalization")),
+            },
+            ContextMenuAction {
+                label_markup: pick(
+                    lang,
+                    "Display settings",
+                    "Налаштування дисплея",
+                    "Ustawienia ekranu",
+                    "Anzeigeeinstellungen",
+                    "Paramètres d'affichage",
+                )
+                .to_string(),
+                action: Box::new(|| open_settings_panel("displays")),
+            },
+        ]),
+        SlotKind::App(spec) => {
+            let spec_c = *spec;
+            let tr_close = tracker.clone();
+            let wins_close = latest_wins.clone();
+            let close_lbl = pick(
+                lang,
+                "Close App",
+                "Закрити програму",
+                "Zamknij aplikację",
+                "App schließen",
+                "Fermer l'application",
+            )
+            .to_string();
+            let close_item = ContextMenuAction {
+                label_markup: close_lbl,
+                action: Box::new(move || {
+                    close_app(spec_c, tr_close.as_ref(), &wins_close.borrow());
+                }),
+            };
+
+            match spec.kind {
+                AppKind::Settings => None, // No context menu for Settings
+                AppKind::Video => {
+                    let tr_1 = tracker.clone();
+                    let w_1 = latest_wins.clone();
+                    let tr_2 = tracker;
+                    let w_2 = latest_wins;
+                    Some(vec![
+                        ContextMenuAction {
+                            label_markup: pick(
+                                lang,
+                                "Back to <b>Player</b>",
+                                "До <b>плеєра</b>",
+                                "Wróć do <b>odtwarzacza</b>",
+                                "Zum <b>Player</b>",
+                                "Retour au <b>lecteur</b>",
+                            )
+                            .to_string(),
+                            action: Box::new(move || {
+                                write_app_cmd("video-cmd", "player");
+                                launch_or_activate(&spec_c, tr_1.as_ref(), &w_1.borrow());
+                            }),
+                        },
+                        ContextMenuAction {
+                            label_markup: pick(
+                                lang,
+                                "Update library",
+                                "Оновити бібліотеку",
+                                "Aktualizuj bibliotekę",
+                                "Bibliothek aktualisieren",
+                                "Mettre à jour la bibliothèque",
+                            )
+                            .to_string(),
+                            action: Box::new(move || {
+                                write_app_cmd("video-cmd", "rescan");
+                                launch_or_activate(&spec_c, tr_2.as_ref(), &w_2.borrow());
+                            }),
+                        },
+                        close_item,
+                    ])
+                }
+                AppKind::Music => {
+                    let tr_1 = tracker.clone();
+                    let w_1 = latest_wins.clone();
+                    let tr_2 = tracker;
+                    let w_2 = latest_wins;
+                    Some(vec![
+                        ContextMenuAction {
+                            label_markup: pick(
+                                lang,
+                                "Back to <b>Now Playing</b>",
+                                "До <b>Відтворюється зараз</b>",
+                                "Wróć do <b>Teraz odtwarzane</b>",
+                                "Zu <b>Wird abgespielt</b>",
+                                "Retour à <b>En cours</b>",
+                            )
+                            .to_string(),
+                            action: Box::new(move || {
+                                write_app_cmd("music-cmd", "now-playing");
+                                launch_or_activate(&spec_c, tr_1.as_ref(), &w_1.borrow());
+                            }),
+                        },
+                        ContextMenuAction {
+                            label_markup: pick(
+                                lang,
+                                "Update library",
+                                "Оновити бібліотеку",
+                                "Aktualizuj bibliotekę",
+                                "Bibliothek aktualisieren",
+                                "Mettre à jour la bibliothèque",
+                            )
+                            .to_string(),
+                            action: Box::new(move || {
+                                write_app_cmd("music-cmd", "rescan");
+                                launch_or_activate(&spec_c, tr_2.as_ref(), &w_2.borrow());
+                            }),
+                        },
+                        close_item,
+                    ])
+                }
+                AppKind::Photos => {
+                    let tr_1 = tracker;
+                    let w_1 = latest_wins;
+                    Some(vec![
+                        ContextMenuAction {
+                            label_markup: pick(
+                                lang,
+                                "Open <b>Photos</b>",
+                                "Відкрити <b>Зображення</b>",
+                                "Otwórz <b>Zdjęcia</b>",
+                                "<b>Fotos</b> öffnen",
+                                "Ouvrir <b>Photos</b>",
+                            )
+                            .to_string(),
+                            action: Box::new(move || {
+                                launch_or_activate(&spec_c, tr_1.as_ref(), &w_1.borrow());
+                            }),
+                        },
+                        ContextMenuAction {
+                            label_markup: pick(
+                                lang,
+                                "Pictures folder",
+                                "Папка зображень",
+                                "Folder zdjęć",
+                                "Bilderordner",
+                                "Dossier Images",
+                            )
+                            .to_string(),
+                            action: Box::new(|| {
+                                let dir = find_media_root(Some("Pictures"));
+                                spawn_cmd("nautilus", &[&dir]);
+                            }),
+                        },
+                        close_item,
+                    ])
+                }
+                AppKind::Browser => Some(vec![
+                    ContextMenuAction {
+                        label_markup: pick(
+                            lang,
+                            "New Window",
+                            "Нове вікно",
+                            "Nowe okno",
+                            "Neues Fenster",
+                            "Nouvelle fenêtre",
+                        )
+                        .to_string(),
+                        action: Box::new(|| spawn_cmd("epiphany", &["--new-window"])),
+                    },
+                    ContextMenuAction {
+                        label_markup: pick(
+                            lang,
+                            "Incognito Window",
+                            "Приватне вікно",
+                            "Okno prywatne",
+                            "Privates Fenster",
+                            "Navigation privée",
+                        )
+                        .to_string(),
+                        action: Box::new(|| spawn_cmd("epiphany", &["--incognito-mode"])),
+                    },
+                    close_item,
+                ]),
+                AppKind::Files => Some(vec![
+                    ContextMenuAction {
+                        label_markup: pick(
+                            lang,
+                            "Media folder",
+                            "Папка Media",
+                            "Folder Media",
+                            "Media-Ordner",
+                            "Dossier Media",
+                        )
+                        .to_string(),
+                        action: Box::new(|| {
+                            let dir = find_media_root(None);
+                            spawn_cmd("nautilus", &[&dir]);
+                        }),
+                    },
+                    ContextMenuAction {
+                        label_markup: pick(
+                            lang,
+                            "Disks",
+                            "Диски",
+                            "Dyski",
+                            "Laufwerke",
+                            "Disques",
+                        )
+                        .to_string(),
+                        action: Box::new(|| spawn_cmd("gnome-disks", &[])),
+                    },
+                    close_item,
+                ]),
+            }
+        }
+    }
+}
+
+fn open_slot_menu(ui: &LauncherUi, idx: usize) -> bool {
+    let Some(slot) = ui.slots.get(idx) else {
+        return false;
+    };
+    let Some(items) = build_context_actions(
+        &slot.kind,
+        ui.lang,
+        ui.tracker.clone(),
+        ui.latest_wins.clone(),
+    ) else {
+        return false;
+    };
+    let top_y = slot
+        .btn
+        .compute_bounds(&ui.root_overlay)
+        .map(|b| (b.y() as i32) - 4)
+        .unwrap_or(140)
+        .clamp(24, 540);
+    ui.power_menu.close();
+    ui.context_menu.open_at(top_y, items);
+    true
+}
+
+fn minimize_all_windows(tracker: Option<&ToplevelClient>, wins: &[ToplevelInfo]) -> bool {
+    let Some(client) = tracker else {
+        return false;
+    };
+    let mut minimized_any = false;
+    for w in wins {
+        if !w.minimized {
+            client.send(ToplevelCmd::Minimize(w.id));
+            minimized_any = true;
+        }
+    }
+    minimized_any
+}
+
 fn build_launcher_ui(mon_h: i32, tracker: Option<ToplevelClient>) -> (gtk4::Box, LauncherUi) {
     let lang = current_lang();
     let dock_margin_v = ((mon_h as f64) * 0.11).round().clamp(56.0, 128.0) as i32;
 
-    let mut slots_vec = Vec::with_capacity(2 + DOCK_APPS.len());
+    let mut slots_vec = Vec::with_capacity(3 + DOCK_APPS.len());
     let power_slot = build_slot_button(SlotKind::Power, true, lang);
     slots_vec.push(power_slot.clone());
 
-    let apps_box = gtk4::Box::new(Orientation::Vertical, 16);
+    let apps_box = gtk4::Box::new(Orientation::Vertical, 14);
     apps_box.set_valign(Align::Center);
     apps_box.set_halign(Align::Center);
+
+    let home_slot = build_slot_button(SlotKind::Home, false, lang);
+    apps_box.append(&home_slot.btn);
+    slots_vec.push(home_slot);
+
     for &spec in DOCK_APPS {
         let slot = build_slot_button(SlotKind::App(spec), false, lang);
         apps_box.append(&slot.btn);
@@ -651,6 +1082,7 @@ fn build_launcher_ui(mon_h: i32, tracker: Option<ToplevelClient>) -> (gtk4::Box,
     dock_pill.set_end_widget(Some(&settings_slot.btn));
 
     let power_menu = PowerMenuBox::new(dock_margin_v, lang);
+    let context_menu = DockContextMenu::new();
     let (status_box, status) = build_status_overlay();
     let calendar = CalendarWidget::new(lang);
     let weather = WeatherWidget::new();
@@ -667,6 +1099,7 @@ fn build_launcher_ui(mon_h: i32, tracker: Option<ToplevelClient>) -> (gtk4::Box,
     root_overlay.set_child(Some(&scrim));
     root_overlay.add_overlay(&dock_pill);
     root_overlay.add_overlay(power_menu.widget());
+    root_overlay.add_overlay(context_menu.widget());
     root_overlay.add_overlay(&status_box);
     root_overlay.add_overlay(calendar.widget());
     root_overlay.add_overlay(weather.widget());
@@ -680,33 +1113,75 @@ fn build_launcher_ui(mon_h: i32, tracker: Option<ToplevelClient>) -> (gtk4::Box,
     let focused_idx = Rc::new(Cell::new(0));
     let latest_wins = Rc::new(RefCell::new(Vec::new()));
 
-    // Start with focus ring on Power slot (matches the Figma mockup).
     apply_dock_focus(&slots, 0);
 
+    let ui = LauncherUi {
+        slots: slots.clone(),
+        focused_idx: focused_idx.clone(),
+        power_menu: power_menu.clone(),
+        context_menu: context_menu.clone(),
+        root_overlay: root_overlay.clone(),
+        status,
+        calendar,
+        weather,
+        tracker: tracker.clone(),
+        latest_wins: latest_wins.clone(),
+        lang,
+    };
+
     for (idx, slot) in slots.iter().enumerate() {
-        let pm_c = power_menu.clone();
-        let focused_c = focused_idx.clone();
-        let slots_c = slots.clone();
-        let tracker_c = tracker.clone();
-        let wins_c = latest_wins.clone();
+        let ui_click = ui.clone();
         let kind_c = slot.kind.clone();
         slot.btn.connect_clicked(move |_| {
-            focused_c.set(idx);
-            apply_dock_focus(&slots_c, idx);
+            ui_click.focused_idx.set(idx);
+            apply_dock_focus(&ui_click.slots, idx);
             match &kind_c {
                 SlotKind::Power => {
-                    if pm_c.is_revealed() {
-                        pm_c.close();
+                    ui_click.context_menu.close();
+                    if ui_click.power_menu.is_revealed() {
+                        ui_click.power_menu.close();
                     } else {
-                        pm_c.open();
+                        ui_click.power_menu.open();
+                    }
+                }
+                SlotKind::Home => {
+                    ui_click.power_menu.close();
+                    if !minimize_all_windows(
+                        ui_click.tracker.as_ref(),
+                        &ui_click.latest_wins.borrow(),
+                    ) {
+                        if ui_click.context_menu.is_revealed() {
+                            ui_click.context_menu.close();
+                        } else {
+                            open_slot_menu(&ui_click, idx);
+                        }
+                    } else {
+                        ui_click.context_menu.close();
                     }
                 }
                 SlotKind::App(spec) => {
-                    pm_c.close();
-                    launch_or_activate(spec, tracker_c.as_ref(), &wins_c.borrow());
+                    ui_click.power_menu.close();
+                    ui_click.context_menu.close();
+                    launch_or_activate(
+                        spec,
+                        ui_click.tracker.as_ref(),
+                        &ui_click.latest_wins.borrow(),
+                    );
                 }
             }
         });
+
+        // Right-click opens thematic context menu for Home & all apps except Settings.
+        let rclick = GestureClick::new();
+        rclick.set_button(3);
+        let ui_rc = ui.clone();
+        rclick.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            ui_rc.focused_idx.set(idx);
+            apply_dock_focus(&ui_rc.slots, idx);
+            open_slot_menu(&ui_rc, idx);
+        });
+        slot.btn.add_controller(rclick);
 
         let motion = EventControllerMotion::new();
         let focused_m = focused_idx.clone();
@@ -717,17 +1192,6 @@ fn build_launcher_ui(mon_h: i32, tracker: Option<ToplevelClient>) -> (gtk4::Box,
         });
         slot.btn.add_controller(motion);
     }
-
-    let ui = LauncherUi {
-        slots,
-        focused_idx,
-        power_menu,
-        status,
-        calendar,
-        weather,
-        tracker,
-        latest_wins,
-    };
 
     (root, ui)
 }
@@ -758,6 +1222,28 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
             }
         }
 
+        if ui_c.context_menu.is_revealed() {
+            match key {
+                Key::Up | Key::KP_Up | Key::k => {
+                    ui_c.context_menu.move_focus(-1);
+                    return glib::Propagation::Stop;
+                }
+                Key::Down | Key::KP_Down | Key::j => {
+                    ui_c.context_menu.move_focus(1);
+                    return glib::Propagation::Stop;
+                }
+                Key::Return | Key::KP_Enter | Key::space => {
+                    ui_c.context_menu.activate_focused();
+                    return glib::Propagation::Stop;
+                }
+                Key::Left | Key::KP_Left | Key::Escape | Key::BackSpace | Key::Back => {
+                    ui_c.context_menu.close();
+                    return glib::Propagation::Stop;
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+        }
+
         let len = ui_c.slots.len() as i32;
         match key {
             Key::Up | Key::KP_Up | Key::k | Key::ChannelUp => {
@@ -772,9 +1258,14 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
                 apply_dock_focus(&ui_c.slots, next);
                 glib::Propagation::Stop
             }
-            Key::Right | Key::KP_Right => {
-                if ui_c.focused_idx.get() == 0 {
+            Key::Right | Key::KP_Right | Key::Menu => {
+                let idx = ui_c.focused_idx.get();
+                if idx == 0 {
+                    ui_c.context_menu.close();
                     ui_c.power_menu.open();
+                    return glib::Propagation::Stop;
+                }
+                if open_slot_menu(&ui_c, idx) {
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
@@ -784,6 +1275,14 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
                 if let Some(slot) = ui_c.slots.get(idx) {
                     match &slot.kind {
                         SlotKind::Power => ui_c.power_menu.open(),
+                        SlotKind::Home => {
+                            if !minimize_all_windows(
+                                ui_c.tracker.as_ref(),
+                                &ui_c.latest_wins.borrow(),
+                            ) {
+                                open_slot_menu(&ui_c, idx);
+                            }
+                        }
                         SlotKind::App(spec) => {
                             launch_or_activate(
                                 spec,
@@ -798,6 +1297,7 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
             Key::PowerOff => {
                 ui_c.focused_idx.set(0);
                 apply_dock_focus(&ui_c.slots, 0);
+                ui_c.context_menu.close();
                 ui_c.power_menu.open();
                 glib::Propagation::Stop
             }

@@ -2,6 +2,7 @@ pub mod admin;
 pub mod hardware;
 pub mod network;
 pub mod personal;
+pub mod phone;
 
 use std::env;
 use std::path::PathBuf;

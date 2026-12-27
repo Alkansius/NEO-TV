@@ -5,6 +5,8 @@ members = [
     "crates/neotv-settings",
     "crates/neotv-music",
     "crates/neotv-video",
+    "crates/eon-connect-proto",
+    "crates/neotv-connect",
 ]
 resolver = "3"
 

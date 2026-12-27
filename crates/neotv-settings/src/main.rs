@@ -88,6 +88,12 @@ const PANELS: &[PanelSpec] = &[
         keywords: "bluetooth wireless headphones mouse speaker pair devices блютуз навушники",
     },
     PanelSpec {
+        id: "myphone",
+        title: "My Phone",
+        icon: "phone",
+        keywords: "phone sailfish eon connect remote media volume телефон пульт керування",
+    },
+    PanelSpec {
         id: "datetime",
         title: "Date & Time",
         icon: "preferences-system-time",
@@ -112,6 +118,7 @@ fn build_panel_widget(panel_id: &str) -> GtkBox {
         "power" => panels::hardware::build_power_panel(),
         "network" => panels::network::build_network_panel(),
         "bluetooth" => panels::network::build_bluetooth_panel(),
+        "myphone" => panels::phone::build_myphone_panel(),
         "datetime" => panels::admin::build_datetime_panel(),
         "system" => panels::admin::build_system_panel(),
         _ => panels::admin::build_system_panel(),
@@ -127,6 +134,7 @@ fn find_panel_spec(id: &str) -> Option<PanelSpec> {
         "display" | "monitor" | "monitors" | "scale" => "displays",
         "audio" => "sound",
         "touchpad" => "mouse",
+        "phone" | "connect" | "sailfish" | "eon-connect" => "myphone",
         "about" => "system",
         other => other,
     };

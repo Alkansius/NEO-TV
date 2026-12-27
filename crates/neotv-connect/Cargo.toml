@@ -1,0 +1,11 @@
+[package]
+name = "neotv-connect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "EON Connect daemon for NeoTV (Sailfish OS smartphone remote playback & volume control)"
+
+[dependencies]
+eon-connect-proto = { path = "../eon-connect-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true

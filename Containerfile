@@ -42,11 +42,13 @@ RUN apk update && apk add --no-cache \
     gst-plugins-ugly \
     gst-libav \
     pipewire \
+    pipewire-tools \
     pipewire-pulse \
     pipewire-alsa \
     pipewire-spa-bluez \
     wireplumber \
     wireplumber-logind \
+    alsa-utils \
     epiphany \
     epiphany-lang \
     shotwell \
