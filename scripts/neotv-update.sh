@@ -276,6 +276,13 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$PENDING_MIGRATION" -eq 1 
         fi
         [ -f "${SRC}/scripts/neotv-hdd-automount" ] && install -m 0755 "${SRC}/scripts/neotv-hdd-automount" /usr/libexec/neotv-hdd-automount
         [ -f "${SRC}/scripts/neotv-audio-tv-init" ] && install -m 0755 "${SRC}/scripts/neotv-audio-tv-init" /usr/libexec/neotv-audio-tv-init
+        [ -f "${SRC}/scripts/neotv-start" ] && install -m 0755 "${SRC}/scripts/neotv-start" /usr/libexec/neotv-start
+        if [ -f "${SRC}/config/system/99-neotv-performance.conf" ]; then
+            mkdir -p /etc/sysctl.d
+            install -m 0644 "${SRC}/config/system/99-neotv-performance.conf" /etc/sysctl.d/99-neotv-performance.conf
+            command -v sysctl >/dev/null 2>&1 && sysctl -p /etc/sysctl.d/99-neotv-performance.conf >/dev/null 2>&1 || true
+        fi
+        pkill -x localsearch-3 2>/dev/null || true
         if [ -f "${SRC}/scripts/neotv-support" ]; then
             if [ ! -f /usr/libexec/neotv-support ] || ! cmp -s "${SRC}/scripts/neotv-support" /usr/libexec/neotv-support 2>/dev/null; then
                 NEED_SUPPORT_RESTART=1

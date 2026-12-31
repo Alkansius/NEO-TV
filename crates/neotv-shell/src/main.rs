@@ -21,11 +21,12 @@ mod xmb;
 
 use std::cell::{Cell, RefCell};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,10 +53,8 @@ use xmb::{XmbCallbacks, XmbContent, XmbSection};
 const APP_ID: &str = "org.neotv.Shell";
 const SHELL_CSS: &str = include_str!("../style.css");
 
-const SLOT_SIZE: i32 = 68;
-const SLOT_GAP: i32 = 24;
-const SLOT_PITCH: f64 = (SLOT_SIZE + SLOT_GAP) as f64;
-const ANCHOR_X: f64 = 124.0;
+const SLOT_GAP: i32 = 34;
+const ANCHOR_TEXT_X: f64 = 136.0;
 
 const WALLPAPER_CANDIDATES: &[&str] = &[
     "/workspace/assets/wallpapers/default.png",
@@ -73,6 +72,7 @@ enum AppKind {
     Settings,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct AppSpec {
     kind: AppKind,
@@ -246,7 +246,7 @@ struct BarAnimator {
     start_y: Rc<Cell<f64>>,
     tgt_x: Rc<Cell<f64>>,
     tgt_y: Rc<Cell<f64>>,
-    start_at: Rc<Cell<Instant>>,
+    start_frame_us: Rc<Cell<Option<i64>>>,
     duration_secs: Rc<Cell<f64>>,
     running: Rc<Cell<bool>>,
     on_frame: BarFrameCb,
@@ -264,8 +264,8 @@ impl BarAnimator {
             start_y: Rc::new(Cell::new(init_y)),
             tgt_x: Rc::new(Cell::new(init_x)),
             tgt_y: Rc::new(Cell::new(init_y)),
-            start_at: Rc::new(Cell::new(Instant::now())),
-            duration_secs: Rc::new(Cell::new(0.32)),
+            start_frame_us: Rc::new(Cell::new(None)),
+            duration_secs: Rc::new(Cell::new(0.22)),
             running: Rc::new(Cell::new(false)),
             on_frame: Rc::new(RefCell::new(None)),
         }
@@ -282,6 +282,7 @@ impl BarAnimator {
         self.start_y.set(y);
         self.tgt_x.set(x);
         self.tgt_y.set(y);
+        self.start_frame_us.set(None);
         self.fixed.move_(&self.bar, x, y);
         if let Some(cb) = self.on_frame.borrow().as_ref() {
             cb(x, y);
@@ -299,9 +300,8 @@ impl BarAnimator {
         self.start_y.set(sy);
         self.tgt_x.set(x);
         self.tgt_y.set(y);
-        self.start_at.set(Instant::now());
-        // Snappy horizontal carousel hops synced to compositor vblank.
-        self.duration_secs.set(0.24);
+        self.start_frame_us.set(None);
+        self.duration_secs.set(0.22);
         if self.running.get() {
             return;
         }
@@ -314,14 +314,21 @@ impl BarAnimator {
         let start_y = self.start_y.clone();
         let tgt_x = self.tgt_x.clone();
         let tgt_y = self.tgt_y.clone();
-        let start_at = self.start_at.clone();
+        let start_frame_us = self.start_frame_us.clone();
         let duration_secs = self.duration_secs.clone();
         let running = self.running.clone();
         let on_frame = self.on_frame.clone();
-        self.bar.add_tick_callback(move |_, _| {
+        self.bar.add_tick_callback(move |_, clock| {
+            let now = clock.frame_time();
+            let start = match start_frame_us.get() {
+                Some(s) => s,
+                None => {
+                    start_frame_us.set(Some(now));
+                    now
+                }
+            };
             let dur = duration_secs.get().max(0.05);
-            let t = (start_at.get().elapsed().as_secs_f64() / dur).clamp(0.0, 1.0);
-            // Smooth cubic ease-out synced to compositor vblank.
+            let t = (((now - start) as f64 / 1_000_000.0) / dur).clamp(0.0, 1.0);
             let eased = 1.0 - (1.0 - t).powi(3);
             let sx = start_x.get();
             let sy = start_y.get();
@@ -342,6 +349,7 @@ impl BarAnimator {
                 if let Some(cb) = on_frame.borrow().as_ref() {
                     cb(tx, ty);
                 }
+                start_frame_us.set(None);
                 running.set(false);
                 glib::ControlFlow::Break
             } else {
@@ -355,11 +363,13 @@ impl BarAnimator {
 struct LauncherUi {
     shell_win: Window,
     desktop_focused: Rc<Cell<bool>>,
+    overlay_active: Rc<Cell<bool>>,
     launch_grace_until: Rc<Cell<Option<Instant>>>,
     slots: Rc<Vec<DockSlot>>,
     focused_idx: Rc<Cell<usize>>,
     bar_anim: BarAnimator,
     scrim: gtk4::Box,
+    scrim_dim: gtk4::Box,
     xmb_content: XmbContent,
     backdrop: ArtistBackdrop,
     last_desktop_wp: Rc<RefCell<Option<PathBuf>>>,
@@ -390,8 +400,13 @@ impl LauncherUi {
     fn target_bar_pos(&self, idx: usize) -> (f64, f64) {
         let (_, h) = self.screen_dims();
         let raised_y = ((h as f64) * 0.22).round().clamp(112.0, 240.0);
-        let x = ANCHOR_X - (idx as f64) * SLOT_PITCH;
-        (x, raised_y)
+        let rel_x = self
+            .slots
+            .get(idx)
+            .and_then(|s| s.wrap.compute_bounds(&self.bar_anim.bar))
+            .map(|b| b.x() as f64)
+            .unwrap_or_else(|| (idx as f64) * 140.0);
+        (ANCHOR_TEXT_X - rel_x, raised_y)
     }
 
     fn sync_bar_chrome(&self) {
@@ -442,8 +457,7 @@ impl LauncherUi {
         {
             return (bounds.x() + bounds.width() * 0.5).round() as i32;
         }
-        let (tx, _) = self.target_bar_pos(idx);
-        (tx + (idx as f64) * SLOT_PITCH + (SLOT_SIZE as f64) * 0.5).round() as i32
+        (ANCHOR_TEXT_X + 52.0).round() as i32
     }
 
     fn open_power_popup(&self, idx: usize) {
@@ -451,11 +465,66 @@ impl LauncherUi {
         let cx = self.slot_center_x(idx);
         let (_, ty) = self.target_bar_pos(idx);
         self.context_menu.close();
-        self.power_menu.open_below_bar(cx, sw, ty.round() as i32 + 92);
+        self.power_menu.open_below_bar(cx, sw, ty.round() as i32 + 78);
+    }
+}
+
+fn set_overlay_active(ui: &LauncherUi, active: bool) {
+    if ui.overlay_active.get() == active {
+        return;
+    }
+    ui.overlay_active.set(active);
+    if active {
+        ui.power_menu.close();
+        ui.context_menu.close();
+        ui.shell_win.add_css_class("is-overlay");
+        ui.scrim.add_css_class("is-overlay");
+        ui.backdrop.set_visible(false);
+        ui.xmb_content.refresh_resume_items();
+        if gtk4_layer_shell::is_supported() {
+            ui.shell_win.set_layer(Layer::Overlay);
+            ui.shell_win.set_keyboard_mode(KeyboardMode::Exclusive);
+        }
+        ui.desktop_focused.set(true);
+        let (tx, ty) = ui.target_bar_pos(ui.focused_idx.get());
+        ui.bar_anim.snap_to(tx, ty);
+        ui.sync_bar_chrome();
+    } else {
+        ui.power_menu.close();
+        ui.context_menu.close();
+        ui.shell_win.remove_css_class("is-overlay");
+        ui.scrim.remove_css_class("is-overlay");
+        ui.backdrop.set_visible(true);
+        let has_visible = ui.latest_wins.borrow().iter().any(|w| !w.minimized);
+        if has_visible {
+            sync_desktop_remote_focus(ui, true);
+        } else {
+            ui.desktop_focused.set(true);
+            if gtk4_layer_shell::is_supported() {
+                ui.shell_win.set_layer(Layer::Top);
+                ui.shell_win.set_keyboard_mode(KeyboardMode::Exclusive);
+            }
+        }
+    }
+}
+
+fn toggle_overlay(ui: &LauncherUi) {
+    if ui.overlay_active.get() {
+        set_overlay_active(ui, false);
+        return;
+    }
+    let has_visible = ui.latest_wins.borrow().iter().any(|w| !w.minimized);
+    if has_visible {
+        set_overlay_active(ui, true);
+    } else if ui.xmb_content.is_in_drill() {
+        ui.xmb_content.reset_to_root();
     }
 }
 
 fn sync_desktop_remote_focus(ui: &LauncherUi, has_visible_app: bool) {
+    if ui.overlay_active.get() {
+        return;
+    }
     let want_desktop = !has_visible_app;
     if ui.desktop_focused.get() == want_desktop {
         return;
@@ -478,6 +547,9 @@ fn sync_desktop_remote_focus(ui: &LauncherUi, has_visible_app: bool) {
 }
 
 fn yield_focus_to_app(ui: &LauncherUi) {
+    if ui.overlay_active.get() {
+        set_overlay_active(ui, false);
+    }
     ui.launch_grace_until
         .set(Some(Instant::now() + Duration::from_millis(1500)));
     sync_desktop_remote_focus(ui, true);
@@ -531,6 +603,7 @@ fn register_icon_search_paths(theme: &gtk4::IconTheme) {
     }
 }
 
+#[allow(dead_code)]
 fn resolve_icon_name(candidates: &[&str], fallback: &str) -> String {
     if let Some(display) = gtk4::gdk::Display::default() {
         let theme = gtk4::IconTheme::for_display(&display);
@@ -861,80 +934,52 @@ fn find_media_root(subdir: Option<&str>) -> String {
 
 fn build_slot_button(kind: SlotKind, lang: Lang) -> DockSlot {
     let is_power = matches!(kind, SlotKind::Power);
-    let icon_size = if is_power { 26 } else { 34 };
-    let icon_name = match &kind {
-        SlotKind::Power => "system-shutdown-symbolic".to_string(),
-        SlotKind::App(spec) => resolve_icon_name(spec.icon_candidates, spec.fallback_icon),
+    let text = match &kind {
+        SlotKind::Power => pick(lang, "Power", "Живлення", "Zasilanie", "Energie", "Alimentation"),
+        SlotKind::App(spec) => match spec.kind {
+            AppKind::Video => pick(lang, "Video", "Відео", "Wideo", "Video", "Vidéo"),
+            AppKind::Music => pick(lang, "Music", "Музика", "Muzyka", "Musik", "Musique"),
+            AppKind::Photos => pick(lang, "Photos", "Зображення", "Zdjęcia", "Fotos", "Photos"),
+            AppKind::Files => pick(lang, "Files", "Файли", "Pliki", "Dateien", "Fichiers"),
+            AppKind::Settings => pick(
+                lang,
+                "Settings",
+                "Налаштування",
+                "Ustawienia",
+                "Einstellungen",
+                "Paramètres",
+            ),
+        },
     };
 
-    let img = Image::from_icon_name(&icon_name);
-    img.set_pixel_size(icon_size);
-    img.set_halign(Align::Center);
-    img.set_valign(Align::Center);
-    img.set_hexpand(true);
-    img.set_vexpand(true);
-    if is_power {
-        img.add_css_class("neotv-power-icon");
-    } else {
-        img.add_css_class("neotv-app-icon");
-    }
-
-    let disc = gtk4::Box::new(Orientation::Vertical, 0);
-    disc.set_size_request(54, 54);
-    disc.set_halign(Align::Center);
-    disc.set_valign(Align::Center);
-    disc.add_css_class(if is_power {
-        "neotv-power-disc"
-    } else {
-        "neotv-dock-disc"
-    });
-    disc.append(&img);
+    let lbl = Label::new(Some(text));
+    lbl.add_css_class("neotv-dock-text");
+    lbl.set_halign(Align::Start);
+    lbl.set_valign(Align::Center);
 
     let running_dot = gtk4::Box::new(Orientation::Vertical, 0);
-    running_dot.set_size_request(6, 6);
+    running_dot.set_size_request(5, 5);
     running_dot.set_halign(Align::Center);
     running_dot.set_valign(Align::End);
     running_dot.add_css_class("neotv-running-dot");
     running_dot.set_visible(false);
 
     let overlay = Overlay::new();
-    overlay.set_halign(Align::Center);
+    overlay.set_halign(Align::Start);
     overlay.set_valign(Align::Center);
-    overlay.set_child(Some(&disc));
+    overlay.set_child(Some(&lbl));
     overlay.add_overlay(&running_dot);
 
     let btn = Button::builder()
         .child(&overlay)
         .has_frame(false)
         .can_focus(false)
-        .halign(Align::Center)
+        .halign(Align::Start)
         .valign(Align::Center)
         .build();
-    btn.set_size_request(SLOT_SIZE, SLOT_SIZE);
     btn.add_css_class("neotv-dock-btn");
-
-    match &kind {
-        SlotKind::Power => {
-            btn.add_css_class("is-power");
-            btn.set_tooltip_text(Some(pick(
-                lang,
-                "Power",
-                "Живлення",
-                "Zasilanie",
-                "Energie",
-                "Alimentation",
-            )));
-        }
-        SlotKind::App(spec) => {
-            btn.set_tooltip_text(Some(pick(
-                lang,
-                spec.tooltip_en,
-                spec.tooltip_uk,
-                spec.tooltip_pl,
-                spec.tooltip_de,
-                spec.tooltip_fr,
-            )));
-        }
+    if is_power {
+        btn.add_css_class("is-power");
     }
 
     let chevron = Label::new(Some("⌄"));
@@ -944,7 +989,6 @@ fn build_slot_button(kind: SlotKind, lang: Lang) -> DockSlot {
 
     let wrap = gtk4::Box::new(Orientation::Vertical, 0);
     wrap.add_css_class("neotv-xmb-slot");
-    wrap.set_size_request(SLOT_SIZE, SLOT_SIZE + 18);
     wrap.set_valign(Align::Start);
     wrap.append(&btn);
     wrap.append(&chevron);
@@ -1024,15 +1068,23 @@ fn update_status_overlay(status: &StatusOverlay, snap: &TelemetrySnapshot) {
     }
 }
 
-fn update_running_dots(slots: &[DockSlot], wins: &[ToplevelInfo]) {
+fn update_running_dots(slots: &[DockSlot], wins: &[ToplevelInfo]) -> (bool, bool) {
+    let mut music_run = false;
+    let mut video_run = false;
     for slot in slots {
         if let SlotKind::App(spec) = &slot.kind {
             let active = wins
                 .iter()
                 .any(|w| matches_app_id(&w.app_id, spec.app_id_matches));
             slot.running_dot.set_visible(active);
+            match spec.kind {
+                AppKind::Music => music_run |= active,
+                AppKind::Video => video_run |= active,
+                _ => {}
+            }
         }
     }
+    (music_run, video_run)
 }
 
 fn build_context_actions(kind: &SlotKind, ui: &LauncherUi) -> Option<Vec<ContextMenuAction>> {
@@ -1242,7 +1294,7 @@ fn open_slot_menu(ui: &LauncherUi, idx: usize) -> bool {
     let (_, ty) = ui.target_bar_pos(idx);
     ui.power_menu.close();
     ui.context_menu
-        .open_below_bar(cx, sw, ty.round() as i32 + 92, items);
+        .open_below_bar(cx, sw, ty.round() as i32 + 78, items);
     true
 }
 
@@ -1286,7 +1338,7 @@ fn build_launcher_ui(
     bar_fixed.set_can_target(true);
 
     let init_idx = 1usize; // Start cleanly on Music (index 1).
-    let init_x = ANCHOR_X - (init_idx as f64) * SLOT_PITCH;
+    let init_x = ANCHOR_TEXT_X - (init_idx as f64) * 140.0;
     let init_y = ((mon_h as f64) * 0.22).round().clamp(112.0, 240.0);
     let bar_anim = BarAnimator::new(bar_fixed.clone(), bar_box, init_x, init_y);
 
@@ -1302,10 +1354,17 @@ fn build_launcher_ui(
     scrim.set_vexpand(true);
     scrim.set_can_target(false);
 
+    let scrim_dim = gtk4::Box::new(Orientation::Vertical, 0);
+    scrim_dim.add_css_class("neotv-scrim-dim");
+    scrim_dim.set_hexpand(true);
+    scrim_dim.set_vexpand(true);
+    scrim_dim.set_can_target(false);
+
     let slots = Rc::new(slots_vec);
     let focused_idx = Rc::new(Cell::new(init_idx));
     let latest_wins = Rc::new(RefCell::new(Vec::new()));
     let desktop_focused = Rc::new(Cell::new(tracker.is_some()));
+    let overlay_active = Rc::new(Cell::new(false));
     let launch_grace_until = Rc::new(Cell::new(None));
     let previewing_media = Rc::new(Cell::new(false));
 
@@ -1344,6 +1403,15 @@ fn build_launcher_ui(
                         "video-cmd",
                         &["neotv-video", "/workspace/build/bin/neotv-video"],
                     );
+                }
+            })
+        },
+        on_open_video_player: {
+            let ui_c = ui_cell.clone();
+            Rc::new(move || {
+                if let Some(ui) = ui_c.borrow().as_ref() {
+                    write_app_cmd("video-cmd", "player");
+                    launch_or_activate(ui, &VIDEO_SPEC, ui.tracker.as_ref(), &ui.latest_wins.borrow());
                 }
             })
         },
@@ -1405,12 +1473,12 @@ fn build_launcher_ui(
                         ui.previewing_media.set(true);
                         ui.backdrop.set_playing(true);
                         ui.calendar.set_holidays_visible(false);
-                        ui.scrim.add_css_class("is-drilled");
+                        ui.scrim_dim.add_css_class("is-drilled");
                         ui.bar_anim.bar.add_css_class("is-drilled");
                     } else {
                         ui.restore_desktop_wallpaper();
                         ui.calendar.set_holidays_visible(true);
-                        ui.scrim.remove_css_class("is-drilled");
+                        ui.scrim_dim.remove_css_class("is-drilled");
                         ui.bar_anim.bar.remove_css_class("is-drilled");
                     }
                     ui.sync_bar_chrome();
@@ -1420,11 +1488,11 @@ fn build_launcher_ui(
     };
 
     let xmb_content = XmbContent::new(lang, backdrop.clone(), xmb_callbacks);
-    xmb_content.set_top_margin(init_y.round() as i32 + 92);
+    xmb_content.set_top_margin(init_y.round() as i32 + 78);
     {
         let xmb_sync = xmb_content.clone();
         bar_anim.set_on_frame(move |_x, y| {
-            xmb_sync.set_top_margin(y.round() as i32 + 92);
+            xmb_sync.set_top_margin(y.round() as i32 + 78);
         });
     }
 
@@ -1444,6 +1512,7 @@ fn build_launcher_ui(
     root_overlay.set_hexpand(true);
     root_overlay.set_vexpand(true);
     root_overlay.set_child(Some(&scrim));
+    root_overlay.add_overlay(&scrim_dim);
     root_overlay.add_overlay(xmb_content.widget());
     root_overlay.add_overlay(calendar.holidays_widget());
     root_overlay.add_overlay(&bar_fixed);
@@ -1460,11 +1529,13 @@ fn build_launcher_ui(
     let ui = LauncherUi {
         shell_win: shell_win.clone(),
         desktop_focused,
+        overlay_active,
         launch_grace_until,
         slots: slots.clone(),
         focused_idx,
         bar_anim,
         scrim,
+        scrim_dim,
         xmb_content,
         backdrop,
         last_desktop_wp,
@@ -1486,17 +1557,27 @@ fn build_launcher_ui(
         .show_section(ui.slots[init_idx].kind.section(), 0);
     ui.sync_bar_chrome();
 
+    // Snap once after initial GTK allocation so text label width aligns exactly at ANCHOR_TEXT_X.
+    {
+        let ui_i = ui.clone();
+        glib::idle_add_local_once(move || {
+            let (tx, ty) = ui_i.target_bar_pos(ui_i.focused_idx.get());
+            ui_i.bar_anim.snap_to(tx, ty);
+            ui_i.xmb_content.set_top_margin(ty.round() as i32 + 78);
+        });
+    }
+
     // Keep bar position accurate if window size changes (e.g. resizing nested window).
     {
         let ui_r = ui.clone();
         let last_dims = Rc::new(Cell::new((0, 0)));
-        glib::timeout_add_local(Duration::from_millis(200), move || {
+        glib::timeout_add_local(Duration::from_millis(1000), move || {
             let w = ui_r.root_overlay.width();
             let h = ui_r.root_overlay.height();
             if w > 100 && h > 100 && last_dims.replace((w, h)) != (w, h) {
                 let (tx, ty) = ui_r.target_bar_pos(ui_r.focused_idx.get());
                 ui_r.bar_anim.snap_to(tx, ty);
-                ui_r.xmb_content.set_top_margin(ty.round() as i32 + 92);
+                ui_r.xmb_content.set_top_margin(ty.round() as i32 + 78);
             }
             glib::ControlFlow::Continue
         });
@@ -1716,7 +1797,9 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
                 glib::Propagation::Stop
             }
             Key::Escape | Key::BackSpace | Key::Back => {
-                ui_c.xmb_content.pop_drill();
+                if !ui_c.xmb_content.pop_drill() && ui_c.overlay_active.get() {
+                    set_overlay_active(&ui_c, false);
+                }
                 glib::Propagation::Stop
             }
             Key::Menu => {
@@ -1788,7 +1871,7 @@ fn create_monitor_window(
         let backdrop = ArtistBackdrop::default();
         backdrop.set_hexpand(true);
         backdrop.set_vexpand(true);
-        backdrop.set_crossfade_secs(0.65);
+        backdrop.set_crossfade_secs(0.55);
         backdrop.set_playing(false);
 
         neotv_core::remote::install_remote_first_cursor(&win);
@@ -1951,10 +2034,22 @@ fn build_ui(app: &adw::Application) {
         }
     }
 
-    let apply_wp_path = {
+    let wp_tex_tx = {
         let ui_wp = primary_ui.clone();
+        neotv_core::ui_channel::channel_latest(move |(wp, tex): (PathBuf, gtk4::gdk::Texture)| {
+            if let Some(ui) = ui_wp.borrow().as_ref()
+                && !ui.previewing_media.get()
+            {
+                ui.backdrop.set_first_texture(&wp, tex, true);
+            }
+        })
+    };
+
+    let apply_wp_path = {
         let sec_wp = secondary_pics.clone();
         let last_wp = last_desktop_wp.clone();
+        let ui_wp = primary_ui.clone();
+        let tex_tx = wp_tex_tx.clone();
         Rc::new(move |wp: PathBuf| {
             *last_wp.borrow_mut() = Some(wp.clone());
             for pic in sec_wp.borrow().iter() {
@@ -1963,7 +2058,14 @@ fn build_ui(app: &adw::Application) {
             if let Some(ui) = ui_wp.borrow().as_ref()
                 && !ui.previewing_media.get()
             {
-                ui.backdrop.set_first_photo(&wp, true);
+                let tx_d = tex_tx.clone();
+                let _ = thread::Builder::new()
+                    .name("neotv-wp-decode".into())
+                    .spawn(move || {
+                        if let Ok(tex) = gtk4::gdk::Texture::from_filename(&wp) {
+                            let _ = tx_d.send((wp, tex));
+                        }
+                    });
             }
         })
     };
@@ -1989,7 +2091,7 @@ fn build_ui(app: &adw::Application) {
         let wp_rx = wallpaper_rotator::spawn_wallpaper_rotator();
         let apply_rot = apply_wp_path.clone();
         let ui_rot = primary_ui.clone();
-        glib::timeout_add_local(Duration::from_millis(400), move || {
+        glib::timeout_add_local(Duration::from_millis(1000), move || {
             let mut latest = None;
             while let Ok(upd) = wp_rx.try_recv() {
                 latest = Some(upd);
@@ -2025,10 +2127,20 @@ fn build_ui(app: &adw::Application) {
 
     let volume_osd = volume_osd::VolumeOsd::new(app);
     let last_osd_state = Arc::new(AtomicU16::new(u16::MAX));
+    let overlay_tx = {
+        let ui_ov = primary_ui.clone();
+        neotv_core::ui_channel::channel(move |()| {
+            if let Some(ui) = ui_ov.borrow().as_ref() {
+                toggle_overlay(ui);
+            }
+        })
+    };
     let vol_ipc = volume_osd.clone();
     let last_ipc = Arc::clone(&last_osd_state);
     neotv_core::ipc::listen(neotv_core::ipc::SOCK_SHELL, move |msg| {
-        if let Some(rest) = msg.strip_prefix("osd:volume:") {
+        if msg == "overlay:toggle" {
+            let _ = overlay_tx.send(());
+        } else if let Some(rest) = msg.strip_prefix("osd:volume:") {
             let mut parts = rest.split(':');
             if let Some(pct_s) = parts.next()
                 && let Ok(pct) = pct_s.parse::<u8>()
@@ -2041,8 +2153,11 @@ fn build_ui(app: &adw::Application) {
         }
     });
 
-    // Universal volume watcher so hardware remote / PipeWire changes always show the OSD pill.
-    let (vol_tx, vol_rx) = mpsc::channel::<(u8, bool)>();
+    // Event-driven PipeWire/Pulse volume watcher (0 forks/sec at idle via `pactl subscribe`).
+    let vol_watch = volume_osd.clone();
+    let vol_tx = neotv_core::ui_channel::channel_latest(move |(pct, muted): (u8, bool)| {
+        vol_watch.show(pct, muted);
+    });
     let last_watch = Arc::clone(&last_osd_state);
     let _ = thread::Builder::new()
         .name("neotv-vol-watch".into())
@@ -2051,78 +2166,79 @@ fn build_ui(app: &adw::Application) {
                 ((v * 100.0).round().clamp(0.0, 100.0) as u8, m)
             });
             loop {
-                thread::sleep(Duration::from_millis(200));
-                if let Some((vol, muted)) = telemetry::read_system_volume() {
-                    let pct = (vol * 100.0).round().clamp(0.0, 100.0) as u8;
-                    if last.is_none() {
-                        last = Some((pct, muted));
+                let mut child = match Command::new("pactl")
+                    .arg("subscribe")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(_) => {
+                        thread::sleep(Duration::from_secs(2));
                         continue;
                     }
-                    if last != Some((pct, muted)) {
-                        last = Some((pct, muted));
-                        let code = encode_osd_vol(pct, muted);
-                        if last_watch.swap(code, Ordering::Relaxed) != code
-                            && vol_tx.send((pct, muted)).is_err()
-                        {
-                            break;
+                };
+                if let Some(stdout) = child.stdout.take() {
+                    let reader = BufReader::new(stdout);
+                    let mut last_check = Instant::now() - Duration::from_secs(1);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if !line.contains("on sink") && !line.contains("on server") {
+                            continue;
+                        }
+                        if last_check.elapsed() < Duration::from_millis(60) {
+                            continue;
+                        }
+                        last_check = Instant::now();
+                        if let Some((vol, muted)) = telemetry::read_system_volume() {
+                            let pct = (vol * 100.0).round().clamp(0.0, 100.0) as u8;
+                            if last.is_none() {
+                                last = Some((pct, muted));
+                                continue;
+                            }
+                            if last != Some((pct, muted)) {
+                                last = Some((pct, muted));
+                                let code = encode_osd_vol(pct, muted);
+                                if last_watch.swap(code, Ordering::Relaxed) != code
+                                    && !vol_tx.send((pct, muted))
+                                {
+                                    let _ = child.kill();
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
+                let _ = child.kill();
+                let _ = child.wait();
+                thread::sleep(Duration::from_secs(2));
             }
         });
-    let vol_watch = volume_osd.clone();
-    glib::timeout_add_local(Duration::from_millis(80), move || {
-        let mut latest = None;
-        while let Ok(evt) = vol_rx.try_recv() {
-            latest = Some(evt);
-        }
-        if let Some((pct, muted)) = latest {
-            vol_watch.show(pct, muted);
-        }
-        glib::ControlFlow::Continue
-    });
 
-    // Background telemetry polling every 2 seconds (clock, date, Wi-Fi, Bluetooth).
+    // Zero-poll lightweight TV telemetry pushed every 3s (clock, date, Wi-Fi, Bluetooth only).
     if let Some(ui) = primary_ui.borrow().clone() {
-        let initial = TelemetrySnapshot::collect_dock();
+        let initial = TelemetrySnapshot::collect_tv_status();
         update_status_overlay(&ui.status, &initial);
 
-        let (tel_tx, tel_rx) = mpsc::channel::<TelemetrySnapshot>();
+        let status_c = ui.status.clone();
+        let cal_c = ui.calendar.clone();
+        let tel_tx = neotv_core::ui_channel::channel_latest(move |snap: TelemetrySnapshot| {
+            update_status_overlay(&status_c, &snap);
+            cal_c.refresh_if_needed();
+        });
         thread::Builder::new()
             .name("neotv-telemetry".into())
             .spawn(move || loop {
-                thread::sleep(Duration::from_secs(2));
-                if tel_tx.send(TelemetrySnapshot::collect_dock()).is_err() {
+                thread::sleep(Duration::from_secs(3));
+                if !tel_tx.send(TelemetrySnapshot::collect_tv_status()) {
                     break;
                 }
             })
             .ok();
 
-        let status_c = ui.status.clone();
-        let cal_c = ui.calendar.clone();
-        glib::timeout_add_local(Duration::from_millis(400), move || {
-            let mut latest = None;
-            while let Ok(snap) = tel_rx.try_recv() {
-                latest = Some(snap);
-            }
-            if let Some(snap) = latest {
-                update_status_overlay(&status_c, &snap);
-                cal_c.refresh_if_needed();
-            }
-            glib::ControlFlow::Continue
-        });
-
-        let wx_rx = widgets::spawn_weather_poller();
         let wx_ui = ui.weather.clone();
-        glib::timeout_add_local(Duration::from_millis(800), move || {
-            let mut latest = None;
-            while let Ok(data) = wx_rx.try_recv() {
-                latest = Some(data);
-            }
-            if let Some(data) = latest {
-                wx_ui.apply(&data);
-            }
-            glib::ControlFlow::Continue
+        widgets::spawn_weather_poller_cb(move |data| {
+            wx_ui.apply(&data);
         });
 
         // Update running dots, claim/yield exclusive remote focus, and mutually unload minimized players.
@@ -2132,13 +2248,14 @@ fn build_ui(app: &adw::Application) {
             let last_close_music: Cell<Option<Instant>> = Cell::new(None);
             let last_close_video: Cell<Option<Instant>> = Cell::new(None);
             let prev_has_visible: Cell<bool> = Cell::new(false);
-            glib::timeout_add_local(Duration::from_millis(50), move || {
+            glib::timeout_add_local(Duration::from_millis(100), move || {
                 let mut latest = None;
                 while let Ok(snap) = rx.try_recv() {
                     latest = Some(snap);
                 }
                 if let Some(snap) = latest {
-                    update_running_dots(&ui_t.slots, &snap.windows);
+                    let (m_run, v_run) = update_running_dots(&ui_t.slots, &snap.windows);
+                    ui_t.xmb_content.set_running_players(m_run, v_run);
                     *ui_t.latest_wins.borrow_mut() = snap.windows;
                 }
                 if let Some(ref client) = tracker_unload {
@@ -2297,6 +2414,10 @@ fn main() {
             }
             "--media-stop" => {
                 dispatch_global_media_cmd("stop");
+                return;
+            }
+            "--toggle-overlay" => {
+                neotv_core::ipc::send(neotv_core::ipc::SOCK_SHELL, "overlay:toggle");
                 return;
             }
             "--volume-osd" if args.len() >= 2 => {

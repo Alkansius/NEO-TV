@@ -9,7 +9,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
@@ -899,8 +898,8 @@ fn fetch_weather() -> Option<WeatherData> {
     })
 }
 
-pub fn spawn_weather_poller() -> Receiver<WeatherData> {
-    let (tx, rx) = mpsc::channel::<WeatherData>();
+pub fn spawn_weather_poller_cb<F: Fn(WeatherData) + 'static>(on_data: F) {
+    let tx = neotv_core::ui_channel::channel_latest(on_data);
     thread::Builder::new()
         .name("neotv-weather".into())
         .spawn(move || {
@@ -916,7 +915,7 @@ pub fn spawn_weather_poller() -> Receiver<WeatherData> {
 
                 if std::time::Instant::now() >= next_fetch {
                     if let Some(data) = fetch_weather() {
-                        if tx.send(data).is_err() {
+                        if !tx.send(data) {
                             break;
                         }
                         next_fetch =
@@ -930,5 +929,4 @@ pub fn spawn_weather_poller() -> Receiver<WeatherData> {
             }
         })
         .ok();
-    rx
 }

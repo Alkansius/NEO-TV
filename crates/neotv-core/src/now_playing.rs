@@ -181,6 +181,52 @@ pub fn read_active() -> Option<NowPlayingState> {
     })
 }
 
+/// Returns the latest now-playing state for `kind` (`"video"` or `"music"`)
+/// whose PID is still alive, even if playback is currently paused.
+pub fn read_latest_alive_for(target_kind: &str) -> Option<NowPlayingState> {
+    let raw = fs::read_to_string(state_path()).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let kind = v.get("kind").and_then(Value::as_str)?.trim();
+    if kind != target_kind {
+        return None;
+    }
+    let pid = v.get("pid").and_then(Value::as_u64)? as u32;
+    if pid == 0 || !Path::new(&format!("/proc/{pid}")).exists() {
+        return None;
+    }
+    let playing = v.get("playing").and_then(Value::as_bool).unwrap_or(false);
+    let key = v
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let photo_dirs = v
+        .get("photo_dirs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let fallback_image = v
+        .get("fallback_image")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    Some(NowPlayingState {
+        kind: kind.to_string(),
+        playing,
+        pid,
+        key,
+        photo_dirs,
+        fallback_image,
+    })
+}
+
 /// Returns the kind (`"video"` or `"music"`) of the most recent now-playing owner
 /// whose PID is still alive, even if playback is currently paused.
 pub fn read_latest_alive_kind() -> Option<String> {

@@ -6,6 +6,18 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     dbus-update-activation-environment --all >/dev/null 2>&1 || true
 fi
 
+# Disable GNOME Tracker/LocalSearch background disk indexer to keep TV CPU & HDD idle.
+AUTOSTART_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/autostart"
+mkdir -p "$AUTOSTART_DIR" 2>/dev/null || true
+for _d in localsearch-3 tracker-miner-fs-3; do
+    printf '[Desktop Entry]\nType=Application\nName=%s\nHidden=true\n' "$_d" > "${AUTOSTART_DIR}/${_d}.desktop" 2>/dev/null || true
+done
+if command -v gsettings >/dev/null 2>&1; then
+    gsettings set org.freedesktop.Tracker3.Miner.Files crawling-interval -2 2>/dev/null || true
+    gsettings set org.freedesktop.Tracker3.Miner.Files enable-monitors false 2>/dev/null || true
+fi
+pkill -x localsearch-3 2>/dev/null || true
+
 if command -v gsettings >/dev/null 2>&1; then
     gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' 2>/dev/null || true
     gsettings set org.gnome.desktop.interface accent-color 'teal' 2>/dev/null || true

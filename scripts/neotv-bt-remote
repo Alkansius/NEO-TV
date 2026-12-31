@@ -26,6 +26,7 @@ import time
 LOG_DIR = os.environ.get("NEOTV_SUPPORT_LOG_DIR", "/var/log/neotv-support")
 LOG_FILE = os.path.join(LOG_DIR, "bt-remote.log")
 MAX_LOG_BYTES = 512 * 1024
+DEBUG_KEYS = os.environ.get("NEOTV_BT_DEBUG") == "1"
 
 AGENT_PATH = "/org/neotv/bt/agent"
 AGENT_CAPABILITY = "DisplayYesNo"
@@ -506,14 +507,15 @@ def run_input_bridge():
                             if now_ev - last_rel_emit.get((fd, value), 0.0) < min_gap:
                                 continue
                             last_rel_emit[(fd, value)] = now_ev
-                            log_msg(f"[{info['name']}] REL_MISC raw=0x{value & 0xffffffff:x} ({value}) -> key {mapped}")
+                            if DEBUG_KEYS:
+                                log_msg(f"[{info['name']}] REL_MISC raw=0x{value & 0xffffffff:x} ({value}) -> key {mapped}")
                             emit_key_tap(uinput_fd, mapped)
                         else:
                             if now_ev - last_rel_emit.get((fd, value), 0.0) >= 0.20:
                                 last_rel_emit[(fd, value)] = now_ev
                                 log_msg(f"[{info['name']}] REL_MISC raw=0x{value & 0xffffffff:x} ({value}) [unmapped]")
                     elif ev_type == EV_KEY:
-                        if value in (0, 1):
+                        if DEBUG_KEYS and value in (0, 1):
                             log_msg(f"[{info['name']}] EV_KEY code={code} val={value}")
                         if value in (0, 1, 2):
                             mapped = EV_KEY_BRIDGE_MAP.get(code)

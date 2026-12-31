@@ -277,6 +277,13 @@ impl LiveMpv {
             set_opt(c"vo", c"libmpv");
             set_opt(c"ao", c"pipewire,pulse,alsa");
             set_opt(c"hwdec", c"auto-safe");
+            set_opt(c"hwdec-codecs", c"all");
+            set_opt(c"profile", c"fast");
+            set_opt(c"vd-lavc-threads", c"0");
+            set_opt(c"video-sync", c"audio");
+            set_opt(c"cache", c"yes");
+            set_opt(c"demuxer-max-bytes", c"64MiB");
+            set_opt(c"demuxer-max-back-bytes", c"16MiB");
             set_opt(c"ytdl", c"yes");
             set_opt(c"keep-open", c"yes");
             set_opt(c"volume-max", c"150");

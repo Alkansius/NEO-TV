@@ -219,6 +219,7 @@ RUST_MIN_STACK=8388608
 MESA_SHADER_CACHE_MAX_SIZE=2G
 AMD_VULKAN_ICD=RADV
 MOZ_ENABLE_WAYLAND=1
+NO_AT_BRIDGE=1
 GST_VAAPI_ALL_DRIVERS=1
 GST_PLUGIN_FEATURE_RANK=vaapidecodebin:MAX,vah264dec:MAX,vah265dec:MAX,vavp9dec:MAX,vaav1dec:MAX
 EOF
@@ -234,6 +235,7 @@ export RUST_MIN_STACK=8388608
 export MESA_SHADER_CACHE_MAX_SIZE=2G
 export AMD_VULKAN_ICD=RADV
 export MOZ_ENABLE_WAYLAND=1
+export NO_AT_BRIDGE=1
 export GST_VAAPI_ALL_DRIVERS=1
 export GST_PLUGIN_FEATURE_RANK="vaapidecodebin:MAX,vah264dec:MAX,vah265dec:MAX,vavp9dec:MAX,vaav1dec:MAX"
 EOF
@@ -315,13 +317,7 @@ EOF
 chmod 0644 "${ROOTFS}/etc/conf.d/zram-init"
 
 mkdir -p "${ROOTFS}/etc/sysctl.d"
-cat > "${ROOTFS}/etc/sysctl.d/99-neotv-performance.conf" <<'EOF'
-vm.swappiness=180
-vm.page-cluster=0
-vm.vfs_cache_pressure=50
-vm.dirty_background_ratio=5
-EOF
-chmod 0644 "${ROOTFS}/etc/sysctl.d/99-neotv-performance.conf"
+install -m 0644 "${PROJECT_DIR}/config/system/99-neotv-performance.conf" "${ROOTFS}/etc/sysctl.d/99-neotv-performance.conf"
 
 cat > "${ROOTFS}/etc/sysctl.d/99-neotv-security.conf" <<'EOF'
 kernel.kptr_restrict=2

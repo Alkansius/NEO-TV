@@ -110,6 +110,32 @@ impl TelemetrySnapshot {
         Self::collect_inner(false)
     }
 
+    /// Ultra-lightweight TV status snapshot (clock, date, network, Bluetooth only).
+    /// Skips battery, backlight, ALSA capture, and `/proc/*/fd` v4l2 scanning.
+    pub fn collect_tv_status() -> Self {
+        let wifi_enabled = read_rfkill_enabled("wlan").unwrap_or_else(has_wireless_iface);
+        let net_kind = read_network_status();
+        let (bt_enabled, bt_connected) = read_bluetooth_status();
+        Self {
+            time_str: format_local("%H:%M", "--:--"),
+            date_str: format_local("%d.%m.%Y", "01.01.2026"),
+            layout: String::new(),
+            battery_pct: None,
+            battery_charging: false,
+            wifi_enabled,
+            net_kind,
+            bt_enabled,
+            bt_connected,
+            cam_active: false,
+            mic_active: false,
+            volume_pct: 0.70,
+            muted: false,
+            brightness_pct: 0.75,
+            backlight_name: None,
+            backlight_max: 0,
+        }
+    }
+
     fn collect_inner(with_audio: bool) -> Self {
         let (battery_pct, battery_charging) = read_battery_sysfs();
         let wifi_enabled = read_rfkill_enabled("wlan").unwrap_or_else(has_wireless_iface);

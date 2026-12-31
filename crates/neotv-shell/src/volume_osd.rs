@@ -253,11 +253,19 @@ impl VolumeOsd {
 
         if need_tick {
             let state_t = Rc::clone(&self.bar_state);
-            let area_t = self.bar_area.clone();
-            glib::timeout_add_local(Duration::from_millis(16), move || {
+            let start_frame_us = Rc::new(Cell::new(None::<i64>));
+            self.bar_area.add_tick_callback(move |area, clock| {
+                let now = clock.frame_time();
+                let start = match start_frame_us.get() {
+                    Some(s) => s,
+                    None => {
+                        start_frame_us.set(Some(now));
+                        now
+                    }
+                };
+                let elapsed_ms = (now - start) as f64 / 1000.0;
                 let done = {
                     let mut st = state_t.borrow_mut();
-                    let elapsed_ms = st.anim_started.elapsed().as_secs_f64() * 1000.0;
                     let raw = (elapsed_ms / BAR_ANIM_MS).clamp(0.0, 1.0);
                     let eased = ease_out_cubic(raw);
                     st.current_level = st.anim_from + (st.target_level - st.anim_from) * eased;
@@ -269,7 +277,7 @@ impl VolumeOsd {
                         false
                     }
                 };
-                area_t.queue_draw();
+                area.queue_draw();
                 if done {
                     glib::ControlFlow::Break
                 } else {

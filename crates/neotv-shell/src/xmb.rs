@@ -142,23 +142,28 @@ enum RowLeading {
 
 #[derive(Clone)]
 struct SmoothScroller {
+    scroll: ScrolledWindow,
     adj: Adjustment,
     target: Rc<Cell<Option<f64>>>,
     running: Rc<Cell<bool>>,
+    last_frame_us: Rc<Cell<Option<i64>>>,
 }
 
 impl SmoothScroller {
-    fn new(adj: Adjustment) -> Self {
+    fn new(scroll: &ScrolledWindow) -> Self {
         Self {
-            adj,
+            scroll: scroll.clone(),
+            adj: scroll.vadjustment(),
             target: Rc::new(Cell::new(None)),
             running: Rc::new(Cell::new(false)),
+            last_frame_us: Rc::new(Cell::new(None)),
         }
     }
 
     fn reset(&self) {
         self.target.set(None);
         self.running.set(false);
+        self.last_frame_us.set(None);
         self.adj.set_value(0.0);
     }
 
@@ -170,13 +175,21 @@ impl SmoothScroller {
             return;
         }
         self.running.set(true);
+        self.last_frame_us.set(None);
         let adj = self.adj.clone();
         let target = self.target.clone();
         let running = self.running.clone();
-        glib::timeout_add_local(Duration::from_millis(16), move || {
+        let last_frame_us = self.last_frame_us.clone();
+        self.scroll.add_tick_callback(move |_, clock| {
             let Some(tgt) = target.get() else {
                 running.set(false);
+                last_frame_us.set(None);
                 return glib::ControlFlow::Break;
+            };
+            let now = clock.frame_time();
+            let dt = match last_frame_us.replace(Some(now)) {
+                Some(prev) => ((now - prev) as f64 / 1_000_000.0).clamp(0.001, 0.05),
+                None => 0.016,
             };
             let max_v = (adj.upper() - adj.page_size()).max(0.0);
             let tgt = tgt.clamp(0.0, max_v);
@@ -186,9 +199,11 @@ impl SmoothScroller {
                 adj.set_value(tgt);
                 target.set(None);
                 running.set(false);
+                last_frame_us.set(None);
                 return glib::ControlFlow::Break;
             }
-            adj.set_value(cur + diff * 0.24);
+            let alpha = 1.0 - (-dt * 18.0).exp();
+            adj.set_value(cur + diff * alpha);
             glib::ControlFlow::Continue
         });
     }
@@ -197,14 +212,13 @@ impl SmoothScroller {
 #[derive(Clone)]
 struct XmbGalleryLoader {
     enabled: Rc<Cell<bool>>,
-    tx: mpsc::Sender<(u64, PathBuf, bool)>,
+    tx: neotv_core::ui_channel::UiSender<(u64, PathBuf, Texture, bool)>,
     generation: Rc<Cell<u64>>,
     current_key: Rc<RefCell<String>>,
 }
 
 impl XmbGalleryLoader {
     fn new(backdrop: ArtistBackdrop) -> Self {
-        let (tx, rx) = mpsc::channel::<(u64, PathBuf, bool)>();
         let generation = Rc::new(Cell::new(0u64));
         let enabled = Rc::new(Cell::new(false));
         let first_for_ticket = Rc::new(Cell::new(0u64));
@@ -212,24 +226,16 @@ impl XmbGalleryLoader {
         let bd_c = backdrop;
         let gen_c = generation.clone();
         let en_c = enabled.clone();
-        glib::timeout_add_local(Duration::from_millis(90), move || {
-            if !en_c.get() {
-                while rx.try_recv().is_ok() {}
-                return glib::ControlFlow::Continue;
+        let tx = neotv_core::ui_channel::channel(move |(ticket, path, tex, is_bd): (u64, PathBuf, Texture, bool)| {
+            if !en_c.get() || ticket != gen_c.get() {
+                return;
             }
-            let cur_gen = gen_c.get();
-            while let Ok((ticket, path, is_bd)) = rx.try_recv() {
-                if ticket != cur_gen {
-                    continue;
-                }
-                if first_for_ticket.get() != ticket {
-                    first_for_ticket.set(ticket);
-                    bd_c.set_first_photo(&path, is_bd);
-                } else if is_bd {
-                    bd_c.push_gallery_photo(&path);
-                }
+            if first_for_ticket.get() != ticket {
+                first_for_ticket.set(ticket);
+                bd_c.set_first_texture(&path, tex, is_bd);
+            } else if is_bd {
+                bd_c.push_gallery_texture(&path, tex);
             }
-            glib::ControlFlow::Continue
         });
 
         Self {
@@ -286,7 +292,9 @@ impl XmbGalleryLoader {
                         cover_fallback.as_deref(),
                         &roots,
                         |path, is_artist| {
-                            let _ = tx.send((ticket, path, is_artist));
+                            if let Ok(tex) = Texture::from_filename(&path) {
+                                let _ = tx.send((ticket, path, tex, is_artist));
+                            }
                         },
                     );
                 })
@@ -330,7 +338,9 @@ impl XmbGalleryLoader {
                         video_path.as_deref(),
                         &roots,
                         |path, is_bd| {
-                            let _ = tx.send((ticket, path, is_bd));
+                            if let Ok(tex) = Texture::from_filename(&path) {
+                                let _ = tx.send((ticket, path, tex, is_bd));
+                            }
                         },
                     );
                 })
@@ -406,6 +416,7 @@ pub struct XmbCallbacks {
     pub on_launch_music: Rc<dyn Fn()>,
     pub on_open_music_now_playing: Rc<dyn Fn()>,
     pub on_launch_video: Rc<dyn Fn()>,
+    pub on_open_video_player: Rc<dyn Fn()>,
     pub on_open_settings: Rc<dyn Fn(&str)>,
     pub on_open_photos: Rc<dyn Fn()>,
     pub on_open_files: Rc<dyn Fn()>,
@@ -487,19 +498,19 @@ pub struct XmbContent {
     list: ListBox,
     scroller: SmoothScroller,
     anim_parity: Rc<Cell<bool>>,
+    crumb_parity: Rc<Cell<bool>>,
     empty_lbl: Label,
     state: Rc<RefCell<XmbState>>,
     callbacks: Rc<XmbCallbacks>,
     gallery: XmbGalleryLoader,
     last_np_sig: Rc<RefCell<(bool, String)>>,
+    last_video_np_sig: Rc<RefCell<(bool, String)>>,
+    music_running: Rc<Cell<bool>>,
+    video_running: Rc<Cell<bool>>,
     last_in_drill: Rc<Cell<bool>>,
     last_activate_at: Rc<Cell<Option<Instant>>>,
     music_rescan_tx: mpsc::Sender<()>,
     video_rescan_tx: mpsc::Sender<()>,
-}
-
-fn is_music_np_available() -> bool {
-    neotv_core::now_playing::read_latest_alive_kind().as_deref() == Some("music")
 }
 
 impl XmbContent {
@@ -523,7 +534,7 @@ impl XmbContent {
             .child(&list)
             .build();
         scroll.add_css_class("neotv-xmb-scroll");
-        let scroller = SmoothScroller::new(scroll.vadjustment());
+        let scroller = SmoothScroller::new(&scroll);
 
         let empty_lbl = Label::new(None);
         empty_lbl.add_css_class("neotv-xmb-empty");
@@ -568,10 +579,85 @@ impl XmbContent {
         let gallery = XmbGalleryLoader::new(backdrop);
         let callbacks = Rc::new(callbacks);
 
-        // Background Music scanner + 4s watcher + manual rescan trigger
+        // Background Music & Video scanners pushing updates strictly on change (0 Hz at idle).
         let (music_rescan_tx, music_rescan_rx) = mpsc::channel::<()>();
-        let (music_tx, music_rx) = mpsc::channel::<MusicLibrary>();
+        let (video_rescan_tx, video_rescan_rx) = mpsc::channel::<()>();
+
+        let xmb = Self {
+            content_box,
+            crumb_lbl,
+            scroll,
+            list,
+            scroller,
+            anim_parity: Rc::new(Cell::new(false)),
+            crumb_parity: Rc::new(Cell::new(false)),
+            empty_lbl,
+            state,
+            callbacks,
+            gallery,
+            last_np_sig: Rc::new(RefCell::new((false, String::new()))),
+            last_video_np_sig: Rc::new(RefCell::new((false, String::new()))),
+            music_running: Rc::new(Cell::new(false)),
+            video_running: Rc::new(Cell::new(false)),
+            last_in_drill: Rc::new(Cell::new(false)),
+            last_activate_at: Rc::new(Cell::new(None)),
+            music_rescan_tx,
+            video_rescan_tx,
+        };
+
         {
+            let xmb_m = xmb.clone();
+            let spawned_meta = Rc::new(Cell::new(false));
+            let music_tx = neotv_core::ui_channel::channel_latest(move |new_lib: MusicLibrary| {
+                let trigger_meta = !spawned_meta.replace(true);
+                let meta_jobs: Vec<(String, String, bool)> = if trigger_meta {
+                    new_lib
+                        .albums
+                        .iter()
+                        .map(|a| (a.subtitle.clone(), a.title.clone(), a.image_path.is_none()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let meta_roots = new_lib.roots.clone();
+                {
+                    let mut st = xmb_m.state.borrow_mut();
+                    st.music_lib = new_lib;
+                    st.music_loading = false;
+                }
+                let (in_music, in_drill) = {
+                    let st = xmb_m.state.borrow();
+                    (st.section == XmbSection::Music, st.is_in_drill())
+                };
+                if in_music {
+                    xmb_m.rebuild(in_drill);
+                    xmb_m.notify_drill_changed();
+                }
+                if trigger_meta && !meta_jobs.is_empty() {
+                    let tx_r = xmb_m.music_rescan_tx.clone();
+                    let _ = thread::Builder::new()
+                        .name("neotv-xmb-music-meta".into())
+                        .spawn(move || {
+                            let cfg = music_meta::load_config();
+                            let mut updated = false;
+                            for (artist, album, need_cover) in meta_jobs {
+                                if music_meta::fetch_album_metadata(
+                                    &artist,
+                                    &album,
+                                    need_cover,
+                                    &meta_roots,
+                                    &cfg,
+                                ) {
+                                    updated = true;
+                                }
+                                thread::sleep(Duration::from_millis(1100));
+                            }
+                            if updated {
+                                let _ = tx_r.send(());
+                            }
+                        });
+                }
+            });
             let unk = pick(lang, "Unknown", "Невідомо", "Nieznany", "Unbekannt", "Inconnu")
                 .to_string();
             let _ = thread::Builder::new()
@@ -580,7 +666,7 @@ impl XmbContent {
                     let mut last_roots = music_lib::discover_music_roots();
                     let mut last_fp = music_lib::library_fingerprint(&last_roots);
                     let initial = music_lib::scan_libraries(&last_roots, &unk);
-                    if music_tx.send(initial).is_err() {
+                    if !music_tx.send(initial) {
                         return;
                     }
                     loop {
@@ -594,7 +680,7 @@ impl XmbContent {
                             let scanned = music_lib::scan_libraries(&cur_roots, &unk);
                             last_roots = cur_roots;
                             last_fp = cur_fp;
-                            if music_tx.send(scanned).is_err() {
+                            if !music_tx.send(scanned) {
                                 break;
                             }
                         }
@@ -602,17 +688,84 @@ impl XmbContent {
                 });
         }
 
-        // Background Video scanner + 4s watcher + manual rescan trigger
-        let (video_rescan_tx, video_rescan_rx) = mpsc::channel::<()>();
-        let (video_tx, video_rx) = mpsc::channel::<VideoLibrary>();
         {
+            let xmb_v = xmb.clone();
+            let spawned_meta = Rc::new(Cell::new(false));
+            let video_tx = neotv_core::ui_channel::channel_latest(move |new_lib: VideoLibrary| {
+                let trigger_meta = !spawned_meta.replace(true);
+                let meta_jobs: Vec<(VideoMetaKind, String, Option<u32>, PathBuf)> =
+                    if trigger_meta {
+                        let mut seen = HashSet::new();
+                        let mut jobs = Vec::new();
+                        for s in &new_lib.tv_series {
+                            if seen.insert((VideoMetaKind::TvShow, s.query_key.clone())) {
+                                jobs.push((
+                                    VideoMetaKind::TvShow,
+                                    s.query_key.clone(),
+                                    s.hint_year,
+                                    s.folder_path.clone(),
+                                ));
+                            }
+                        }
+                        for item in &new_lib.items {
+                            if item.kind != VideoKind::Video && item.kind != VideoKind::TvShow {
+                                let mk = item.meta_kind();
+                                if seen.insert((mk, item.query_key.clone())) {
+                                    jobs.push((
+                                        mk,
+                                        item.query_key.clone(),
+                                        item.hint_year,
+                                        item.path.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                        jobs
+                    } else {
+                        Vec::new()
+                    };
+                let plain_roots: Vec<PathBuf> =
+                    new_lib.roots.iter().map(|r| r.path.clone()).collect();
+                {
+                    let mut st = xmb_v.state.borrow_mut();
+                    st.video_lib = new_lib;
+                    st.video_loading = false;
+                }
+                let (in_video, in_drill) = {
+                    let st = xmb_v.state.borrow();
+                    (st.section == XmbSection::Video, st.is_in_drill())
+                };
+                if in_video {
+                    xmb_v.rebuild(in_drill);
+                    xmb_v.notify_drill_changed();
+                }
+                if trigger_meta && !meta_jobs.is_empty() {
+                    let tx_r = xmb_v.video_rescan_tx.clone();
+                    let _ = thread::Builder::new()
+                        .name("neotv-xmb-video-meta".into())
+                        .spawn(move || {
+                            for (mk, qk, hy, vp) in meta_jobs {
+                                video_meta::resolve_video_gallery(
+                                    mk,
+                                    &qk,
+                                    hy,
+                                    Some(&vp),
+                                    &plain_roots,
+                                    |_, _| {},
+                                );
+                                thread::sleep(Duration::from_millis(600));
+                            }
+                            let _ = tx_r.send(());
+                        });
+                }
+            });
             let _ = thread::Builder::new()
                 .name("neotv-xmb-video-scan".into())
                 .spawn(move || {
                     let mut last_roots = video_lib::discover_video_roots();
                     let mut last_fp = video_lib::video_fingerprint(&last_roots);
                     let initial = video_lib::scan_video_library(&last_roots);
-                    if video_tx.send(initial).is_err() {
+                    if !video_tx.send(initial) {
                         return;
                     }
                     loop {
@@ -626,31 +779,13 @@ impl XmbContent {
                             let scanned = video_lib::scan_video_library(&cur_roots);
                             last_roots = cur_roots;
                             last_fp = cur_fp;
-                            if video_tx.send(scanned).is_err() {
+                            if !video_tx.send(scanned) {
                                 break;
                             }
                         }
                     }
                 });
         }
-
-        let xmb = Self {
-            content_box,
-            crumb_lbl,
-            scroll,
-            list,
-            scroller,
-            anim_parity: Rc::new(Cell::new(false)),
-            empty_lbl,
-            state,
-            callbacks,
-            gallery,
-            last_np_sig: Rc::new(RefCell::new((false, String::new()))),
-            last_in_drill: Rc::new(Cell::new(false)),
-            last_activate_at: Rc::new(Cell::new(None)),
-            music_rescan_tx,
-            video_rescan_tx,
-        };
 
         // Click breadcrumb to step back in drill-down.
         {
@@ -660,149 +795,6 @@ impl XmbContent {
                 xmb_b.pop_drill();
             });
             xmb.crumb_lbl.add_controller(click);
-        }
-
-        // Poll background scan results on the GTK main loop.
-        {
-            let xmb_m = xmb.clone();
-            let spawned_meta = Rc::new(Cell::new(false));
-            glib::timeout_add_local(Duration::from_millis(350), move || {
-                let mut latest = None;
-                while let Ok(lib) = music_rx.try_recv() {
-                    latest = Some(lib);
-                }
-                if let Some(new_lib) = latest {
-                    let trigger_meta = !spawned_meta.replace(true);
-                    let meta_jobs: Vec<(String, String, bool)> = if trigger_meta {
-                        new_lib
-                            .albums
-                            .iter()
-                            .map(|a| (a.subtitle.clone(), a.title.clone(), a.image_path.is_none()))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let meta_roots = new_lib.roots.clone();
-                    {
-                        let mut st = xmb_m.state.borrow_mut();
-                        st.music_lib = new_lib;
-                        st.music_loading = false;
-                    }
-                    let (in_music, in_drill) = {
-                        let st = xmb_m.state.borrow();
-                        (st.section == XmbSection::Music, st.is_in_drill())
-                    };
-                    if in_music {
-                        xmb_m.rebuild(in_drill);
-                        xmb_m.notify_drill_changed();
-                    }
-                    if trigger_meta && !meta_jobs.is_empty() {
-                        let tx_r = xmb_m.music_rescan_tx.clone();
-                        let _ = thread::Builder::new()
-                            .name("neotv-xmb-music-meta".into())
-                            .spawn(move || {
-                                let cfg = music_meta::load_config();
-                                let mut updated = false;
-                                for (artist, album, need_cover) in meta_jobs {
-                                    if music_meta::fetch_album_metadata(
-                                        &artist,
-                                        &album,
-                                        need_cover,
-                                        &meta_roots,
-                                        &cfg,
-                                    ) {
-                                        updated = true;
-                                    }
-                                    thread::sleep(Duration::from_millis(1100));
-                                }
-                                if updated {
-                                    let _ = tx_r.send(());
-                                }
-                            });
-                    }
-                }
-                glib::ControlFlow::Continue
-            });
-        }
-
-        {
-            let xmb_v = xmb.clone();
-            let spawned_meta = Rc::new(Cell::new(false));
-            glib::timeout_add_local(Duration::from_millis(350), move || {
-                let mut latest = None;
-                while let Ok(lib) = video_rx.try_recv() {
-                    latest = Some(lib);
-                }
-                if let Some(new_lib) = latest {
-                    let trigger_meta = !spawned_meta.replace(true);
-                    let meta_jobs: Vec<(VideoMetaKind, String, Option<u32>, PathBuf)> =
-                        if trigger_meta {
-                            let mut seen = HashSet::new();
-                            let mut jobs = Vec::new();
-                            for s in &new_lib.tv_series {
-                                if seen.insert((VideoMetaKind::TvShow, s.query_key.clone())) {
-                                    jobs.push((
-                                        VideoMetaKind::TvShow,
-                                        s.query_key.clone(),
-                                        s.hint_year,
-                                        s.folder_path.clone(),
-                                    ));
-                                }
-                            }
-                            for item in &new_lib.items {
-                                if item.kind != VideoKind::Video && item.kind != VideoKind::TvShow {
-                                    let mk = item.meta_kind();
-                                    if seen.insert((mk, item.query_key.clone())) {
-                                        jobs.push((
-                                            mk,
-                                            item.query_key.clone(),
-                                            item.hint_year,
-                                            item.path.clone(),
-                                        ));
-                                    }
-                                }
-                            }
-                            jobs
-                        } else {
-                            Vec::new()
-                        };
-                    let plain_roots: Vec<PathBuf> =
-                        new_lib.roots.iter().map(|r| r.path.clone()).collect();
-                    {
-                        let mut st = xmb_v.state.borrow_mut();
-                        st.video_lib = new_lib;
-                        st.video_loading = false;
-                    }
-                    let (in_video, in_drill) = {
-                        let st = xmb_v.state.borrow();
-                        (st.section == XmbSection::Video, st.is_in_drill())
-                    };
-                    if in_video {
-                        xmb_v.rebuild(in_drill);
-                        xmb_v.notify_drill_changed();
-                    }
-                    if trigger_meta && !meta_jobs.is_empty() {
-                        let tx_r = xmb_v.video_rescan_tx.clone();
-                        let _ = thread::Builder::new()
-                            .name("neotv-xmb-video-meta".into())
-                            .spawn(move || {
-                                for (mk, qk, hy, vp) in meta_jobs {
-                                    video_meta::resolve_video_gallery(
-                                        mk,
-                                        &qk,
-                                        hy,
-                                        Some(&vp),
-                                        &plain_roots,
-                                        |_, _| {},
-                                    );
-                                    thread::sleep(Duration::from_millis(600));
-                                }
-                                let _ = tx_r.send(());
-                            });
-                    }
-                }
-                glib::ControlFlow::Continue
-            });
         }
 
         xmb
@@ -1051,25 +1043,90 @@ impl XmbContent {
         }
     }
 
+    fn set_crumb(&self, crumb: Option<&str>) {
+        match crumb {
+            Some(c) => {
+                let was_visible = self.crumb_lbl.is_visible();
+                let changed = !was_visible || self.crumb_lbl.text().as_str() != c;
+                self.crumb_lbl.set_text(c);
+                self.crumb_lbl.set_visible(true);
+                if changed {
+                    self.crumb_lbl.remove_css_class("is-fade-a");
+                    self.crumb_lbl.remove_css_class("is-fade-b");
+                    let p = !self.crumb_parity.get();
+                    self.crumb_parity.set(p);
+                    self.crumb_lbl
+                        .add_css_class(if p { "is-fade-a" } else { "is-fade-b" });
+                }
+            }
+            None => {
+                self.crumb_lbl.set_visible(false);
+            }
+        }
+    }
+
+    pub fn set_running_players(&self, music: bool, video: bool) {
+        let mc = self.music_running.replace(music) != music;
+        let vc = self.video_running.replace(video) != video;
+        if mc || vc {
+            self.refresh_now_playing();
+        }
+    }
+
+    pub fn refresh_resume_items(&self) {
+        self.refresh_now_playing();
+    }
+
+    fn resume_state_for(&self, kind: &str, running: bool) -> Option<neotv_core::now_playing::NowPlayingState> {
+        if let Some(np) = neotv_core::now_playing::read_latest_alive_for(kind) {
+            return Some(np);
+        }
+        if running {
+            return Some(neotv_core::now_playing::NowPlayingState {
+                kind: kind.to_string(),
+                playing: false,
+                pid: 0,
+                key: String::new(),
+                photo_dirs: Vec::new(),
+                fallback_image: None,
+            });
+        }
+        None
+    }
+
     pub fn refresh_now_playing(&self) {
-        let at_music_cats = {
+        let (section, at_cats) = {
             let st = self.state.borrow();
-            st.section == XmbSection::Music && matches!(st.music_drill, MusicDrill::Categories)
+            let cats = match st.section {
+                XmbSection::Music => matches!(st.music_drill, MusicDrill::Categories),
+                XmbSection::Video => matches!(st.video_drill, VideoDrill::Categories),
+                _ => false,
+            };
+            (st.section, cats)
         };
-        if !at_music_cats {
+        if !at_cats {
             return;
         }
-        let sig = if is_music_np_available() {
-            let key = neotv_core::now_playing::read_active()
-                .filter(|n| n.kind == "music")
-                .map(|n| n.key)
-                .unwrap_or_default();
-            (true, key)
-        } else {
-            (false, String::new())
-        };
-        if *self.last_np_sig.borrow() != sig {
-            self.rebuild(false);
+        match section {
+            XmbSection::Music => {
+                let sig = self
+                    .resume_state_for("music", self.music_running.get())
+                    .map(|n| (true, n.key))
+                    .unwrap_or((false, String::new()));
+                if *self.last_np_sig.borrow() != sig {
+                    self.rebuild(false);
+                }
+            }
+            XmbSection::Video => {
+                let sig = self
+                    .resume_state_for("video", self.video_running.get())
+                    .map(|n| (true, n.key))
+                    .unwrap_or((false, String::new()));
+                if *self.last_video_np_sig.borrow() != sig {
+                    self.rebuild(false);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1247,22 +1304,7 @@ impl XmbContent {
 
             match st.music_drill.clone() {
                 MusicDrill::Categories => {
-                    let np_state = if is_music_np_available() {
-                        neotv_core::now_playing::read_active()
-                            .filter(|n| n.kind == "music")
-                            .or_else(|| {
-                                Some(neotv_core::now_playing::NowPlayingState {
-                                    kind: "music".to_string(),
-                                    playing: false,
-                                    pid: 0,
-                                    key: String::new(),
-                                    photo_dirs: Vec::new(),
-                                    fallback_image: None,
-                                })
-                            })
-                    } else {
-                        None
-                    };
+                    let np_state = self.resume_state_for("music", self.music_running.get());
                     *self.last_np_sig.borrow_mut() = np_state
                         .as_ref()
                         .map(|n| (true, n.key.clone()))
@@ -1271,17 +1313,24 @@ impl XmbContent {
                     if let Some(np) = np_state {
                         let title = pick(
                             lang,
-                            "Now Playing",
-                            "Зараз грає",
-                            "Teraz odtwarzane",
-                            "Läuft gerade",
-                            "En cours",
+                            "Return to Playback",
+                            "Повернутись до відтворення",
+                            "Wróć do odtwarzania",
+                            "Zur Wiedergabe zurück",
+                            "Reprendre la lecture",
                         )
                         .to_string();
                         let sub = if np.key.is_empty() {
                             Some(
-                                pick(lang, "Paused", "На паузі", "Wstrzymano", "Pausiert", "En pause")
-                                    .to_string(),
+                                pick(
+                                    lang,
+                                    if np.playing { "Playing" } else { "Paused" },
+                                    if np.playing { "Відтворюється" } else { "На паузі" },
+                                    if np.playing { "Odtwarzanie" } else { "Wstrzymano" },
+                                    if np.playing { "Wiedergabe" } else { "Pausiert" },
+                                    if np.playing { "Lecture" } else { "En pause" },
+                                )
+                                .to_string(),
                             )
                         } else {
                             Some(np.key)
@@ -1460,12 +1509,7 @@ impl XmbContent {
             (specs, acts, crumb, msg)
         };
 
-        if let Some(c) = crumb {
-            self.crumb_lbl.set_text(&c);
-            self.crumb_lbl.set_visible(true);
-        } else {
-            self.crumb_lbl.set_visible(false);
-        }
+        self.set_crumb(crumb.as_deref());
 
         let empty = actions.is_empty();
         self.scroll.set_visible(!empty);
@@ -1486,6 +1530,7 @@ impl XmbContent {
             title: String,
             sub: Option<String>,
             leading: Option<RowLeading>,
+            extra_css: Option<&'static str>,
         }
 
         let (specs, actions, crumb, empty_msg) = {
@@ -1516,6 +1561,57 @@ impl XmbContent {
 
             match st.video_drill {
                 VideoDrill::Categories => {
+                    let np_state = self.resume_state_for("video", self.video_running.get());
+                    *self.last_video_np_sig.borrow_mut() = np_state
+                        .as_ref()
+                        .map(|n| (true, n.key.clone()))
+                        .unwrap_or((false, String::new()));
+
+                    if let Some(np) = np_state {
+                        let title = pick(
+                            lang,
+                            "Return to Playback",
+                            "Повернутись до відтворення",
+                            "Wróć do odtwarzania",
+                            "Zur Wiedergabe zurück",
+                            "Reprendre la lecture",
+                        )
+                        .to_string();
+                        let sub = if np.key.is_empty() {
+                            Some(
+                                pick(
+                                    lang,
+                                    if np.playing { "Playing" } else { "Paused" },
+                                    if np.playing { "Відтворюється" } else { "На паузі" },
+                                    if np.playing { "Odtwarzanie" } else { "Wstrzymano" },
+                                    if np.playing { "Wiedergabe" } else { "Pausiert" },
+                                    if np.playing { "Lecture" } else { "En pause" },
+                                )
+                                .to_string(),
+                            )
+                        } else {
+                            Some(np.key)
+                        };
+                        let leading = if np.fallback_image.is_some() {
+                            RowLeading::Thumb {
+                                img: np.fallback_image,
+                                w: 42,
+                                h: 58,
+                                fallback_icon: "media-playback-start-symbolic",
+                                round: false,
+                            }
+                        } else {
+                            RowLeading::IconBadge("media-playback-start-symbolic")
+                        };
+                        specs.push(VSpec {
+                            title,
+                            sub,
+                            leading: Some(leading),
+                            extra_css: Some("is-np-row"),
+                        });
+                        acts.push(RowAction::Action(self.callbacks.on_open_video_player.clone()));
+                    }
+
                     for tab in VideoTab::ALL {
                         let count = if tab == VideoTab::TvShow {
                             st.video_lib.tv_series.len() + st.video_lib.tv_loose.len()
@@ -1535,6 +1631,7 @@ impl XmbContent {
                             title: tab.label(lang).to_string(),
                             sub,
                             leading: Some(RowLeading::IconBadge(video_tab_icon(tab))),
+                            extra_css: None,
                         });
                         acts.push(RowAction::VideoCategory(tab));
                     }
@@ -1557,6 +1654,7 @@ impl XmbContent {
                                 fallback_icon: "folder-videos-symbolic",
                                 round: false,
                             }),
+                            extra_css: None,
                         });
                         acts.push(RowAction::TvSeries(si));
                     }
@@ -1578,6 +1676,7 @@ impl XmbContent {
                                     fallback_icon: "media-playback-start-symbolic",
                                     round: false,
                                 }),
+                                extra_css: None,
                             });
                             acts.push(RowAction::VideoPlay {
                                 queue: loose_q.clone(),
@@ -1610,6 +1709,7 @@ impl XmbContent {
                                 fallback_icon: "folder-videos-symbolic",
                                 round: false,
                             }),
+                            extra_css: None,
                         });
                         acts.push(RowAction::TvSeason {
                             series_idx,
@@ -1645,6 +1745,7 @@ impl XmbContent {
                                     fallback_icon: "media-playback-start-symbolic",
                                     round: false,
                                 }),
+                                extra_css: None,
                             });
                             acts.push(RowAction::VideoPlay {
                                 queue: q_paths.clone(),
@@ -1691,6 +1792,7 @@ impl XmbContent {
                                 fallback_icon: icon,
                                 round: false,
                             }),
+                            extra_css: None,
                         });
                         acts.push(RowAction::VideoPlay {
                             queue: q_paths.clone(),
@@ -1732,12 +1834,7 @@ impl XmbContent {
             (specs, acts, crumb, msg)
         };
 
-        if let Some(c) = crumb {
-            self.crumb_lbl.set_text(&c);
-            self.crumb_lbl.set_visible(true);
-        } else {
-            self.crumb_lbl.set_visible(false);
-        }
+        self.set_crumb(crumb.as_deref());
 
         let empty = actions.is_empty();
         self.scroll.set_visible(!empty);
@@ -1749,7 +1846,7 @@ impl XmbContent {
         }
 
         for (idx, s) in specs.into_iter().enumerate() {
-            self.append_row(idx, &s.title, s.sub.as_deref(), s.leading, None);
+            self.append_row(idx, &s.title, s.sub.as_deref(), s.leading, s.extra_css);
         }
     }
 

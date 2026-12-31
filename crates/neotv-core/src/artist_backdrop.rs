@@ -269,6 +269,20 @@ impl ArtistBackdrop {
     }
 
     pub fn set_first_photo(&self, path: &Path, is_artist_photo: bool) {
+        if let Some(first) = self.imp().gallery.borrow().first()
+            && first.path == path
+        {
+            self.apply_blur_class(is_artist_photo);
+            return;
+        }
+        let Ok(tex) = gdk::Texture::from_filename(path) else {
+            return;
+        };
+        self.set_first_texture(path, tex, is_artist_photo);
+    }
+
+    /// Apply a pre-decoded texture (decoded off the GTK main thread) as the first backdrop photo.
+    pub fn set_first_texture(&self, path: &Path, tex: gdk::Texture, is_artist_photo: bool) {
         let imp = self.imp();
 
         if let Some(first) = imp.gallery.borrow().first()
@@ -277,10 +291,6 @@ impl ArtistBackdrop {
             self.apply_blur_class(is_artist_photo);
             return;
         }
-
-        let Ok(tex) = gdk::Texture::from_filename(path) else {
-            return;
-        };
 
         let prev = {
             let g = imp.gallery.borrow();
@@ -315,9 +325,8 @@ impl ArtistBackdrop {
     }
 
     pub fn push_gallery_photo(&self, path: &Path) {
-        let imp = self.imp();
         {
-            let g = imp.gallery.borrow();
+            let g = self.imp().gallery.borrow();
             if g.len() >= MAX_BACKDROP_PHOTOS || g.iter().any(|s| s.path == path) {
                 return;
             }
@@ -325,6 +334,18 @@ impl ArtistBackdrop {
         let Ok(tex) = gdk::Texture::from_filename(path) else {
             return;
         };
+        self.push_gallery_texture(path, tex);
+    }
+
+    /// Append a pre-decoded texture (decoded off the GTK main thread) to the rotating gallery.
+    pub fn push_gallery_texture(&self, path: &Path, tex: gdk::Texture) {
+        let imp = self.imp();
+        {
+            let g = imp.gallery.borrow();
+            if g.len() >= MAX_BACKDROP_PHOTOS || g.iter().any(|s| s.path == path) {
+                return;
+            }
+        }
         imp.gallery.borrow_mut().push(SlideTex {
             path: path.to_path_buf(),
             tex,

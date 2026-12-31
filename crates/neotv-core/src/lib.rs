@@ -11,6 +11,7 @@ pub mod pins;
 pub mod remote;
 pub mod telemetry;
 pub mod toplevel;
+pub mod ui_channel;
 pub mod video_lib;
 pub mod video_meta;
 
