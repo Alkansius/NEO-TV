@@ -356,6 +356,7 @@ fn next_photo_for_mode(mode: WpMode, cursor: usize) -> Option<PathBuf> {
         WpMode::Movies => {
             let mut pool = Vec::new();
             list_images_recursive(&xdg_cache_home().join("neotv").join("video").join("movies"), &mut pool, 3);
+            list_images_recursive(&xdg_cache_home().join("neotv").join("video").join("tv-shows"), &mut pool, 3);
             list_images_recursive(&cache_dir, &mut pool, 1);
             pool.sort();
             if pool.len() < 4
@@ -389,6 +390,7 @@ fn next_photo_for_mode(mode: WpMode, cursor: usize) -> Option<PathBuf> {
     }
 }
 
+#[allow(dead_code)]
 pub fn trigger_next_wallpaper() {
     let path = refresh_file();
     if let Some(parent) = path.parent() {

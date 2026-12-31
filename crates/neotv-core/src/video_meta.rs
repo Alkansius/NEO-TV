@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 
 const USER_AGENT: &str = "NeoTV-Video/0.1 (https://github.com/alkansius/NeoTV)";
 const MISS_TTL_SECS: u64 = 12 * 3600;
-const MAX_GALLERY_PHOTOS: usize = 20;
-const FETCH_MARKER: &str = ".fetched-v4";
+const MAX_GALLERY_PHOTOS: usize = 24;
+const FETCH_MARKER: &str = ".fetched-v5";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -48,6 +48,13 @@ fn hash_file_bytes(path: &Path) -> Option<u64> {
     data.len().hash(&mut hasher);
     data.hash(&mut hasher);
     Some(hasher.finish())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VideoMetaKind {
+    Movie,
+    TvShow,
+    MusicVideo,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -160,6 +167,81 @@ pub fn local_movie_sidecars(video_path: &Path) -> (Option<PathBuf>, Vec<PathBuf>
     (poster, backdrops)
 }
 
+pub fn local_folder_sidecars(dir: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
+    if !dir.is_dir() {
+        return (None, Vec::new());
+    }
+    let mut poster = None;
+    let mut backdrops = Vec::new();
+    for ext in ["jpg", "jpeg", "png", "webp"] {
+        if poster.is_none() {
+            for name in ["poster", "folder", "cover"] {
+                let p = dir.join(format!("{name}.{ext}"));
+                if p.is_file() {
+                    poster = Some(p);
+                    break;
+                }
+            }
+        }
+        for name in ["fanart", "backdrop", "landscape"] {
+            let p = dir.join(format!("{name}.{ext}"));
+            if p.is_file() {
+                backdrops.push(p);
+            }
+        }
+    }
+    (poster, backdrops)
+}
+
+pub fn clean_tv_show_query(folder_name: &str) -> String {
+    let spaced = folder_name.replace(['.', '_'], " ");
+    let mut tokens: Vec<&str> = Vec::new();
+    let raw_tokens: Vec<&str> = spaced.split_whitespace().collect();
+    let mut i = 0;
+    while i < raw_tokens.len() {
+        let tok = raw_tokens[i];
+        let cleaned = tok.trim_matches(['(', ')', '[', ']', '{', '}']);
+        let lower = cleaned.to_lowercase();
+        let is_season_word = matches!(lower.as_str(), "season" | "сезон" | "sezon" | "staffel" | "saison");
+        if is_season_word && !tokens.is_empty() {
+            break;
+        }
+        if lower.len() >= 2
+            && lower.starts_with('s')
+            && lower[1..].chars().all(|c| c.is_ascii_digit())
+            && !tokens.is_empty()
+        {
+            break;
+        }
+        let is_tag = matches!(
+            lower.as_str(),
+            "1080p" | "720p" | "2160p" | "4k" | "bluray" | "bdrip" | "webrip" | "web-dl"
+                | "hdrip" | "dvdrip" | "x264" | "x265" | "hevc" | "aac" | "ac3" | "dts"
+                | "ukr" | "eng" | "remux" | "h264" | "h265" | "complete"
+        );
+        if is_tag && !tokens.is_empty() {
+            break;
+        }
+        if cleaned.len() == 4
+            && cleaned.chars().all(|c| c.is_ascii_digit())
+            && !tokens.is_empty()
+            && cleaned.parse::<u32>().is_ok_and(|y| (1920..=2035).contains(&y))
+        {
+            break;
+        }
+        if !cleaned.is_empty() {
+            tokens.push(cleaned);
+        }
+        i += 1;
+    }
+    let q = tokens.join(" ").trim_matches(['-', ' ']).to_string();
+    if q.is_empty() {
+        folder_name.trim().to_string()
+    } else {
+        q
+    }
+}
+
 pub fn clean_movie_query(stem: &str) -> String {
     let spaced = stem.replace(['.', '_'], " ");
     let mut tokens = Vec::new();
@@ -207,27 +289,27 @@ pub fn extract_clip_artist(stem: &str, folder: &str) -> String {
     clean_movie_query(stem)
 }
 
-fn item_rel_dir(is_music_video: bool, key: &str) -> PathBuf {
-    let bucket = if is_music_video {
-        "music-videos"
-    } else {
-        "movies"
+fn item_rel_dir(kind: VideoMetaKind, key: &str) -> PathBuf {
+    let bucket = match kind {
+        VideoMetaKind::Movie => "movies",
+        VideoMetaKind::TvShow => "tv-shows",
+        VideoMetaKind::MusicVideo => "music-videos",
     };
     Path::new(bucket).join(sanitize_dir_name(key))
 }
 
-fn item_cache_dir(is_music_video: bool, key: &str) -> PathBuf {
-    cache_neotv().join("video").join(item_rel_dir(is_music_video, key))
+fn item_cache_dir(kind: VideoMetaKind, key: &str) -> PathBuf {
+    cache_neotv().join("video").join(item_rel_dir(kind, key))
 }
 
-pub fn video_photo_dirs(is_music_video: bool, key: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
-    let rel = item_rel_dir(is_music_video, key);
+pub fn video_photo_dirs(kind: VideoMetaKind, key: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let rel = item_rel_dir(kind, key);
     let mut dirs = Vec::new();
     for root in roots {
         dirs.push(root.join(".neotv-meta").join("video").join(&rel));
     }
-    dirs.push(item_cache_dir(is_music_video, key));
-    if is_music_video {
+    dirs.push(item_cache_dir(kind, key));
+    if kind == VideoMetaKind::MusicVideo {
         dirs.push(
             cache_neotv()
                 .join("music")
@@ -254,18 +336,18 @@ fn mirror_to_writable_root(roots: &[PathBuf], rel: &Path, src_file: &Path) {
 }
 
 pub fn cached_video_meta(
-    is_music_video: bool,
+    kind: VideoMetaKind,
     key: &str,
     roots: &[PathBuf],
 ) -> CachedVideoMeta {
     let mut out = CachedVideoMeta::default();
-    let rel = item_rel_dir(is_music_video, key);
+    let rel = item_rel_dir(kind, key);
     let mut dirs = Vec::new();
     for root in roots {
         dirs.push(root.join(".neotv-meta").join("video").join(&rel));
     }
-    dirs.push(item_cache_dir(is_music_video, key));
-    if is_music_video {
+    dirs.push(item_cache_dir(kind, key));
+    if kind == VideoMetaKind::MusicVideo {
         dirs.push(
             cache_neotv()
                 .join("music")
@@ -537,8 +619,9 @@ struct ImdbMatch {
     poster_url: Option<String>,
 }
 
-fn fetch_imdb_movie(
+fn fetch_imdb_entry(
     query: &str,
+    is_tv: bool,
     hint_year: Option<u32>,
     saw_online: &mut bool,
 ) -> Option<ImdbMatch> {
@@ -579,12 +662,21 @@ fn fetch_imdb_movie(
                 .and_then(Value::as_u64)
                 .map(|y| y as u32)
                 .filter(|&y| (1900..=2100).contains(&y));
-            let mut score = match qid {
-                "movie" => 100,
-                "tvMovie" => 80,
-                "short" => 50,
-                "tvSeries" | "tvMiniSeries" => 40,
-                _ => 25,
+            let mut score = if is_tv {
+                match qid {
+                    "tvSeries" | "tvMiniSeries" => 120,
+                    "tvMovie" => 60,
+                    "movie" => 30,
+                    _ => 20,
+                }
+            } else {
+                match qid {
+                    "movie" => 100,
+                    "tvMovie" => 80,
+                    "short" => 50,
+                    "tvSeries" | "tvMiniSeries" => 40,
+                    _ => 25,
+                }
             };
             if let (Some(hy), Some(iy)) = (hint_year, year) {
                 let diff = hy.abs_diff(iy);
@@ -620,19 +712,34 @@ fn fetch_imdb_movie(
 
 fn fetch_imdb_id_via_wiki_wikidata(
     query: &str,
+    is_tv: bool,
     hint_year: Option<u32>,
     saw_online: &mut bool,
 ) -> Option<String> {
     let has_non_ascii = !query.is_ascii();
-    let searches: Vec<(&str, String)> = if has_non_ascii {
-        let ys = hint_year.map(|y| format!(" {y}")).unwrap_or_default();
+    let ys = hint_year.map(|y| format!(" {y}")).unwrap_or_default();
+    let searches: Vec<(&str, String)> = if is_tv {
+        if has_non_ascii {
+            vec![
+                ("uk", format!("{query}{ys} серіал")),
+                ("uk", format!("{query} телесеріал")),
+                ("en", format!("{query}{ys} TV series")),
+                ("en", format!("{query} TV series")),
+            ]
+        } else {
+            vec![
+                ("en", format!("{query}{ys} TV series")),
+                ("en", format!("{query} TV series")),
+                ("en", format!("{query} miniseries")),
+            ]
+        }
+    } else if has_non_ascii {
         vec![
             ("uk", format!("{query}{ys} фільм")),
             ("uk", format!("{query} фільм")),
             ("en", format!("{query}{ys} film")),
         ]
     } else {
-        let ys = hint_year.map(|y| format!(" {y}")).unwrap_or_default();
         vec![
             ("en", format!("{query}{ys} film")),
             ("en", format!("{query} film")),
@@ -690,10 +797,24 @@ struct CinemetaMeta {
     backdrops: Vec<String>,
 }
 
-fn fetch_cinemeta_movie(imdb_id: &str, saw_online: &mut bool) -> Option<CinemetaMeta> {
-    let url = format!("https://v3-cinemeta.strem.io/meta/movie/{imdb_id}.json");
-    let json = curl_json(&url, saw_online)?;
-    let meta = json.get("meta")?;
+fn fetch_cinemeta(imdb_id: &str, is_tv: bool, saw_online: &mut bool) -> Option<CinemetaMeta> {
+    let types: &[&str] = if is_tv {
+        &["series", "movie"]
+    } else {
+        &["movie"]
+    };
+    let mut meta_val = None;
+    for kind in types {
+        let url = format!("https://v3-cinemeta.strem.io/meta/{kind}/{imdb_id}.json");
+        if let Some(json) = curl_json(&url, saw_online)
+            && let Some(m) = json.get("meta")
+            && !m.is_null()
+        {
+            meta_val = Some(m.clone());
+            break;
+        }
+    }
+    let meta = meta_val?;
     let mut out = CinemetaMeta::default();
     out.title = meta.get("name").and_then(Value::as_str).map(ToString::to_string);
     out.year = meta
@@ -730,7 +851,63 @@ fn fetch_cinemeta_movie(imdb_id: &str, saw_online: &mut bool) -> Option<Cinemeta
     {
         out.backdrops.push(bg.to_string());
     }
+    if is_tv
+        && let Some(videos) = meta.get("videos").and_then(Value::as_array)
+    {
+        for v in videos {
+            if let Some(thumb) = v.get("thumbnail").and_then(Value::as_str)
+                && thumb.starts_with("http")
+                && !out.backdrops.iter().any(|b| b == thumb)
+            {
+                out.backdrops.push(thumb.to_string());
+                if out.backdrops.len() >= MAX_GALLERY_PHOTOS {
+                    break;
+                }
+            }
+        }
+    }
     Some(out)
+}
+
+fn fetch_tvmaze_images(query: &str, saw_online: &mut bool) -> Vec<String> {
+    let mut backgrounds = Vec::new();
+    let mut posters = Vec::new();
+    let url = format!(
+        "https://api.tvmaze.com/singlesearch/shows?q={}&embed=images",
+        percent_encode(query)
+    );
+    let Some(json) = curl_json(&url, saw_online) else {
+        return backgrounds;
+    };
+    let Some(images) = json
+        .pointer("/_embedded/images")
+        .and_then(Value::as_array)
+    else {
+        return backgrounds;
+    };
+    for img in images {
+        let img_type = img.get("type").and_then(Value::as_str).unwrap_or("");
+        if img_type == "banner" {
+            continue;
+        }
+        let Some(orig) = img.pointer("/resolutions/original") else {
+            continue;
+        };
+        let Some(u) = orig.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let w = orig.get("width").and_then(Value::as_u64).unwrap_or(0);
+        if w < 500 || !is_good_photo_url(u) {
+            continue;
+        }
+        if img_type == "background" {
+            backgrounds.push(u.to_string());
+        } else if img_type == "poster" {
+            posters.push(u.to_string());
+        }
+    }
+    backgrounds.extend(posters);
+    backgrounds
 }
 
 fn fetch_theaudiodb(artist: &str, saw_online: &mut bool) -> Vec<String> {
@@ -858,10 +1035,12 @@ fn fetch_wikipedia_for_title(
 
 fn fetch_wikipedia_media(
     query: &str,
-    is_music_video: bool,
+    kind: VideoMetaKind,
     hint_year: Option<u32>,
     saw_online: &mut bool,
 ) -> Vec<String> {
+    let is_music_video = kind == VideoMetaKind::MusicVideo;
+    let is_tv = kind == VideoMetaKind::TvShow;
     let mut urls = Vec::new();
     let en_cands: Vec<String> = if is_music_video {
         vec![
@@ -871,6 +1050,14 @@ fn fetch_wikipedia_media(
             format!("{query} (rapper)"),
             query.to_string(),
         ]
+    } else if is_tv {
+        let mut c = Vec::new();
+        if let Some(y) = hint_year {
+            c.push(format!("{query} ({y} TV series)"));
+        }
+        c.push(format!("{query} (TV series)"));
+        c.push(format!("{query} (miniseries)"));
+        c
     } else {
         // Strictly disambiguated film pages ONLY — never bare franchise titles (e.g. Mortal Kombat video game).
         let mut c = Vec::new();
@@ -887,6 +1074,14 @@ fn fetch_wikipedia_media(
             format!("{query} (співачка)"),
             query.to_string(),
         ]
+    } else if is_tv {
+        let mut c = Vec::new();
+        if let Some(y) = hint_year {
+            c.push(format!("{query} (телесеріал, {y})"));
+        }
+        c.push(format!("{query} (телесеріал)"));
+        c.push(format!("{query} (мінісеріал)"));
+        c
     } else {
         let mut c = Vec::new();
         if let Some(y) = hint_year {
@@ -917,10 +1112,10 @@ fn fetch_wikipedia_media(
     urls
 }
 
-/// Resolves up to 20 rotating backdrop photos (plus poster/meta.json for movies) into dedicated
-/// per-item offline folders, emitting each path live via `on_photo`.
+/// Resolves up to 20 rotating backdrop photos (plus poster/meta.json for movies & TV shows)
+/// into dedicated per-item offline folders, emitting each path live via `on_photo`.
 pub fn resolve_video_gallery<F>(
-    is_music_video: bool,
+    kind: VideoMetaKind,
     query_key: &str,
     hint_year: Option<u32>,
     video_path: Option<&Path>,
@@ -929,11 +1124,13 @@ pub fn resolve_video_gallery<F>(
 ) where
     F: FnMut(PathBuf, bool),
 {
-    let rel = item_rel_dir(is_music_video, query_key);
+    let is_music_video = kind == VideoMetaKind::MusicVideo;
+    let is_tv = kind == VideoMetaKind::TvShow;
+    let rel = item_rel_dir(kind, query_key);
     let lock = video_fetch_lock(&rel.to_string_lossy());
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let dir = item_cache_dir(is_music_video, query_key);
+    let dir = item_cache_dir(kind, query_key);
     let _ = fs::create_dir_all(&dir);
 
     let marker = dir.join(FETCH_MARKER);
@@ -944,13 +1141,36 @@ pub fn resolve_video_gallery<F>(
     let mut used_slots = [false; MAX_GALLERY_PHOTOS];
     let mut cached_count = 0usize;
 
-    // 0. Prefer local Kodi-style sidecars next to the video file (e.g. `Початок-fanart.jpg`).
+    // 0. Prefer local Kodi-style sidecars next to the video file or inside TV show/season folders.
     let mut local_poster: Option<PathBuf> = None;
     let mut has_local_sidecar_bd = false;
     if !is_music_video
         && let Some(vp) = video_path
     {
-        let (lp, bds) = local_movie_sidecars(vp);
+        let (lp, bds) = if is_tv {
+            let folder = if vp.is_dir() {
+                Some(vp)
+            } else {
+                vp.parent()
+            };
+            let mut found_poster = None;
+            let mut found_bds = Vec::new();
+            if let Some(d) = folder {
+                let (p, b) = local_folder_sidecars(d);
+                found_poster = p;
+                found_bds.extend(b);
+            }
+            if !vp.is_dir() {
+                let (p2, b2) = local_movie_sidecars(vp);
+                if found_poster.is_none() {
+                    found_poster = p2;
+                }
+                found_bds.extend(b2);
+            }
+            (found_poster, found_bds)
+        } else {
+            local_movie_sidecars(vp)
+        };
         local_poster = lp;
         for bd in bds {
             if hash_file_bytes(&bd).is_some_and(|h| seen_hashes.insert(h)) {
@@ -977,32 +1197,31 @@ pub fn resolve_video_gallery<F>(
         );
     }
 
-    if marker_exists {
-        for sd in &search_dirs {
-            for (i, slot_used) in used_slots.iter_mut().enumerate() {
-                let fname = format!("{i:02}.img");
-                let p = sd.join(&fname);
-                if p.is_file() && emitted.insert(fname) {
-                    *slot_used = true;
-                    if hash_file_bytes(&p).is_some_and(|h| seen_hashes.insert(h)) {
-                        on_photo(p, true);
-                        cached_count += 1;
-                    }
+    for sd in &search_dirs {
+        for (i, slot_used) in used_slots.iter_mut().enumerate() {
+            let fname = format!("{i:02}.img");
+            let p = sd.join(&fname);
+            if p.is_file() && emitted.insert(fname) {
+                *slot_used = true;
+                if hash_file_bytes(&p).is_some_and(|h| seen_hashes.insert(h)) {
+                    on_photo(p, true);
+                    cached_count += 1;
                 }
             }
         }
     }
 
     let poster_file = dir.join("poster.jpg");
-    if has_local_sidecar_bd || cached_count >= 12 || (is_music_video && cached_count >= 14) {
+    if has_local_sidecar_bd || cached_count >= MAX_GALLERY_PHOTOS {
         return;
     }
 
-    let recently_fetched = fs::metadata(&marker)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .is_some_and(|age| age < Duration::from_secs(MISS_TTL_SECS));
+    let recently_fetched = marker_exists
+        && fs::metadata(&marker)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age < Duration::from_secs(MISS_TTL_SECS));
     if recently_fetched {
         if cached_count == 0 {
             if let Some(lp) = local_poster {
@@ -1034,7 +1253,7 @@ pub fn resolve_video_gallery<F>(
         for u in fetch_theaudiodb(query_key, &mut saw_online) {
             push_u(u, &mut seen_urls, &mut candidates);
         }
-        for u in fetch_wikipedia_media(query_key, true, None, &mut saw_online) {
+        for u in fetch_wikipedia_media(query_key, VideoMetaKind::MusicVideo, None, &mut saw_online) {
             push_u(u, &mut seen_urls, &mut candidates);
         }
         for u in fetch_wikimedia_category(query_key, &mut saw_online) {
@@ -1057,13 +1276,15 @@ pub fn resolve_video_gallery<F>(
         // 1. Optional TMDB API (when user provides `tmdb_api_key` in `~/.config/neotv/metadata.conf`).
         let tmdb_key = load_tmdb_key();
         if !tmdb_key.is_empty() {
+            let endpoint = if is_tv { "tv" } else { "movie" };
             let mut url = format!(
-                "https://api.themoviedb.org/3/search/movie?api_key={}&query={}",
+                "https://api.themoviedb.org/3/search/{endpoint}?api_key={}&query={}",
                 percent_encode(&tmdb_key),
                 percent_encode(query_key)
             );
             if let Some(y) = hint_year {
-                url.push_str(&format!("&year={y}"));
+                let yparam = if is_tv { "first_air_date_year" } else { "year" };
+                url.push_str(&format!("&{yparam}={y}"));
             }
             if let Some(json) = curl_json(&url, &mut saw_online)
                 && let Some(first) = json
@@ -1071,8 +1292,10 @@ pub fn resolve_video_gallery<F>(
                     .and_then(Value::as_array)
                     .and_then(|a| a.first())
             {
-                meta_title = first.get("title").and_then(Value::as_str).map(ToString::to_string);
-                if let Some(rel_date) = first.get("release_date").and_then(Value::as_str)
+                let title_field = if is_tv { "name" } else { "title" };
+                let date_field = if is_tv { "first_air_date" } else { "release_date" };
+                meta_title = first.get(title_field).and_then(Value::as_str).map(ToString::to_string);
+                if let Some(rel_date) = first.get(date_field).and_then(Value::as_str)
                     && rel_date.len() >= 4
                 {
                     meta_year = rel_date[..4].parse::<u32>().ok();
@@ -1089,19 +1312,32 @@ pub fn resolve_video_gallery<F>(
                 }
                 if let Some(mid) = first.get("id").and_then(Value::as_u64) {
                     let img_url = format!(
-                        "https://api.themoviedb.org/3/movie/{mid}/images?api_key={}",
+                        "https://api.themoviedb.org/3/{endpoint}/{mid}/images?api_key={}",
                         percent_encode(&tmdb_key)
                     );
-                    if let Some(imgs) = curl_json(&img_url, &mut saw_online)
-                        && let Some(bds) = imgs.get("backdrops").and_then(Value::as_array)
-                    {
-                        for b in bds.iter().take(MAX_GALLERY_PHOTOS) {
-                            if let Some(fp) = b.get("file_path").and_then(Value::as_str) {
-                                push_u(
-                                    format!("https://image.tmdb.org/t/p/w1280{fp}"),
-                                    &mut seen_urls,
-                                    &mut candidates,
-                                );
+                    if let Some(imgs) = curl_json(&img_url, &mut saw_online) {
+                        if let Some(bds) = imgs.get("backdrops").and_then(Value::as_array) {
+                            for b in bds.iter().take(MAX_GALLERY_PHOTOS) {
+                                if let Some(fp) = b.get("file_path").and_then(Value::as_str) {
+                                    push_u(
+                                        format!("https://image.tmdb.org/t/p/w1280{fp}"),
+                                        &mut seen_urls,
+                                        &mut candidates,
+                                    );
+                                }
+                            }
+                        }
+                        if candidates.len() < MAX_GALLERY_PHOTOS
+                            && let Some(ps) = imgs.get("posters").and_then(Value::as_array)
+                        {
+                            for p in ps.iter().take(MAX_GALLERY_PHOTOS) {
+                                if let Some(fp) = p.get("file_path").and_then(Value::as_str) {
+                                    push_u(
+                                        format!("https://image.tmdb.org/t/p/w780{fp}"),
+                                        &mut seen_urls,
+                                        &mut candidates,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1109,13 +1345,13 @@ pub fn resolve_video_gallery<F>(
             }
         }
 
-        // 2. Keyless movie scraper: IMDb Suggest (supports uk & en titles + year) -> Cinemeta HD 16:9 fanart.
-        if candidates.is_empty() || meta_title.is_none() || poster_url.is_none() {
-            let imdb_match = fetch_imdb_movie(query_key, hint_year, &mut saw_online);
+        // 2. Keyless scraper: IMDb Suggest (supports uk & en titles + year) -> Cinemeta HD 16:9 fanart.
+        if candidates.len() < MAX_GALLERY_PHOTOS || meta_title.is_none() || poster_url.is_none() {
+            let imdb_match = fetch_imdb_entry(query_key, is_tv, hint_year, &mut saw_online);
             let imdb_id = imdb_match
                 .as_ref()
                 .map(|m| m.id.clone())
-                .or_else(|| fetch_imdb_id_via_wiki_wikidata(query_key, hint_year, &mut saw_online));
+                .or_else(|| fetch_imdb_id_via_wiki_wikidata(query_key, is_tv, hint_year, &mut saw_online));
 
             if let Some(m) = imdb_match {
                 if meta_title.is_none() {
@@ -1124,13 +1360,16 @@ pub fn resolve_video_gallery<F>(
                 if meta_year.is_none() {
                     meta_year = m.year;
                 }
-                if poster_url.is_none() {
-                    poster_url = m.poster_url;
+                if let Some(ref pu) = m.poster_url {
+                    if poster_url.is_none() {
+                        poster_url = Some(pu.clone());
+                    }
+                    push_u(pu.clone(), &mut seen_urls, &mut candidates);
                 }
             }
             if let Some(iid) = imdb_id {
                 meta_imdb_id = Some(iid.clone());
-                if let Some(cm) = fetch_cinemeta_movie(&iid, &mut saw_online) {
+                if let Some(cm) = fetch_cinemeta(&iid, is_tv, &mut saw_online) {
                     if meta_title.is_none() {
                         meta_title = cm.title;
                     }
@@ -1140,8 +1379,11 @@ pub fn resolve_video_gallery<F>(
                     if meta_genre.is_none() {
                         meta_genre = cm.genre;
                     }
-                    if poster_url.is_none() {
-                        poster_url = cm.poster_url;
+                    if let Some(ref pu) = cm.poster_url {
+                        if poster_url.is_none() {
+                            poster_url = Some(pu.clone());
+                        }
+                        push_u(pu.clone(), &mut seen_urls, &mut candidates);
                     }
                     for bd in cm.backdrops {
                         push_u(bd, &mut seen_urls, &mut candidates);
@@ -1156,60 +1398,99 @@ pub fn resolve_video_gallery<F>(
             }
         }
 
-        // 3. Keyless iTunes Movies Search fallback for poster, year & genre when still missing.
-        if poster_url.is_none() || meta_year.is_none() {
-            let url = format!(
-                "https://itunes.apple.com/search?media=movie&limit=1&term={}",
-                percent_encode(query_key)
-            );
-            if let Some(json) = curl_json(&url, &mut saw_online)
-                && let Some(first) = json
-                    .get("results")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-            {
-                if meta_title.is_none() {
-                    meta_title = first
-                        .get("trackName")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string);
-                }
-                if meta_genre.is_none() {
-                    meta_genre = first
-                        .get("primaryGenreName")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string);
-                }
-                if meta_year.is_none()
-                    && let Some(date) = first.get("releaseDate").and_then(Value::as_str)
-                    && date.len() >= 4
-                {
-                    meta_year = date[..4].parse::<u32>().ok();
-                }
-                if poster_url.is_none()
-                    && let Some(art) = first.get("artworkUrl100").and_then(Value::as_str)
-                {
-                    poster_url = Some(art.replace("100x100bb", "600x900bb"));
+        // 2b. Keyless TVMaze API for TV shows (returns rich HD backgrounds & posters).
+        if is_tv && candidates.len() < MAX_GALLERY_PHOTOS {
+            let tv_query = meta_title.as_deref().unwrap_or(query_key);
+            for u in fetch_tvmaze_images(tv_query, &mut saw_online) {
+                push_u(u, &mut seen_urls, &mut candidates);
+            }
+            if tv_query != query_key && candidates.len() < MAX_GALLERY_PHOTOS {
+                for u in fetch_tvmaze_images(query_key, &mut saw_online) {
+                    push_u(u, &mut seen_urls, &mut candidates);
                 }
             }
         }
 
-        // 4. Strictly disambiguated Wikipedia `(film)` / `(фільм)` page images ONLY if no verified backdrops yet.
-        if candidates.is_empty() {
-            for u in fetch_wikipedia_media(query_key, false, hint_year, &mut saw_online) {
-                push_u(u, &mut seen_urls, &mut candidates);
+        // 3. Keyless iTunes Search fallback for poster, year & genre when still missing art.
+        if poster_url.is_none() || meta_year.is_none() || candidates.len() < MAX_GALLERY_PHOTOS {
+            let media_param = if is_tv { "tvShow" } else { "movie" };
+            let itunes_term = meta_title.as_deref().unwrap_or(query_key);
+            let url = format!(
+                "https://itunes.apple.com/search?media={media_param}&limit=8&term={}",
+                percent_encode(itunes_term)
+            );
+            if let Some(json) = curl_json(&url, &mut saw_online)
+                && let Some(results) = json.get("results").and_then(Value::as_array)
+            {
+                if let Some(first) = results.first() {
+                    if meta_title.is_none() {
+                        meta_title = first
+                            .get(if is_tv { "collectionName" } else { "trackName" })
+                            .or_else(|| first.get("trackName"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                    }
+                    if meta_genre.is_none() {
+                        meta_genre = first
+                            .get("primaryGenreName")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                    }
+                    if meta_year.is_none()
+                        && let Some(date) = first.get("releaseDate").and_then(Value::as_str)
+                        && date.len() >= 4
+                    {
+                        meta_year = date[..4].parse::<u32>().ok();
+                    }
+                    if poster_url.is_none()
+                        && let Some(art) = first.get("artworkUrl100").and_then(Value::as_str)
+                    {
+                        poster_url = Some(art.replace("100x100bb", "600x900bb"));
+                    }
+                }
+                for item in results {
+                    if candidates.len() >= MAX_GALLERY_PHOTOS {
+                        break;
+                    }
+                    if let Some(art) = item.get("artworkUrl100").and_then(Value::as_str) {
+                        push_u(
+                            art.replace("100x100bb", "1200x1200bb"),
+                            &mut seen_urls,
+                            &mut candidates,
+                        );
+                    }
+                }
             }
         }
-        if candidates.is_empty() {
-            let film_q = if let Some(y) = hint_year {
-                format!("\"{query_key}\" {y} film")
+
+        // 4. Strictly disambiguated Wikipedia pages (using canonical IMDb English title when available)
+        // to top up movie/series galleries toward MAX_GALLERY_PHOTOS.
+        if candidates.len() < MAX_GALLERY_PHOTOS {
+            let eff_year = hint_year.or(meta_year);
+            if let Some(ref mt) = meta_title {
+                for u in fetch_wikipedia_media(mt, kind, eff_year, &mut saw_online) {
+                    push_u(u, &mut seen_urls, &mut candidates);
+                }
+            }
+            if candidates.len() < MAX_GALLERY_PHOTOS {
+                for u in fetch_wikipedia_media(query_key, kind, eff_year, &mut saw_online) {
+                    push_u(u, &mut seen_urls, &mut candidates);
+                }
+            }
+        }
+        if candidates.len() < MAX_GALLERY_PHOTOS {
+            let suffix = if is_tv { "TV series" } else { "film" };
+            let eff_title = meta_title.as_deref().unwrap_or(query_key);
+            let eff_year = hint_year.or(meta_year);
+            let q = if let Some(y) = eff_year {
+                format!("\"{eff_title}\" {y} {suffix}")
             } else {
-                format!("\"{query_key}\" film")
+                format!("\"{eff_title}\" {suffix}")
             };
             for u in fetch_wikimedia_query(
-                &film_q,
-                10,
-                true,
+                &q,
+                MAX_GALLERY_PHOTOS,
+                false,
                 &mut saw_online,
                 &mut wikimedia_errored,
             ) {
@@ -1240,15 +1521,7 @@ pub fn resolve_video_gallery<F>(
         }
     }
 
-    // Clear stale pre-v3 cache slots once we are upgrading with verified v3 candidates.
-    if !marker_exists && !candidates.is_empty() {
-        for i in 0..MAX_GALLERY_PHOTOS {
-            let old = dir.join(format!("{i:02}.img"));
-            if old.is_file() {
-                let _ = fs::remove_file(old);
-            }
-        }
-    }
+    // Keep any already-cached valid image slots when topping up toward MAX_GALLERY_PHOTOS (24).
 
     let mut next_slot = 0usize;
     for img_url in candidates {

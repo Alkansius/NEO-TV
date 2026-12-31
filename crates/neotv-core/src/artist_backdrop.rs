@@ -10,11 +10,33 @@ use std::path::{Path, PathBuf};
 
 use gtk4::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
-const MAX_BACKDROP_PHOTOS: usize = 20;
+const MAX_BACKDROP_PHOTOS: usize = 24;
 const SLIDE_DURATION_SECS: f64 = 8.5;
 const CROSSFADE_SECS: f64 = 1.4;
 const ZOOM_MIN: f64 = 1.00;
 const ZOOM_MAX: f64 = 1.11;
+
+fn read_backdrop_shuffle_pref() -> bool {
+    let cfg_home = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let h = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(h).join(".config")
+        });
+    let Ok(text) = std::fs::read_to_string(cfg_home.join("neotv").join("metadata.conf")) else {
+        return false;
+    };
+    for raw in text.lines() {
+        if let Some((k, v)) = raw.trim().split_once('=')
+            && k.trim() == "backdrop_order"
+        {
+            return matches!(v.trim().to_ascii_lowercase().as_str(), "random" | "shuffle");
+        }
+    }
+    false
+}
 
 #[derive(Clone)]
 struct SlideTex {
@@ -39,35 +61,41 @@ fn draw_cover_ken_burns(
     slide_elapsed: f64,
     slide_seed: usize,
     opacity: f64,
+    ken_burns: bool,
 ) {
     if opacity <= 0.002 || w <= 1.0 || h <= 1.0 {
         return;
     }
 
-    let progress = (slide_elapsed / SLIDE_DURATION_SECS).clamp(0.0, 1.0);
-    let smooth_p = 0.5 - 0.5 * (std::f64::consts::PI * progress).cos();
+    let (scale, dx, dy) = if ken_burns {
+        let progress = (slide_elapsed / SLIDE_DURATION_SECS).clamp(0.0, 1.0);
+        let smooth_p = 0.5 - 0.5 * (std::f64::consts::PI * progress).cos();
 
-    let zoom_in = slide_seed.is_multiple_of(2);
-    let scale = if zoom_in {
-        ZOOM_MIN + (ZOOM_MAX - ZOOM_MIN) * smooth_p
-    } else {
-        ZOOM_MAX - (ZOOM_MAX - ZOOM_MIN) * smooth_p
-    };
+        let zoom_in = slide_seed.is_multiple_of(2);
+        let scale = if zoom_in {
+            ZOOM_MIN + (ZOOM_MAX - ZOOM_MIN) * smooth_p
+        } else {
+            ZOOM_MAX - (ZOOM_MAX - ZOOM_MIN) * smooth_p
+        };
 
-    let pan_dir_x = if (slide_seed / 2).is_multiple_of(2) {
-        1.0
+        let pan_dir_x = if (slide_seed / 2).is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
+        let pan_dir_y = if slide_seed.is_multiple_of(3) {
+            -1.0
+        } else {
+            1.0
+        };
+        let max_pan_x = (scale - 1.0) * w * 0.28;
+        let max_pan_y = (scale - 1.0) * h * 0.22;
+        let dx = (smooth_p - 0.5) * 2.0 * max_pan_x * pan_dir_x;
+        let dy = (smooth_p - 0.5) * 2.0 * max_pan_y * pan_dir_y;
+        (scale, dx, dy)
     } else {
-        -1.0
+        (1.0, 0.0, 0.0)
     };
-    let pan_dir_y = if slide_seed.is_multiple_of(3) {
-        -1.0
-    } else {
-        1.0
-    };
-    let max_pan_x = (scale - 1.0) * w * 0.28;
-    let max_pan_y = (scale - 1.0) * h * 0.22;
-    let dx = (smooth_p - 0.5) * 2.0 * max_pan_x * pan_dir_x;
-    let dy = (smooth_p - 0.5) * 2.0 * max_pan_y * pan_dir_y;
 
     let tw = tex.width() as f64;
     let th = tex.height() as f64;
@@ -106,8 +134,11 @@ mod imp {
         pub curr_elapsed: Cell<f64>,
         pub prev_tex: RefCell<Option<(gdk::Texture, f64, usize)>>,
         pub crossfade_t: Cell<f64>,
+        pub crossfade_secs: Cell<f64>,
         pub overall_opacity: Cell<f64>,
         pub playing: Cell<bool>,
+        pub shuffle: Cell<bool>,
+        pub rng_state: Cell<u64>,
         pub last_frame_us: Cell<Option<i64>>,
         pub tick_id: RefCell<Option<gtk4::TickCallbackId>>,
     }
@@ -129,6 +160,9 @@ mod imp {
             self.obj().set_overflow(gtk4::Overflow::Hidden);
             self.obj().set_can_target(false);
             self.crossfade_t.set(1.0);
+            self.crossfade_secs.set(CROSSFADE_SECS);
+            self.shuffle.set(read_backdrop_shuffle_pref());
+            self.rng_state.set(0x9E37_79B9_7F4A_7C15);
         }
 
         fn dispose(&self) {
@@ -158,11 +192,22 @@ mod imp {
 
             let cf = ease_in_out_cubic(self.crossfade_t.get());
 
+            let playing = self.playing.get();
+
             snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
 
             if let Some((ref prev_tex, prev_elapsed, prev_seed)) = *self.prev_tex.borrow() {
                 let prev_alpha = overall * (1.0 - cf);
-                draw_cover_ken_burns(snapshot, prev_tex, w, h, prev_elapsed, prev_seed, prev_alpha);
+                draw_cover_ken_burns(
+                    snapshot,
+                    prev_tex,
+                    w,
+                    h,
+                    prev_elapsed,
+                    prev_seed,
+                    prev_alpha,
+                    playing,
+                );
             }
 
             if let Some(ref curr_tex) = curr {
@@ -175,6 +220,7 @@ mod imp {
                     self.curr_elapsed.get(),
                     self.curr_seed.get(),
                     curr_alpha,
+                    playing,
                 );
             }
 
@@ -201,6 +247,14 @@ impl ArtistBackdrop {
         self.imp().gallery.borrow().len()
     }
 
+    pub fn set_crossfade_secs(&self, secs: f64) {
+        self.imp().crossfade_secs.set(secs.clamp(0.15, 3.0));
+    }
+
+    pub fn set_shuffle(&self, shuffle: bool) {
+        self.imp().shuffle.set(shuffle);
+    }
+
     pub fn set_playing(&self, playing: bool) {
         let imp = self.imp();
         if imp.playing.replace(playing) != playing {
@@ -210,6 +264,7 @@ impl ArtistBackdrop {
             } else {
                 self.maybe_stop_tick();
             }
+            self.queue_draw();
         }
     }
 
@@ -331,7 +386,8 @@ impl ArtistBackdrop {
 
             let cf = imp.crossfade_t.get();
             if cf < 1.0 {
-                let next_cf = (cf + dt / CROSSFADE_SECS).min(1.0);
+                let dur = imp.crossfade_secs.get().max(0.15);
+                let next_cf = (cf + dt / dur).min(1.0);
                 imp.crossfade_t.set(next_cf);
                 if next_cf >= 1.0 {
                     *imp.prev_tex.borrow_mut() = None;
@@ -349,7 +405,20 @@ impl ArtistBackdrop {
                     if next_el >= SLIDE_DURATION_SECS {
                         if len > 1 {
                             let old_idx = imp.curr_idx.get();
-                            let new_idx = (old_idx + 1) % len;
+                            let new_idx = if imp.shuffle.get() {
+                                let mut x = imp.rng_state.get();
+                                if x == 0 {
+                                    x = 0x9E37_79B9_7F4A_7C15;
+                                }
+                                x ^= x << 13;
+                                x ^= x >> 7;
+                                x ^= x << 17;
+                                imp.rng_state.set(x);
+                                let step = 1 + ((x as usize) % (len - 1));
+                                (old_idx + step) % len
+                            } else {
+                                (old_idx + 1) % len
+                            };
                             let prev = imp
                                 .gallery
                                 .borrow()

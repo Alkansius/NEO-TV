@@ -1,4 +1,5 @@
-//! Remote-navigable frosted-glass Power Menu popover anchored beside the NeoTV dock Power button,
+//! Remote-navigable frosted-glass Power Menu popover anchored above the XMB Power icon
+//! (with downward chevron `⌄`), or below it when the XMB bar is raised,
 //! plus a centered shutdown confirmation dialog with large Yes/No buttons.
 
 use std::cell::Cell;
@@ -13,6 +14,8 @@ use gtk4::{
 use neotv_core::i18n::{Lang, pick};
 use neotv_core::telemetry;
 
+const POWER_MENU_WIDTH_EST: i32 = 236;
+
 struct PowerRow {
     btn: Button,
     action: fn(),
@@ -22,6 +25,8 @@ struct PowerRow {
 #[derive(Clone)]
 pub struct PowerMenuBox {
     revealer: Revealer,
+    arrow_up: Label,
+    arrow_down: Label,
     rows: Rc<Vec<PowerRow>>,
     focused_idx: Rc<Cell<usize>>,
     confirm_revealer: Revealer,
@@ -32,21 +37,38 @@ pub struct PowerMenuBox {
 }
 
 impl PowerMenuBox {
-    pub fn new(margin_top: i32, lang: Lang) -> Self {
+    pub fn new(lang: Lang) -> Self {
+        let arrow_up = Label::new(Some("⌃"));
+        arrow_up.add_css_class("neotv-ctx-arrow");
+        arrow_up.set_halign(Align::Start);
+        arrow_up.set_visible(false);
+
         let container = gtk4::Box::new(Orientation::Vertical, 4);
         container.add_css_class("neotv-power-menu");
         container.set_halign(Align::Start);
         container.set_valign(Align::Start);
 
+        let arrow_down = Label::new(Some("⌄"));
+        arrow_down.add_css_class("neotv-ctx-arrow");
+        arrow_down.set_halign(Align::Start);
+
+        let wrap = gtk4::Box::new(Orientation::Vertical, 2);
+        wrap.add_css_class("neotv-ctx-wrap");
+        wrap.set_halign(Align::Start);
+        wrap.set_valign(Align::Start);
+        wrap.append(&arrow_up);
+        wrap.append(&container);
+        wrap.append(&arrow_down);
+
         let revealer = Revealer::builder()
-            .transition_type(RevealerTransitionType::SlideRight)
-            .transition_duration(180)
+            .transition_type(RevealerTransitionType::Crossfade)
+            .transition_duration(160)
             .reveal_child(false)
             .halign(Align::Start)
-            .valign(Align::Start)
-            .margin_start(98)
-            .margin_top(margin_top)
-            .child(&container)
+            .valign(Align::End)
+            .margin_start(360)
+            .margin_bottom(108)
+            .child(&wrap)
             .build();
 
         let specs: [(&str, &str, bool, bool, fn()); 4] = [
@@ -237,6 +259,8 @@ impl PowerMenuBox {
 
         let menu = Self {
             revealer,
+            arrow_up,
+            arrow_down,
             rows: rows_rc,
             focused_idx,
             confirm_revealer,
@@ -300,10 +324,37 @@ impl PowerMenuBox {
         self.confirm_revealer.reveals_child()
     }
 
-    pub fn open(&self) {
+    pub fn open_at_x(&self, anchor_center_x: i32, screen_w: i32) {
         self.close_confirm();
         self.focused_idx.set(0);
         apply_focus(&self.rows, 0);
+        let max_start = (screen_w - POWER_MENU_WIDTH_EST - 16).max(16);
+        let start_x = (anchor_center_x - POWER_MENU_WIDTH_EST / 2).clamp(16, max_start);
+        let chevron_x = (anchor_center_x - start_x - 8).clamp(18, POWER_MENU_WIDTH_EST - 30);
+        self.arrow_up.set_visible(false);
+        self.arrow_down.set_visible(true);
+        self.arrow_down.set_margin_start(chevron_x);
+        self.revealer.set_valign(Align::End);
+        self.revealer.set_margin_start(start_x);
+        self.revealer.set_margin_top(0);
+        self.revealer.set_margin_bottom(108);
+        self.revealer.set_reveal_child(true);
+    }
+
+    pub fn open_below_bar(&self, anchor_center_x: i32, screen_w: i32, top_y: i32) {
+        self.close_confirm();
+        self.focused_idx.set(0);
+        apply_focus(&self.rows, 0);
+        let max_start = (screen_w - POWER_MENU_WIDTH_EST - 16).max(16);
+        let start_x = (anchor_center_x - POWER_MENU_WIDTH_EST / 2).clamp(16, max_start);
+        let chevron_x = (anchor_center_x - start_x - 8).clamp(18, POWER_MENU_WIDTH_EST - 30);
+        self.arrow_down.set_visible(false);
+        self.arrow_up.set_visible(true);
+        self.arrow_up.set_margin_start(chevron_x);
+        self.revealer.set_valign(Align::Start);
+        self.revealer.set_margin_start(start_x);
+        self.revealer.set_margin_bottom(0);
+        self.revealer.set_margin_top(top_y.max(24));
         self.revealer.set_reveal_child(true);
     }
 

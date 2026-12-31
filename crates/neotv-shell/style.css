@@ -3,25 +3,51 @@ window.neotv-shell-window {
     font-family: "Inter", "DejaVu Sans", sans-serif;
 }
 
+artistbackdrop.is-fallback-blur {
+    filter: blur(18px);
+    opacity: 0.72;
+}
+
 .neotv-scrim {
     background-image:
         linear-gradient(
             90deg,
             rgba(3, 6, 10, 0.0) 0%,
-            rgba(3, 6, 10, 0.0) 58%,
-            rgba(3, 6, 10, 0.36) 72%,
-            rgba(3, 6, 10, 0.62) 100%
+            rgba(3, 6, 10, 0.0) 54%,
+            rgba(3, 6, 10, 0.42) 68%,
+            rgba(3, 6, 10, 0.72) 82%,
+            rgba(3, 6, 10, 0.84) 100%
         ),
         linear-gradient(
             180deg,
-            rgba(3, 6, 10, 0.28) 0%,
+            rgba(3, 6, 10, 0.30) 0%,
             rgba(3, 6, 10, 0.04) 24%,
-            rgba(3, 6, 10, 0.04) 80%,
-            rgba(3, 6, 10, 0.22) 100%
+            rgba(3, 6, 10, 0.04) 76%,
+            rgba(3, 6, 10, 0.36) 100%
+        );
+    transition: background-color 220ms ease;
+}
+
+.neotv-scrim.is-expanded {
+    background-image:
+        linear-gradient(
+            90deg,
+            rgba(4, 7, 11, 0.80) 0%,
+            rgba(4, 7, 11, 0.56) 44%,
+            rgba(4, 7, 11, 0.42) 64%,
+            rgba(4, 7, 11, 0.74) 78%,
+            rgba(4, 7, 11, 0.88) 100%
+        ),
+        linear-gradient(
+            180deg,
+            rgba(3, 6, 10, 0.44) 0%,
+            rgba(3, 6, 10, 0.14) 28%,
+            rgba(3, 6, 10, 0.14) 78%,
+            rgba(3, 6, 10, 0.48) 100%
         );
 }
 
-/* Top-right floating status block (no background card — matches Figma mockup) */
+/* Top-right floating status block */
 .neotv-status-block {
     background-color: transparent;
 }
@@ -53,19 +79,18 @@ window.neotv-shell-window {
     opacity: 0.38;
 }
 
-/* Left vertical floating capsule dock */
-.neotv-dock-pill {
-    min-width: 68px;
-    padding: 12px 7px;
-    border-radius: 999px;
-    background-color: rgba(22, 25, 33, 0.78);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55);
+/* Horizontal floating XMB icon bar (NO dark pill container — matches XMB mockups) */
+.neotv-xmb-bar {
+    background-color: transparent;
+}
+
+.neotv-xmb-slot {
+    background-color: transparent;
 }
 
 button.neotv-dock-btn {
-    min-width: 54px;
-    min-height: 54px;
+    min-width: 68px;
+    min-height: 68px;
     padding: 0;
     margin: 0;
     border-radius: 999px;
@@ -74,31 +99,46 @@ button.neotv-dock-btn {
     border: 2.5px solid transparent;
     box-shadow: none;
     outline: none;
-    transition: border-color 160ms ease, box-shadow 160ms ease, transform 140ms ease;
+    transition: border-color 160ms ease, box-shadow 160ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+}
+
+.neotv-xmb-bar.is-expanded button.neotv-dock-btn {
+    opacity: 0.58;
+}
+
+.neotv-xmb-bar.is-expanded button.neotv-dock-btn.is-xmb-active {
+    opacity: 1.0;
+    transform: scale(1.10);
 }
 
 button.neotv-dock-btn:hover {
     border-color: rgba(103, 232, 249, 0.55);
+    opacity: 1.0;
 }
 
 button.neotv-dock-btn.is-focused {
     border-color: @eon_accent_bright;
-    box-shadow: 0 0 16px rgba(55, 199, 201, 0.45);
-    transform: scale(1.06);
+    box-shadow: 0 0 18px rgba(55, 199, 201, 0.50);
+    transform: scale(1.12);
+    opacity: 1.0;
 }
 
 .neotv-dock-disc {
-    min-width: 44px;
-    min-height: 44px;
+    min-width: 54px;
+    min-height: 54px;
     border-radius: 999px;
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: rgba(18, 24, 34, 0.68);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
 }
 
 .neotv-power-disc {
-    min-width: 44px;
-    min-height: 44px;
+    min-width: 54px;
+    min-height: 54px;
     border-radius: 999px;
-    background-color: rgba(12, 16, 22, 0.82);
+    background-color: rgba(14, 22, 32, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
 }
 
 .neotv-power-icon {
@@ -107,22 +147,191 @@ button.neotv-dock-btn.is-focused {
 }
 
 .neotv-running-dot {
-    min-width: 5px;
-    min-height: 5px;
-    margin-left: 1px;
+    min-width: 6px;
+    min-height: 6px;
+    margin-bottom: 1px;
     border-radius: 999px;
     background-color: @eon_accent_bright;
-    box-shadow: 0 0 6px @eon_accent_bright;
+    box-shadow: 0 0 8px @eon_accent_bright;
 }
 
-/* Remote-navigable Power menu beside the dock */
-.neotv-power-menu {
-    min-width: 220px;
-    padding: 8px;
-    border-radius: 16px;
-    background-color: rgba(15, 20, 28, 0.90);
+.neotv-xmb-chevron {
+    font-size: 18px;
+    font-weight: 400;
+    color: rgba(248, 250, 252, 0.92);
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+    opacity: 0.0;
+    margin-top: -2px;
+    transition: opacity 180ms ease;
+}
+
+.neotv-xmb-chevron.is-shown {
+    opacity: 1.0;
+}
+
+/* Inline XMB Library & Action Shelf (matches XMB expanded mockup) */
+.neotv-xmb-shelf {
+    background-color: transparent;
+}
+
+.neotv-xmb-tabs {
+    margin-bottom: 10px;
+}
+
+/* PS3 XMB + Fluent frosted-glass icon subcategory buttons */
+button.neotv-xmb-tab-btn {
+    min-width: 54px;
+    min-height: 48px;
+    padding: 6px 8px 5px 8px;
+    border-radius: 14px;
+    background-color: rgba(255, 255, 255, 0.06);
+    background-image: linear-gradient(
+        145deg,
+        rgba(255, 255, 255, 0.11) 0%,
+        rgba(255, 255, 255, 0.01) 100%
+    );
     border: 1px solid rgba(255, 255, 255, 0.12);
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.60);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 6px 16px rgba(0, 0, 0, 0.28);
+    outline: none;
+    color: rgba(248, 250, 252, 0.72);
+    transition: background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease, color 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+button.neotv-xmb-tab-btn:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.28);
+    color: #ffffff;
+    transform: scale(1.06);
+}
+
+button.neotv-xmb-tab-btn.is-active {
+    background-color: rgba(75, 195, 242, 0.22);
+    background-image: linear-gradient(
+        145deg,
+        rgba(147, 232, 255, 0.24) 0%,
+        rgba(75, 195, 242, 0.06) 100%
+    );
+    border-color: rgba(103, 232, 249, 0.78);
+    color: #67e8f9;
+    box-shadow: 0 0 22px rgba(75, 195, 242, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.30);
+    transform: scale(1.10);
+}
+
+button.neotv-xmb-tab-btn.is-np {
+    background-color: rgba(75, 195, 242, 0.14);
+    border-color: rgba(103, 232, 249, 0.42);
+    color: #67e8f9;
+}
+
+.neotv-xmb-tab-icon {
+    -gtk-icon-style: symbolic;
+}
+
+.neotv-xmb-tab-indicator {
+    min-width: 18px;
+    min-height: 2.5px;
+    border-radius: 999px;
+    background-color: transparent;
+    transition: background-color 180ms ease, box-shadow 180ms ease;
+}
+
+button.neotv-xmb-tab-btn.is-active .neotv-xmb-tab-indicator {
+    background-color: #67e8f9;
+    box-shadow: 0 0 8px rgba(103, 232, 249, 0.85);
+}
+
+.neotv-xmb-crumb {
+    font-size: 22px;
+    font-weight: 500;
+    color: #56d7f7;
+    margin-bottom: 4px;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.72);
+}
+
+.neotv-xmb-scroll,
+.neotv-xmb-scroll > viewport,
+list.neotv-xmb-list {
+    background-color: transparent;
+    background-image: none;
+}
+
+list.neotv-xmb-list {
+    padding: 4px 24px 80px 0;
+}
+
+row.neotv-xmb-row {
+    background-color: transparent;
+    background-image: none;
+    padding: 0;
+    margin: 3px 0;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}
+
+.neotv-xmb-row-inner {
+    padding: 7px 10px 7px 0;
+}
+
+.neotv-xmb-row-title {
+    font-size: 22px;
+    font-weight: 400;
+    color: rgba(248, 250, 252, 0.82);
+    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.75);
+    transition: color 160ms ease, text-shadow 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neotv-xmb-row-sub {
+    font-size: 13px;
+    color: rgba(203, 213, 225, 0.74);
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.70);
+    transition: color 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+list.neotv-xmb-list:not(.is-bar-focus) row.neotv-xmb-row.is-focused .neotv-xmb-row-title,
+row.neotv-xmb-row:hover .neotv-xmb-row-title {
+    color: #56d7f7;
+    font-weight: 500;
+    text-shadow: 0 0 20px rgba(75, 195, 242, 0.65), 0 1px 8px rgba(0, 0, 0, 0.78);
+    transform: translateX(6px);
+}
+
+list.neotv-xmb-list:not(.is-bar-focus) row.neotv-xmb-row.is-focused .neotv-xmb-row-sub,
+row.neotv-xmb-row:hover .neotv-xmb-row-sub {
+    color: rgba(241, 245, 249, 0.94);
+    transform: translateX(6px);
+}
+
+.neotv-xmb-thumb {
+    border-radius: 3px;
+    background-color: rgba(15, 23, 32, 0.86);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.50);
+}
+
+.neotv-xmb-avatar {
+    border-radius: 999px;
+    background-color: rgba(15, 23, 32, 0.86);
+}
+
+.neotv-xmb-placeholder-icon {
+    color: rgba(148, 163, 184, 0.80);
+    -gtk-icon-style: symbolic;
+}
+
+.neotv-xmb-empty {
+    font-size: 18px;
+    color: rgba(226, 232, 240, 0.80);
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.68);
+}
+
+/* Remote-navigable Power menu anchored above/below the Power icon */
+.neotv-power-menu {
+    min-width: 224px;
+    padding: 8px;
+    border-radius: 12px;
+    background-color: rgba(26, 32, 42, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.62);
 }
 
 separator.neotv-menu-sep {
@@ -132,9 +341,9 @@ separator.neotv-menu-sep {
 }
 
 button.neotv-power-item {
-    min-height: 42px;
+    min-height: 40px;
     padding: 6px 14px;
-    border-radius: 10px;
+    border-radius: 8px;
     background-color: transparent;
     background-image: none;
     border: 1.5px solid transparent;
@@ -229,24 +438,26 @@ button.neotv-confirm-btn.is-danger.is-focused {
     color: #ffffff;
 }
 
-/* Thematic dark-glass context menu anchored beside the dock */
+/* Thematic dark-glass upward context menu above the XMB bar */
 .neotv-ctx-wrap {
     background-color: transparent;
 }
 
 .neotv-ctx-arrow {
-    font-size: 26px;
-    font-weight: 300;
-    color: rgba(241, 245, 249, 0.85);
-    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+    font-size: 20px;
+    font-weight: 400;
+    color: rgba(241, 245, 249, 0.90);
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.72);
+    margin-top: -2px;
+    margin-bottom: -2px;
 }
 
 .neotv-ctx-menu {
-    min-width: 196px;
+    min-width: 214px;
     padding: 6px;
     border-radius: 10px;
-    background-color: rgba(34, 38, 46, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background-color: rgba(44, 52, 68, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.62);
 }
 
@@ -266,7 +477,7 @@ button.neotv-ctx-row {
 
 button.neotv-ctx-row.is-focused,
 button.neotv-ctx-row:hover {
-    background-color: rgba(255, 255, 255, 0.12);
+    background-color: rgba(255, 255, 255, 0.16);
     color: #ffffff;
 }
 
@@ -330,7 +541,87 @@ button.neotv-ctx-row:hover {
     box-shadow: 0 0 14px rgba(75, 195, 242, 0.70);
 }
 
-/* Bottom-right floating weather (matches minimalist mockup — no card box) */
+.neotv-cal-day.is-holiday-ua {
+    color: #fde047;
+    font-weight: 600;
+}
+
+.neotv-cal-day.is-holiday-fi {
+    color: #93c5fd;
+    font-weight: 600;
+}
+
+.neotv-cal-day.is-holiday-both {
+    color: #f8fafc;
+    font-weight: 700;
+    text-shadow: 0 0 10px rgba(253, 224, 71, 0.45), 0 0 10px rgba(147, 197, 253, 0.45);
+}
+
+.neotv-cal-dot {
+    min-width: 4px;
+    min-height: 4px;
+    border-radius: 999px;
+}
+
+.neotv-cal-dot.is-ua {
+    background-color: #facc15;
+    box-shadow: 0 0 4px rgba(250, 204, 21, 0.75);
+}
+
+.neotv-cal-dot.is-fi {
+    background-color: #60a5fa;
+    box-shadow: 0 0 4px rgba(96, 165, 250, 0.75);
+}
+
+.neotv-cal-holidays {
+    margin-top: 6px;
+}
+
+.neotv-cal-hol-row {
+    background-color: transparent;
+}
+
+.neotv-cal-hol-name {
+    font-size: 11px;
+    font-weight: 400;
+    color: rgba(226, 232, 240, 0.84);
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.65);
+}
+
+.neotv-cal-hol-badge {
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 1px 4px;
+    border-radius: 4px;
+}
+
+.neotv-cal-hol-badge.is-ua {
+    color: #fef08a;
+    background-color: rgba(234, 179, 8, 0.24);
+    border: 1px solid rgba(250, 204, 21, 0.42);
+}
+
+.neotv-cal-hol-badge.is-fi {
+    color: #bfdbfe;
+    background-color: rgba(59, 130, 246, 0.24);
+    border: 1px solid rgba(96, 165, 250, 0.42);
+}
+
+.neotv-cal-hol-day {
+    min-width: 18px;
+    font-size: 11px;
+    font-weight: 600;
+    color: rgba(248, 250, 252, 0.90);
+    font-feature-settings: "tnum";
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.65);
+}
+
+.neotv-cal-hol-day.is-today {
+    color: #4bc3f2;
+}
+
+/* Bottom-right floating weather (aligned with the idle bottom XMB bar) */
 .neotv-weather-block {
     background-color: transparent;
 }

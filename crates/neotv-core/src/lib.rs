@@ -1,12 +1,18 @@
 pub mod accent;
+pub mod artist_backdrop;
 pub mod i18n;
 pub mod ipc;
 pub mod menu;
+pub mod music_lib;
+pub mod music_meta;
+pub mod music_tags;
 pub mod now_playing;
 pub mod pins;
 pub mod remote;
 pub mod telemetry;
 pub mod toplevel;
+pub mod video_lib;
+pub mod video_meta;
 
 use gtk4::gdk::Display;
 use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_USER};

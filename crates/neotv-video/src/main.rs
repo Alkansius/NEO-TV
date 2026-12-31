@@ -3,19 +3,16 @@
 //! simplified 5-way remote control wheel, rounded-pill cyan seek bar, vertical poster,
 //! auto-hiding OSD, and frosted-glass Settings panel.
 
-mod artist_backdrop;
-mod metadata;
 mod mpv_embed;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use gtk4::gdk::{Key, Texture};
 use gtk4::gio::prelude::FileExt;
@@ -29,20 +26,16 @@ use gtk4::{
 };
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
+use neotv_core::artist_backdrop::ArtistBackdrop;
 use neotv_core::i18n::{Lang, current_lang, pick};
 use neotv_core::telemetry;
+use neotv_core::video_lib::{self, VideoItem, VideoKind, VideoLibrary, VideoRoot, VideoTab};
+use neotv_core::video_meta::{self as metadata, VideoMetaKind};
 
-use artist_backdrop::ArtistBackdrop;
 use mpv_embed::VideoBackend;
 
 const APP_ID: &str = "org.neotv.Video";
 const VIDEO_CSS: &str = include_str!("../style.css");
-
-const VIDEO_EXTS: &[&str] = &[
-    "mp4", "mkv", "avi", "webm", "mov", "m4v", "ts", "mpg", "mpeg", "wmv", "flv",
-];
-
-const MEDIA_DIR_NAMES: &[&str] = &["media", "Media"];
 
 const SPEED_STEPS: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 const HWDEC_MODES: &[&str] = &["auto-safe", "vaapi", "no"];
@@ -50,97 +43,26 @@ const ASPECT_MODES: &[&str] = &["auto", "16:9", "21:9", "4:3"];
 const SETTINGS_ROW_COUNT: usize = 7;
 const OSD_AUTO_HIDE_SECS: u64 = 6;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VideoKind {
-    Movie,
-    MusicVideo,
-    TvShow,
-    Video,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct VideoRoot {
-    path: PathBuf,
-    kind: VideoKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VideoTab {
-    Movies,
-    MusicVideo,
-    TvShow,
-    Videos,
-}
-
-impl VideoTab {
-    const ALL: [Self; 4] = [Self::Movies, Self::MusicVideo, Self::TvShow, Self::Videos];
-
-    fn index(self) -> usize {
-        match self {
-            Self::Movies => 0,
-            Self::MusicVideo => 1,
-            Self::TvShow => 2,
-            Self::Videos => 3,
-        }
-    }
-
-    fn stack_name(self) -> &'static str {
-        match self {
-            Self::Movies => "movies",
-            Self::MusicVideo => "music-video",
-            Self::TvShow => "tv-show",
-            Self::Videos => "videos",
-        }
-    }
-
-    fn label(self, lang: Lang) -> &'static str {
-        match self {
-            Self::Movies => pick(lang, "Movies", "Фільми", "Filmy", "Filme", "Films"),
-            Self::MusicVideo => pick(
-                lang,
-                "Music video",
-                "Музичні відео",
-                "Teledyski",
-                "Musikvideos",
-                "Clips musicaux",
-            ),
-            Self::TvShow => pick(lang, "TV Show", "Серіали", "Seriale", "Serien", "Séries"),
-            Self::Videos => pick(lang, "Videos", "Відео", "Wideo", "Videos", "Vidéos"),
-        }
-    }
-
-    fn matches(self, kind: VideoKind) -> bool {
-        match self {
-            Self::Movies => kind == VideoKind::Movie,
-            Self::MusicVideo => kind == VideoKind::MusicVideo,
-            Self::TvShow => kind == VideoKind::TvShow,
-            Self::Videos => kind == VideoKind::Video,
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TvDrill {
+    None,
+    Seasons(usize),
+    Episodes { series_idx: usize, season_idx: usize },
 }
 
 #[derive(Clone)]
-struct VideoItem {
-    path: PathBuf,
-    title: String,
-    query_key: String,
-    hint_year: Option<u32>,
-    folder: String,
-    poster_path: Option<PathBuf>,
-    kind: VideoKind,
-}
-
-impl VideoItem {
-    fn is_music_video(&self) -> bool {
-        self.kind == VideoKind::MusicVideo
-    }
+enum TvRowAction {
+    Series(usize),
+    Season { series_idx: usize, season_idx: usize },
+    Episode(usize),
 }
 
 struct AppState {
-    roots: Vec<VideoRoot>,
-    all_items: Vec<VideoItem>,
+    library: VideoLibrary,
     tab_items: [Vec<usize>; 4],
     tab_focused: [usize; 4],
+    tv_drill: TvDrill,
+    tv_actions: Vec<TvRowAction>,
     active_tab: VideoTab,
     hwdec_idx: usize,
     aspect_idx: usize,
@@ -150,10 +72,20 @@ struct AppState {
     settings_focused: usize,
     transient_msg: Option<(String, Instant)>,
     current_item: Option<VideoItem>,
+    playback_queue: Vec<PathBuf>,
+    playback_pos: usize,
     is_playing: bool,
 }
 
 impl AppState {
+    fn active_row_count(&self) -> usize {
+        if self.active_tab == VideoTab::TvShow {
+            self.tv_actions.len()
+        } else {
+            self.tab_items[self.active_tab.index()].len()
+        }
+    }
+
     fn active_items(&self) -> &[usize] {
         &self.tab_items[self.active_tab.index()]
     }
@@ -266,13 +198,13 @@ impl GalleryLoader {
 
     fn request(
         &self,
-        is_music_video: bool,
+        kind: VideoMetaKind,
         query_key: String,
         hint_year: Option<u32>,
         video_path: Option<PathBuf>,
         roots: Vec<PathBuf>,
     ) {
-        let full_key = format!("{is_music_video}:{query_key}:{hint_year:?}");
+        let full_key = format!("{kind:?}:{query_key}:{hint_year:?}");
         if query_key.is_empty()
             || (*self.current_key.borrow() == full_key && self.backdrop.gallery_len() > 1)
         {
@@ -292,7 +224,7 @@ impl GalleryLoader {
                 .name("neotv-video-art".into())
                 .spawn(move || {
                     metadata::resolve_video_gallery(
-                        is_music_video,
+                        kind,
                         &query_key,
                         hint_year,
                         video_path.as_deref(),
@@ -337,205 +269,6 @@ fn make_cover_picture(tex: &Texture, pw: i32, ph: i32) -> Picture {
     pic.set_halign(Align::Fill);
     pic.set_valign(Align::Fill);
     pic
-}
-
-fn home_dir() -> PathBuf {
-    std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-}
-
-fn config_path() -> PathBuf {
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".config"));
-    base.join("neotv").join("video.conf")
-}
-
-fn push_unique_root(
-    out: &mut Vec<VideoRoot>,
-    seen: &mut HashSet<PathBuf>,
-    path: PathBuf,
-    kind: VideoKind,
-) {
-    if !path.is_dir() {
-        return;
-    }
-    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-    if seen.insert(key) {
-        out.push(VideoRoot { path, kind });
-    }
-}
-
-fn match_media_subdir_kind(name: &str) -> Option<VideoKind> {
-    let lower = name.trim().to_lowercase();
-    if matches!(
-        lower.as_str(),
-        "movies" | "movie" | "films" | "фільми"
-    ) {
-        Some(VideoKind::Movie)
-    } else if matches!(
-        lower.as_str(),
-        "music video"
-            | "music videos"
-            | "muscic video"
-            | "music-video"
-            | "clips"
-            | "музичні відео"
-            | "музичні кліпи"
-            | "кліпи"
-    ) {
-        Some(VideoKind::MusicVideo)
-    } else if matches!(
-        lower.as_str(),
-        "tv show" | "tv shows" | "tv-shows" | "series" | "shows" | "серіали"
-    ) {
-        Some(VideoKind::TvShow)
-    } else if matches!(lower.as_str(), "videos" | "video" | "відео") {
-        Some(VideoKind::Video)
-    } else {
-        None
-    }
-}
-
-fn push_media_subroots(out: &mut Vec<VideoRoot>, seen: &mut HashSet<PathBuf>, base: &Path) {
-    // Strict `Media/` isolation: only inspect `<base>/{Media,media}/`.
-    // Supports:
-    //   Media/Videos/{Movies, Music Video, TV Shows, Videos}
-    //   Media/Video/{Movies, Music Video, TV Shows, Videos}
-    //   Media/{Movies, Music Video, TV Shows, Videos}
-    for media_name in MEDIA_DIR_NAMES {
-        let media_dir = base.join(media_name);
-        if !media_dir.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&media_dir) else {
-            continue;
-        };
-        let mut video_parents = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_dir() {
-                continue;
-            }
-            if let Some(kind) = match_media_subdir_kind(&entry.file_name().to_string_lossy()) {
-                if kind == VideoKind::Video {
-                    let mut has_explicit_videos_sub = false;
-                    if let Ok(sub_entries) = fs::read_dir(&p) {
-                        for sub in sub_entries.flatten() {
-                            let sp = sub.path();
-                            if sp.is_dir()
-                                && let Some(sub_kind) =
-                                    match_media_subdir_kind(&sub.file_name().to_string_lossy())
-                            {
-                                if sub_kind == VideoKind::Video {
-                                    has_explicit_videos_sub = true;
-                                }
-                                push_unique_root(out, seen, sp, sub_kind);
-                            }
-                        }
-                    }
-                    if !has_explicit_videos_sub {
-                        video_parents.push(p);
-                    }
-                } else {
-                    push_unique_root(out, seen, p, kind);
-                }
-            }
-        }
-        for vp in video_parents {
-            push_unique_root(out, seen, vp, VideoKind::Video);
-        }
-    }
-}
-
-fn discover_video_roots() -> Vec<VideoRoot> {
-    let mut roots = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Ok(env_dirs) = std::env::var("NEOTV_VIDEO_DIRS") {
-        for part in env_dirs.split(':').filter(|s| !s.trim().is_empty()) {
-            push_unique_root(&mut roots, &mut seen, PathBuf::from(part.trim()), VideoKind::Video);
-        }
-        if !roots.is_empty() {
-            return roots;
-        }
-    }
-
-    if let Ok(saved) = fs::read_to_string(config_path()) {
-        push_unique_root(&mut roots, &mut seen, PathBuf::from(saved.trim()), VideoKind::Video);
-    }
-
-    let home = home_dir();
-    push_media_subroots(&mut roots, &mut seen, &home);
-    push_media_subroots(&mut roots, &mut seen, Path::new("/"));
-    push_media_subroots(&mut roots, &mut seen, Path::new("/hdd"));
-
-    let mut mount_bases = vec![PathBuf::from("/mnt"), PathBuf::from("/media")];
-    if let Ok(user) = std::env::var("USER")
-        && !user.trim().is_empty()
-    {
-        mount_bases.push(PathBuf::from("/run/media").join(user.trim()));
-    }
-    if let Ok(entries) = fs::read_dir("/run/media") {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                mount_bases.push(p);
-            }
-        }
-    }
-
-    for base in mount_bases {
-        if !base.is_dir() {
-            continue;
-        }
-        push_media_subroots(&mut roots, &mut seen, &base);
-        if let Ok(mounts) = fs::read_dir(&base) {
-            for mount in mounts.flatten() {
-                let mp = mount.path();
-                if mp.is_dir() {
-                    push_media_subroots(&mut roots, &mut seen, &mp);
-                }
-            }
-        }
-    }
-
-    roots
-}
-
-fn save_video_root(path: &Path) {
-    let cfg = config_path();
-    if let Some(parent) = cfg.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(cfg, format!("{}\n", path.display()));
-}
-
-fn classify_video(root_kind: VideoKind, folder: &str) -> VideoKind {
-    if root_kind != VideoKind::Video {
-        return root_kind;
-    }
-    let f = folder.to_lowercase();
-    if f.contains("music video")
-        || f.contains("muscic video")
-        || f.contains("music-video")
-        || f.contains("музичні")
-        || f.contains("кліпи")
-    {
-        return VideoKind::MusicVideo;
-    }
-    if f.contains("tv show") || f.contains("tv-shows") || f.contains("серіал") {
-        return VideoKind::TvShow;
-    }
-    if f.contains("movie") || f.contains("фільм") {
-        return VideoKind::Movie;
-    }
-    VideoKind::Video
 }
 
 fn percent_decode(input: &str) -> String {
@@ -592,139 +325,6 @@ fn format_speed(speed: f64) -> String {
     }
 }
 
-fn hash_dir_tree(dir: &Path, hasher: &mut std::collections::hash_map::DefaultHasher) {
-    let Ok(meta) = fs::metadata(dir) else {
-        return;
-    };
-    dir.hash(hasher);
-    if let Ok(modified) = meta.modified()
-        && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
-    {
-        dur.as_secs().hash(hasher);
-        dur.subsec_nanos().hash(hasher);
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut subdirs = Vec::new();
-    let mut count = 0u64;
-    for entry in entries.flatten() {
-        count += 1;
-        let p = entry.path();
-        if p.is_dir() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with('.') {
-                subdirs.push(p);
-            }
-        }
-    }
-    count.hash(hasher);
-    subdirs.sort();
-    for d in subdirs {
-        hash_dir_tree(&d, hasher);
-    }
-}
-
-fn video_fingerprint(roots: &[VideoRoot]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for root in roots {
-        hash_dir_tree(&root.path, &mut hasher);
-    }
-    hasher.finish()
-}
-
-fn collect_videos(
-    root: &VideoRoot,
-    dir: &Path,
-    plain_roots: &[PathBuf],
-    out: &mut Vec<VideoItem>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with('.') {
-                subdirs.push(path);
-            }
-        } else if path.is_file()
-            && let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && VIDEO_EXTS.iter().any(|&v| ext.eq_ignore_ascii_case(v))
-        {
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Video")
-                .to_string();
-            let folder = path
-                .parent()
-                .and_then(|p| p.strip_prefix(&root.path).ok())
-                .map(|r| r.to_string_lossy().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_default();
-            let kind = classify_video(root.kind, &folder);
-            let is_mv = kind == VideoKind::MusicVideo;
-            let query_key = if is_mv {
-                metadata::extract_clip_artist(&stem, &folder)
-            } else {
-                metadata::clean_movie_query(&stem)
-            };
-            let hint_year = if is_mv {
-                None
-            } else {
-                metadata::extract_movie_year(&stem)
-            };
-            let cached = metadata::cached_video_meta(is_mv, &query_key, plain_roots);
-            let local_poster = if is_mv {
-                None
-            } else {
-                metadata::local_movie_sidecars(&path).0
-            };
-            let title = cached.title.unwrap_or_else(|| {
-                if kind == VideoKind::Video || is_mv {
-                    stem
-                } else {
-                    metadata::clean_movie_query(&stem)
-                }
-            });
-            out.push(VideoItem {
-                path,
-                title,
-                query_key,
-                hint_year,
-                folder,
-                poster_path: local_poster.or(cached.poster_path),
-                kind,
-            });
-        }
-    }
-    subdirs.sort();
-    for d in subdirs {
-        collect_videos(root, &d, plain_roots, out);
-    }
-}
-
-fn scan_videos_multi(roots: &[VideoRoot]) -> Vec<VideoItem> {
-    let plain_roots: Vec<PathBuf> = roots.iter().map(|r| r.path.clone()).collect();
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    for root in roots {
-        let mut found = Vec::new();
-        collect_videos(root, &root.path, &plain_roots, &mut found);
-        for item in found {
-            let canon = fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
-            if seen.insert(canon) {
-                items.push(item);
-            }
-        }
-    }
-    items.sort_by(|a, b| a.folder.cmp(&b.folder).then(a.title.cmp(&b.title)));
-    items
-}
-
 fn highlight_row(
     list: &ListBox,
     scroll: &ScrolledWindow,
@@ -758,13 +358,13 @@ fn publish_video_now_playing(state: &AppState) {
     if state.is_playing
         && let Some(ref it) = state.current_item
     {
-        let plain_roots: Vec<PathBuf> = state.roots.iter().map(|r| r.path.clone()).collect();
+        let plain_roots: Vec<PathBuf> = state.library.roots.iter().map(|r| r.path.clone()).collect();
         let np = neotv_core::now_playing::NowPlayingState {
             kind: "video".to_string(),
             playing: true,
             pid: std::process::id(),
             key: it.query_key.clone(),
-            photo_dirs: metadata::video_photo_dirs(it.is_music_video(), &it.query_key, &plain_roots),
+            photo_dirs: metadata::video_photo_dirs(it.meta_kind(), &it.query_key, &plain_roots),
             fallback_image: it.poster_path.clone(),
         };
         neotv_core::now_playing::write_state(&np);
@@ -774,13 +374,13 @@ fn publish_video_now_playing(state: &AppState) {
 }
 
 fn update_backdrop(state: &AppState, gallery: &GalleryLoader) {
+    let plain_roots: Vec<PathBuf> = state.library.roots.iter().map(|r| r.path.clone()).collect();
     if neotv_core::now_playing::sync_backdrop_enabled()
         && state.is_playing
         && let Some(ref it) = state.current_item
     {
-        let plain_roots: Vec<PathBuf> = state.roots.iter().map(|r| r.path.clone()).collect();
         gallery.request(
-            it.is_music_video(),
+            it.meta_kind(),
             it.query_key.clone(),
             it.hint_year,
             Some(it.path.clone()),
@@ -788,12 +388,51 @@ fn update_backdrop(state: &AppState, gallery: &GalleryLoader) {
         );
         return;
     }
+    if state.active_tab == VideoTab::TvShow {
+        if let Some(act) = state.tv_actions.get(state.active_focused()) {
+            match act {
+                TvRowAction::Series(si) => {
+                    if let Some(s) = state.library.tv_series.get(*si) {
+                        gallery.request(
+                            VideoMetaKind::TvShow,
+                            s.query_key.clone(),
+                            s.hint_year,
+                            Some(s.folder_path.clone()),
+                            plain_roots,
+                        );
+                    }
+                }
+                TvRowAction::Season { series_idx, .. } => {
+                    if let Some(s) = state.library.tv_series.get(*series_idx) {
+                        gallery.request(
+                            VideoMetaKind::TvShow,
+                            s.query_key.clone(),
+                            s.hint_year,
+                            Some(s.folder_path.clone()),
+                            plain_roots,
+                        );
+                    }
+                }
+                TvRowAction::Episode(item_idx) => {
+                    if let Some(item) = state.library.items.get(*item_idx) {
+                        gallery.request(
+                            item.meta_kind(),
+                            item.query_key.clone(),
+                            item.hint_year,
+                            Some(item.path.clone()),
+                            plain_roots,
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
     if let Some(&item_idx) = state.active_items().get(state.active_focused())
-        && let Some(item) = state.all_items.get(item_idx)
+        && let Some(item) = state.library.items.get(item_idx)
     {
-        let plain_roots: Vec<PathBuf> = state.roots.iter().map(|r| r.path.clone()).collect();
         gallery.request(
-            item.is_music_video(),
+            item.meta_kind(),
             item.query_key.clone(),
             item.hint_year,
             Some(item.path.clone()),
@@ -812,6 +451,8 @@ fn pulse_wheel_btn(btn: &Button) {
 
 #[derive(Clone)]
 struct PlayerUi {
+    window: adw::ApplicationWindow,
+    player_only: Rc<Cell<bool>>,
     stack: Stack,
     backend: VideoBackend,
     player_gallery: GalleryLoader,
@@ -1013,7 +654,13 @@ impl PlayerUi {
     }
 
     fn open_target(&self, state: &Rc<RefCell<AppState>>, target: &str, item: Option<&VideoItem>) {
-        let plain_roots: Vec<PathBuf> = state.borrow().roots.iter().map(|r| r.path.clone()).collect();
+        let plain_roots: Vec<PathBuf> = state
+            .borrow()
+            .library
+            .roots
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
         {
             let mut st = state.borrow_mut();
             st.current_item = item.cloned();
@@ -1021,7 +668,7 @@ impl PlayerUi {
         }
         if let Some(it) = item {
             self.player_gallery.request(
-                it.is_music_video(),
+                it.meta_kind(),
                 it.query_key.clone(),
                 it.hint_year,
                 Some(it.path.clone()),
@@ -1068,6 +715,10 @@ impl PlayerUi {
             st.current_item = None;
         }
         neotv_core::now_playing::clear_if_owner();
+        if self.player_only.get() {
+            self.window.close();
+            return;
+        }
         update_backdrop(&state.borrow(), &self.lib_gallery);
         self.set_settings_open(state, false);
         self.stack.set_visible_child_name("library");
@@ -1142,6 +793,33 @@ impl PlayerUi {
     }
 
     fn switch_relative_video(&self, state: &Rc<RefCell<AppState>>, delta: isize) {
+        let queued = {
+            let mut st = state.borrow_mut();
+            if !st.playback_queue.is_empty() {
+                let len = st.playback_queue.len() as isize;
+                let next_pos = (st.playback_pos as isize + delta).rem_euclid(len) as usize;
+                st.playback_pos = next_pos;
+                let next_path = st.playback_queue[next_pos].clone();
+                let next_canon = fs::canonicalize(&next_path).unwrap_or_else(|_| next_path.clone());
+                let matched = st
+                    .library
+                    .items
+                    .iter()
+                    .find(|it| {
+                        fs::canonicalize(&it.path).unwrap_or_else(|_| it.path.clone()) == next_canon
+                    })
+                    .cloned();
+                Some((next_path, matched))
+            } else {
+                None
+            }
+        };
+        if let Some((path, item_opt)) = queued {
+            let p_str = path.to_string_lossy().to_string();
+            self.open_target(state, &p_str, item_opt.as_ref());
+            return;
+        }
+
         let next_item = {
             let mut st = state.borrow_mut();
             let ti = st.active_tab.index();
@@ -1154,7 +832,7 @@ impl PlayerUi {
             let fi = st.tab_focused[ti];
             st.tab_items[ti]
                 .get(fi)
-                .and_then(|&i| st.all_items.get(i))
+                .and_then(|&i| st.library.items.get(i))
                 .cloned()
         };
         if let Some(item) = next_item {
@@ -1215,6 +893,7 @@ impl PlayerUi {
 #[derive(Clone)]
 struct VideoTabPage {
     page_box: gtk4::Box,
+    crumb_lbl: Label,
     scroll: ScrolledWindow,
     list: ListBox,
     scroller: SmoothScroller,
@@ -1279,10 +958,265 @@ fn switch_video_tab(
     update_backdrop(&state.borrow(), &ui.gallery);
 }
 
+fn video_launch_path() -> PathBuf {
+    let cache_base = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let h = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(h).join(".cache")
+        });
+    cache_base.join("neotv").join("video-launch.json")
+}
+
+fn consume_shell_launch(state: &Rc<RefCell<AppState>>, player_ui: &PlayerUi) -> bool {
+    let path = video_launch_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let _ = fs::remove_file(&path);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let p_only = v
+        .get("player_only")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let idx = v
+        .get("index")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    let paths: Vec<PathBuf> = v
+        .get("paths")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        return false;
+    }
+    let pos = idx.min(paths.len() - 1);
+    let target = paths[pos].clone();
+    let target_canon = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    let matched = {
+        let mut st = state.borrow_mut();
+        st.playback_queue = paths;
+        st.playback_pos = pos;
+        st.library
+            .items
+            .iter()
+            .find(|it| {
+                fs::canonicalize(&it.path).unwrap_or_else(|_| it.path.clone()) == target_canon
+            })
+            .cloned()
+    };
+    player_ui.player_only.set(p_only);
+    let t_str = target.to_string_lossy().to_string();
+    player_ui.open_target(state, &t_str, matched.as_ref());
+    true
+}
+
+fn tv_drill_back(state: &Rc<RefCell<AppState>>, ui: &UiCtx) -> bool {
+    let next_drill = {
+        let st = state.borrow();
+        if st.active_tab != VideoTab::TvShow {
+            return false;
+        }
+        match st.tv_drill {
+            TvDrill::None => return false,
+            TvDrill::Seasons(_) => TvDrill::None,
+            TvDrill::Episodes { series_idx, .. } => {
+                if st
+                    .library
+                    .tv_series
+                    .get(series_idx)
+                    .is_some_and(|s| s.is_single_level())
+                {
+                    TvDrill::None
+                } else {
+                    TvDrill::Seasons(series_idx)
+                }
+            }
+        }
+    };
+    {
+        let mut st = state.borrow_mut();
+        st.tv_drill = next_drill;
+        st.tab_focused[VideoTab::TvShow.index()] = 0;
+    }
+    rebuild_list(state, ui);
+    true
+}
+
+fn activate_tv_row(state: &Rc<RefCell<AppState>>, ui: &UiCtx, vis_idx: usize) {
+    let action = {
+        let st = state.borrow();
+        st.tv_actions.get(vis_idx).cloned()
+    };
+    let Some(act) = action else {
+        return;
+    };
+    match act {
+        TvRowAction::Series(series_idx) => {
+            let single = state
+                .borrow()
+                .library
+                .tv_series
+                .get(series_idx)
+                .is_some_and(|s| s.is_single_level());
+            {
+                let mut st = state.borrow_mut();
+                st.tv_drill = if single {
+                    TvDrill::Episodes {
+                        series_idx,
+                        season_idx: 0,
+                    }
+                } else {
+                    TvDrill::Seasons(series_idx)
+                };
+                st.tab_focused[VideoTab::TvShow.index()] = 0;
+            }
+            rebuild_list(state, ui);
+        }
+        TvRowAction::Season {
+            series_idx,
+            season_idx,
+        } => {
+            {
+                let mut st = state.borrow_mut();
+                st.tv_drill = TvDrill::Episodes {
+                    series_idx,
+                    season_idx,
+                };
+                st.tab_focused[VideoTab::TvShow.index()] = 0;
+            }
+            rebuild_list(state, ui);
+        }
+        TvRowAction::Episode(item_idx) => {
+            let (item_opt, queue, q_pos) = {
+                let st = state.borrow();
+                let item = st.library.items.get(item_idx).cloned();
+                let (q, p) = match st.tv_drill {
+                    TvDrill::Episodes {
+                        series_idx,
+                        season_idx,
+                    } => {
+                        if let Some(season) = st
+                            .library
+                            .tv_series
+                            .get(series_idx)
+                            .and_then(|s| s.seasons.get(season_idx))
+                        {
+                            let paths: Vec<PathBuf> = season
+                                .episodes
+                                .iter()
+                                .filter_map(|&ei| st.library.items.get(ei).map(|i| i.path.clone()))
+                                .collect();
+                            let pos = season
+                                .episodes
+                                .iter()
+                                .position(|&ei| ei == item_idx)
+                                .unwrap_or(0);
+                            (paths, pos)
+                        } else {
+                            (Vec::new(), 0)
+                        }
+                    }
+                    _ => (Vec::new(), 0),
+                };
+                (item, q, p)
+            };
+            if let Some(item) = item_opt {
+                {
+                    let mut st = state.borrow_mut();
+                    st.playback_queue = queue;
+                    st.playback_pos = q_pos;
+                }
+                let target_p = item.path.to_string_lossy().to_string();
+                ui.player.open_target(state, &target_p, Some(&item));
+            }
+        }
+    }
+}
+
+fn make_tv_row_widget(
+    poster_path: Option<&Path>,
+    pw: i32,
+    ph: i32,
+    icon_name: &str,
+    title_text: &str,
+    subtitle_text: Option<&str>,
+) -> ListBoxRow {
+    let poster_box = gtk4::Box::new(Orientation::Vertical, 0);
+    poster_box.set_size_request(pw, ph);
+    poster_box.set_halign(Align::Center);
+    poster_box.set_valign(Align::Center);
+    poster_box.set_hexpand(false);
+    poster_box.set_vexpand(false);
+    poster_box.set_overflow(Overflow::Hidden);
+    poster_box.add_css_class("neotv-video-poster");
+
+    if let Some(pp) = poster_path
+        && let Some(tex) = load_texture_cached(pp)
+    {
+        poster_box.add_css_class("has-cover");
+        let pic = make_cover_picture(&tex, pw, ph);
+        poster_box.append(&pic);
+    } else {
+        let icon = Image::from_icon_name(icon_name);
+        icon.set_pixel_size(34);
+        icon.set_halign(Align::Center);
+        icon.set_valign(Align::Center);
+        icon.set_hexpand(true);
+        icon.set_vexpand(true);
+        icon.add_css_class("neotv-video-icon");
+        poster_box.append(&icon);
+    }
+
+    let text_col = gtk4::Box::new(Orientation::Vertical, 4);
+    text_col.set_valign(Align::Center);
+    text_col.set_hexpand(true);
+
+    let title = Label::new(Some(title_text));
+    title.set_halign(Align::Start);
+    title.set_valign(Align::Center);
+    title.set_ellipsize(pango::EllipsizeMode::End);
+    title.set_hexpand(true);
+    title.add_css_class("neotv-video-title");
+    text_col.append(&title);
+
+    if let Some(sub) = subtitle_text
+        && !sub.is_empty()
+    {
+        let sub_lbl = Label::new(Some(sub));
+        sub_lbl.set_halign(Align::Start);
+        sub_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        sub_lbl.add_css_class("neotv-video-subtitle");
+        text_col.append(&sub_lbl);
+    }
+
+    let hbox = gtk4::Box::new(Orientation::Horizontal, 24);
+    hbox.add_css_class("neotv-video-row-inner");
+    hbox.append(&poster_box);
+    hbox.append(&text_col);
+
+    let row = ListBoxRow::new();
+    row.set_child(Some(&hbox));
+    row.add_css_class("neotv-video-row");
+    row.set_can_focus(false);
+    row
+}
+
 fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
     let (active_tab, roots_disp, lang) = {
         let st = state.borrow();
         let joined = st
+            .library
             .roots
             .iter()
             .map(|r| r.path.display().to_string())
@@ -1297,10 +1231,201 @@ fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
             page.list.remove(&child);
         }
 
+        if tab == VideoTab::TvShow {
+            let (actions, crumb, focused_idx) = {
+                let mut st = state.borrow_mut();
+                // Clamp stale drill indices after rescan.
+                match st.tv_drill {
+                    TvDrill::Seasons(si) if si >= st.library.tv_series.len() => {
+                        st.tv_drill = TvDrill::None;
+                    }
+                    TvDrill::Episodes {
+                        series_idx,
+                        season_idx,
+                    } if st
+                        .library
+                        .tv_series
+                        .get(series_idx)
+                        .and_then(|s| s.seasons.get(season_idx))
+                        .is_none() =>
+                    {
+                        st.tv_drill = TvDrill::None;
+                    }
+                    _ => {}
+                }
+                let mut acts = Vec::new();
+                let crumb_text = match st.tv_drill {
+                    TvDrill::None => {
+                        for i in 0..st.library.tv_series.len() {
+                            acts.push(TvRowAction::Series(i));
+                        }
+                        for &item_idx in &st.library.tv_loose {
+                            acts.push(TvRowAction::Episode(item_idx));
+                        }
+                        None
+                    }
+                    TvDrill::Seasons(series_idx) => {
+                        let s = &st.library.tv_series[series_idx];
+                        for sea_i in 0..s.seasons.len() {
+                            acts.push(TvRowAction::Season {
+                                series_idx,
+                                season_idx: sea_i,
+                            });
+                        }
+                        Some(format!("‹  {}", s.name))
+                    }
+                    TvDrill::Episodes {
+                        series_idx,
+                        season_idx,
+                    } => {
+                        let s = &st.library.tv_series[series_idx];
+                        let sea = &s.seasons[season_idx];
+                        for &ei in &sea.episodes {
+                            acts.push(TvRowAction::Episode(ei));
+                        }
+                        if sea.name.is_empty() {
+                            Some(format!("‹  {}", s.name))
+                        } else {
+                            Some(format!("‹  {}  ·  {}", s.name, sea.name))
+                        }
+                    }
+                };
+                let prev_focus = st.tab_focused[tab_idx];
+                let clamped = if acts.is_empty() {
+                    0
+                } else {
+                    prev_focus.min(acts.len() - 1)
+                };
+                st.tv_actions = acts.clone();
+                st.tab_items[tab_idx] = st
+                    .library
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| i.kind == VideoKind::TvShow)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                st.tab_focused[tab_idx] = clamped;
+                (acts, crumb_text, clamped)
+            };
+
+            if let Some(text) = crumb {
+                page.crumb_lbl.set_text(&text);
+                page.crumb_lbl.set_visible(true);
+            } else {
+                page.crumb_lbl.set_visible(false);
+            }
+
+            let is_empty = actions.is_empty();
+            page.empty_lbl.set_visible(is_empty);
+            page.scroll.set_visible(!is_empty);
+            if is_empty {
+                let msg = if roots_disp.is_empty() {
+                    pick(
+                        lang,
+                        "Add TV shows to Media/Videos/TV Shows",
+                        "Додайте серіали у папку Media/Videos/Серіали",
+                        "Dodaj seriale do folderu Media/Videos/TV Shows",
+                        "Serien in Media/Videos/TV Shows hinzufügen",
+                        "Ajoutez des séries dans Media/Videos/TV Shows",
+                    )
+                    .to_string()
+                } else {
+                    let tab_lbl = tab.label(lang);
+                    match lang {
+                        Lang::Uk => format!("Поки порожньо в «{tab_lbl}» ({roots_disp})"),
+                        Lang::Pl => format!("Brak plików w „{tab_lbl}” ({roots_disp})"),
+                        Lang::De => format!("Noch nichts in „{tab_lbl}“ ({roots_disp})"),
+                        Lang::Fr => format!("Rien dans « {tab_lbl} » pour l'instant ({roots_disp})"),
+                        Lang::En => format!("Nothing in {tab_lbl} yet ({roots_disp})"),
+                    }
+                };
+                page.empty_lbl.set_text(&msg);
+                page.scroller.reset();
+                continue;
+            }
+
+            for (vis_idx, act) in actions.into_iter().enumerate() {
+                let row = match act {
+                    TvRowAction::Series(si) => {
+                        let s = state.borrow().library.tv_series[si].clone();
+                        let sub = video_lib::format_tv_count(
+                            lang,
+                            s.seasons.len(),
+                            s.total_episodes(),
+                            s.is_single_level(),
+                        );
+                        make_tv_row_widget(
+                            s.poster_path.as_deref(),
+                            78,
+                            116,
+                            "folder-videos-symbolic",
+                            &s.name,
+                            Some(&sub),
+                        )
+                    }
+                    TvRowAction::Season {
+                        series_idx,
+                        season_idx,
+                    } => {
+                        let (s_poster, sea_name, ep_len) = {
+                            let st = state.borrow();
+                            let s = &st.library.tv_series[series_idx];
+                            let sea = &s.seasons[season_idx];
+                            let label = if sea.name.is_empty() {
+                                s.name.clone()
+                            } else {
+                                sea.name.clone()
+                            };
+                            (s.poster_path.clone(), label, sea.episodes.len())
+                        };
+                        let sub = video_lib::format_tv_count(lang, 1, ep_len, true);
+                        make_tv_row_widget(
+                            s_poster.as_deref(),
+                            78,
+                            116,
+                            "folder-videos-symbolic",
+                            &sea_name,
+                            Some(&sub),
+                        )
+                    }
+                    TvRowAction::Episode(ei) => {
+                        let item = state.borrow().library.items[ei].clone();
+                        let ep_title = item.episode_display_title(lang);
+                        make_tv_row_widget(
+                            item.poster_path.as_deref(),
+                            78,
+                            116,
+                            "media-playback-start-symbolic",
+                            &ep_title,
+                            None,
+                        )
+                    }
+                };
+                let click = GestureClick::new();
+                let st_c = state.clone();
+                let ui_c = ui.clone();
+                click.connect_released(move |_, _, _, _| {
+                    st_c.borrow_mut().tab_focused[tab_idx] = vis_idx;
+                    activate_tv_row(&st_c, &ui_c, vis_idx);
+                });
+                row.add_controller(click);
+                page.list.append(&row);
+            }
+
+            if focused_idx == 0 {
+                page.scroller.reset();
+            }
+            highlight_row(&page.list, &page.scroll, &page.scroller, focused_idx, false);
+            continue;
+        }
+
+        page.crumb_lbl.set_visible(false);
         let (filtered, focused_idx) = {
             let mut st = state.borrow_mut();
             let vis: Vec<usize> = st
-                .all_items
+                .library
+                .items
                 .iter()
                 .enumerate()
                 .filter(|(_, item)| tab.matches(item.kind))
@@ -1359,65 +1484,46 @@ fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
         }
 
         for (vis_idx, item_idx) in filtered.into_iter().enumerate() {
-            let item = state.borrow().all_items[item_idx].clone();
+            let item = state.borrow().library.items[item_idx].clone();
             let (pw, ph) = match item.kind {
                 VideoKind::Movie | VideoKind::TvShow => (78, 116),
                 VideoKind::MusicVideo | VideoKind::Video => (116, 74),
             };
-
-            let poster_box = gtk4::Box::new(Orientation::Vertical, 0);
-            poster_box.set_size_request(pw, ph);
-            poster_box.set_halign(Align::Center);
-            poster_box.set_valign(Align::Center);
-            poster_box.set_hexpand(false);
-            poster_box.set_vexpand(false);
-            poster_box.set_overflow(Overflow::Hidden);
-            poster_box.add_css_class("neotv-video-poster");
-
-            if let Some(ref pp) = item.poster_path
-                && let Some(tex) = load_texture_cached(pp)
-            {
-                poster_box.add_css_class("has-cover");
-                let pic = make_cover_picture(&tex, pw, ph);
-                poster_box.append(&pic);
-            } else {
-                let icon = Image::from_icon_name(if item.is_music_video() {
+            let row = make_tv_row_widget(
+                item.poster_path.as_deref(),
+                pw,
+                ph,
+                if item.is_music_video() {
                     "multimedia-audio-player"
                 } else {
                     "multimedia-video-player"
-                });
-                icon.set_pixel_size(34);
-                icon.set_halign(Align::Center);
-                icon.set_valign(Align::Center);
-                icon.set_hexpand(true);
-                icon.set_vexpand(true);
-                icon.add_css_class("neotv-video-icon");
-                poster_box.append(&icon);
-            }
-
-            let title = Label::new(Some(&item.title));
-            title.set_halign(Align::Start);
-            title.set_valign(Align::Center);
-            title.set_ellipsize(pango::EllipsizeMode::End);
-            title.set_hexpand(true);
-            title.add_css_class("neotv-video-title");
-
-            let hbox = gtk4::Box::new(Orientation::Horizontal, 24);
-            hbox.add_css_class("neotv-video-row-inner");
-            hbox.append(&poster_box);
-            hbox.append(&title);
-
-            let row = ListBoxRow::new();
-            row.set_child(Some(&hbox));
-            row.add_css_class("neotv-video-row");
-            row.set_can_focus(false);
+                },
+                &item.title,
+                if item.kind == VideoKind::Video && !item.folder.is_empty() {
+                    Some(&item.folder)
+                } else {
+                    None
+                },
+            );
 
             let click = GestureClick::new();
             let st_c = state.clone();
             let player_c = ui.player.clone();
             let item_c = item.clone();
             click.connect_released(move |_, _, _, _| {
-                st_c.borrow_mut().tab_focused[tab_idx] = vis_idx;
+                let paths: Vec<PathBuf> = {
+                    let st = st_c.borrow();
+                    st.tab_items[tab_idx]
+                        .iter()
+                        .filter_map(|&idx| st.library.items.get(idx).map(|i| i.path.clone()))
+                        .collect()
+                };
+                {
+                    let mut st = st_c.borrow_mut();
+                    st.tab_focused[tab_idx] = vis_idx;
+                    st.playback_queue = paths;
+                    st.playback_pos = vis_idx;
+                }
                 let target_p = item_c.path.to_string_lossy().to_string();
                 player_c.open_target(&st_c, &target_p, Some(&item_c));
             });
@@ -1439,6 +1545,8 @@ fn rebuild_list(state: &Rc<RefCell<AppState>>, ui: &UiCtx) {
 }
 
 fn build_player_ui(
+    window: &adw::ApplicationWindow,
+    player_only: &Rc<Cell<bool>>,
     state: &Rc<RefCell<AppState>>,
     stack: &Stack,
     lang: Lang,
@@ -1627,6 +1735,8 @@ fn build_player_ui(
     player_root.add_overlay(&osd_layer);
 
     let player_ui = PlayerUi {
+        window: window.clone(),
+        player_only: player_only.clone(),
         stack: stack.clone(),
         backend,
         player_gallery,
@@ -1739,24 +1849,29 @@ fn build_player_ui(
     (player_root, player_ui)
 }
 
-fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Option<String>)> {
+fn build_ui(
+    app: &adw::Application,
+    cli_target: Option<String>,
+    from_shell: bool,
+) -> Rc<dyn Fn(Option<String>, bool)> {
     neotv_core::init_dark_theme(VIDEO_CSS);
 
     let lang = current_lang();
-    let roots = discover_video_roots();
-    let initial_fp = video_fingerprint(&roots);
-    let all_items = scan_videos_multi(&roots);
+    let roots = video_lib::discover_video_roots();
+    let initial_fp = video_lib::video_fingerprint(&roots);
+    let lib = video_lib::scan_video_library(&roots);
 
     let initial_tab = VideoTab::ALL
         .into_iter()
-        .find(|t| all_items.iter().any(|item| t.matches(item.kind)))
+        .find(|t| lib.items.iter().any(|item| t.matches(item.kind)))
         .unwrap_or(VideoTab::Movies);
 
     let state = Rc::new(RefCell::new(AppState {
-        roots: roots.clone(),
-        all_items,
+        library: lib,
         tab_items: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         tab_focused: [0; 4],
+        tv_drill: TvDrill::None,
+        tv_actions: Vec::new(),
         active_tab: initial_tab,
         hwdec_idx: 0,
         aspect_idx: 0,
@@ -1766,8 +1881,12 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         settings_focused: 0,
         transient_msg: None,
         current_item: None,
+        playback_queue: Vec::new(),
+        playback_pos: 0,
         is_playing: false,
     }));
+
+    let player_only = Rc::new(Cell::new(from_shell));
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -1797,7 +1916,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
     bd_widget.set_playing(true);
     let gallery = GalleryLoader::new(bd_widget);
 
-    let (player_root, player_ui) = build_player_ui(&state, &stack, lang, &gallery);
+    let (player_root, player_ui) = build_player_ui(&window, &player_only, &state, &stack, lang, &gallery);
 
     let scrim = gtk4::Box::new(Orientation::Vertical, 0);
     scrim.add_css_class("neotv-video-scrim");
@@ -1950,6 +2069,14 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
     cat_stack.set_vexpand(true);
 
     let make_video_tab_page = || -> VideoTabPage {
+        let crumb_lbl = Label::new(None);
+        crumb_lbl.add_css_class("neotv-tv-crumb");
+        crumb_lbl.set_halign(Align::Start);
+        crumb_lbl.set_margin_start(132);
+        crumb_lbl.set_margin_top(4);
+        crumb_lbl.set_margin_bottom(6);
+        crumb_lbl.set_visible(false);
+
         let list = ListBox::new();
         list.set_selection_mode(SelectionMode::None);
         list.set_can_focus(false);
@@ -1975,11 +2102,13 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         let page_box = gtk4::Box::new(Orientation::Vertical, 0);
         page_box.set_hexpand(true);
         page_box.set_vexpand(true);
+        page_box.append(&crumb_lbl);
         page_box.append(&scroll);
         page_box.append(&empty_lbl);
 
         VideoTabPage {
             page_box,
+            crumb_lbl,
             scroll,
             list,
             scroller,
@@ -2026,9 +2155,24 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
     window.set_content(Some(&stack));
     rebuild_list(&state, &ui);
 
-    if let Some(target) = cli_target {
+    // Click breadcrumb to step back in TV Show drill-down
+    {
+        let tv_page = &ui.pages[VideoTab::TvShow.index()];
+        let click = GestureClick::new();
+        let st_b = state.clone();
+        let ui_b = ui.clone();
+        click.connect_released(move |_, _, _, _| {
+            tv_drill_back(&st_b, &ui_b);
+        });
+        tv_page.crumb_lbl.add_controller(click);
+    }
+
+    if from_shell && consume_shell_launch(&state, &player_ui) {
+        // Launched straight into fullscreen player from neotv-shell XMB.
+    } else if let Some(target) = cli_target {
         let decoded = decode_cli_target(&target);
         if !decoded.is_empty() {
+            player_only.set(false);
             player_ui.open_target(&state, &decoded, None);
         }
     }
@@ -2044,31 +2188,43 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         });
     }
 
-    // Metadata enrichment sweep (TMDB / iTunes Movies / Wikipedia / Wikimedia / TheAudioDB)
+    // Metadata enrichment sweep (TMDB / IMDb+Cinemeta / iTunes / Wikipedia / Wikimedia / TheAudioDB)
     let spawn_video_meta = {
         let st_s = state.clone();
         let ui_s = ui.clone();
         Rc::new(move || {
-            let (roots, jobs): (Vec<VideoRoot>, Vec<(bool, String, Option<u32>, PathBuf)>) = {
+            let (roots, jobs): (Vec<VideoRoot>, Vec<(VideoMetaKind, String, Option<u32>, PathBuf)>) = {
                 let st = st_s.borrow();
                 let mut seen = HashSet::new();
                 let mut out = Vec::new();
-                for item in &st.all_items {
-                    let is_mv = item.is_music_video();
-                    if item.kind != VideoKind::Video && seen.insert((is_mv, item.query_key.clone())) {
-                        out.push((is_mv, item.query_key.clone(), item.hint_year, item.path.clone()));
+                for s in &st.library.tv_series {
+                    if seen.insert((VideoMetaKind::TvShow, s.query_key.clone())) {
+                        out.push((
+                            VideoMetaKind::TvShow,
+                            s.query_key.clone(),
+                            s.hint_year,
+                            s.folder_path.clone(),
+                        ));
                     }
                 }
-                (st.roots.clone(), out)
+                for item in &st.library.items {
+                    if item.kind != VideoKind::Video && item.kind != VideoKind::TvShow {
+                        let mk = item.meta_kind();
+                        if seen.insert((mk, item.query_key.clone())) {
+                            out.push((mk, item.query_key.clone(), item.hint_year, item.path.clone()));
+                        }
+                    }
+                }
+                (st.library.roots.clone(), out)
             };
             let plain_roots: Vec<PathBuf> = roots.iter().map(|r| r.path.clone()).collect();
-            let (tx, rx) = mpsc::channel::<Vec<VideoItem>>();
+            let (tx, rx) = mpsc::channel::<VideoLibrary>();
             thread::Builder::new()
                 .name("neotv-video-meta".into())
                 .spawn(move || {
-                    for (is_mv, qk, hy, vp) in jobs {
+                    for (mk, qk, hy, vp) in jobs {
                         metadata::resolve_video_gallery(
-                            is_mv,
+                            mk,
                             &qk,
                             hy,
                             Some(&vp),
@@ -2077,14 +2233,14 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                         );
                         thread::sleep(Duration::from_millis(500));
                     }
-                    let _ = tx.send(scan_videos_multi(&roots));
+                    let _ = tx.send(video_lib::scan_video_library(&roots));
                 })
                 .ok();
             let st_r = st_s.clone();
             let ui_r = ui_s.clone();
             glib::timeout_add_local(Duration::from_millis(800), move || match rx.try_recv() {
-                Ok(items) => {
-                    st_r.borrow_mut().all_items = items;
+                Ok(new_lib) => {
+                    st_r.borrow_mut().library = new_lib;
                     rebuild_list(&st_r, &ui_r);
                     glib::ControlFlow::Break
                 }
@@ -2111,12 +2267,8 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         let ui_c = ui.clone();
         rescan_btn.connect_clicked(move |_| {
             pop_c.popdown();
-            let roots = discover_video_roots();
-            {
-                let mut st = st_c.borrow_mut();
-                st.all_items = scan_videos_multi(&roots);
-                st.roots = roots;
-            }
+            let roots = video_lib::discover_video_roots();
+            st_c.borrow_mut().library = video_lib::scan_video_library(&roots);
             rebuild_list(&st_c, &ui_c);
         });
     }
@@ -2172,13 +2324,9 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                 if let Ok(file) = res
                     && let Some(path) = file.path()
                 {
-                    save_video_root(&path);
-                    let roots = discover_video_roots();
-                    {
-                        let mut st = st_d.borrow_mut();
-                        st.all_items = scan_videos_multi(&roots);
-                        st.roots = roots;
-                    }
+                    video_lib::save_video_root(&path);
+                    let roots = video_lib::discover_video_roots();
+                    st_d.borrow_mut().library = video_lib::scan_video_library(&roots);
                     rebuild_list(&st_d, &ui_d);
                 }
             });
@@ -2368,6 +2516,9 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
             // Library view navigation
             match key {
                 Key::Left | Key::KP_Left => {
+                    if tv_drill_back(&st_k, &ui_k) {
+                        return glib::Propagation::Stop;
+                    }
                     let prev_tab = {
                         let st = st_k.borrow();
                         let len = VideoTab::ALL.len() as i32;
@@ -2390,7 +2541,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                     let (active_tab, next) = {
                         let mut st = st_k.borrow_mut();
                         let tab = st.active_tab;
-                        let len = st.active_items().len();
+                        let len = st.active_row_count();
                         if len > 0 {
                             let f = st.active_focused_mut();
                             *f = (*f + len - 1) % len;
@@ -2406,7 +2557,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                     let (active_tab, next) = {
                         let mut st = st_k.borrow_mut();
                         let tab = st.active_tab;
-                        let len = st.active_items().len();
+                        let len = st.active_row_count();
                         if len > 0 {
                             let f = st.active_focused_mut();
                             *f = (*f + 1) % len;
@@ -2419,16 +2570,35 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                     glib::Propagation::Stop
                 }
                 Key::Return | Key::KP_Enter | Key::Select | Key::space => {
-                    let item_opt = {
-                        let st = st_k.borrow();
-                        st.active_items()
-                            .get(st.active_focused())
-                            .and_then(|&i| st.all_items.get(i))
-                            .cloned()
-                    };
-                    if let Some(item) = item_opt {
-                        let target = item.path.to_string_lossy().to_string();
-                        ui_k.player.open_target(&st_k, &target, Some(&item));
+                    let is_tv = st_k.borrow().active_tab == VideoTab::TvShow;
+                    if is_tv {
+                        let fi = st_k.borrow().active_focused();
+                        activate_tv_row(&st_k, &ui_k, fi);
+                    } else {
+                        let (item_opt, queue, q_pos) = {
+                            let st = st_k.borrow();
+                            let fi = st.active_focused();
+                            let item = st
+                                .active_items()
+                                .get(fi)
+                                .and_then(|&i| st.library.items.get(i))
+                                .cloned();
+                            let q: Vec<PathBuf> = st
+                                .active_items()
+                                .iter()
+                                .filter_map(|&i| st.library.items.get(i).map(|it| it.path.clone()))
+                                .collect();
+                            (item, q, fi)
+                        };
+                        if let Some(item) = item_opt {
+                            {
+                                let mut st = st_k.borrow_mut();
+                                st.playback_queue = queue;
+                                st.playback_pos = q_pos;
+                            }
+                            let target = item.path.to_string_lossy().to_string();
+                            ui_k.player.open_target(&st_k, &target, Some(&item));
+                        }
                     }
                     glib::Propagation::Stop
                 }
@@ -2436,7 +2606,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                     let (active_tab, next) = {
                         let mut st = st_k.borrow_mut();
                         let tab = st.active_tab;
-                        let len = st.active_items().len();
+                        let len = st.active_row_count();
                         if len > 0 {
                             let step = 6.min(len);
                             let f = st.active_focused_mut();
@@ -2453,7 +2623,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                     let (active_tab, next) = {
                         let mut st = st_k.borrow_mut();
                         let tab = st.active_tab;
-                        let len = st.active_items().len();
+                        let len = st.active_row_count();
                         if len > 0 {
                             let f = st.active_focused_mut();
                             *f = (*f + 6) % len;
@@ -2478,6 +2648,8 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                 Key::Escape | Key::BackSpace | Key::Back => {
                     if pop_k.is_visible() {
                         pop_k.popdown();
+                    } else if tv_drill_back(&st_k, &ui_k) {
+                        // stepped back one TV drill level
                     } else {
                         win_k.close();
                     }
@@ -2491,7 +2663,7 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
 
     // Background auto-discovery & rescan thread (automatically picks up mounted HDDs & new files).
     {
-        let (vid_tx, vid_rx) = mpsc::channel::<(Vec<VideoRoot>, Vec<VideoItem>)>();
+        let (vid_tx, vid_rx) = mpsc::channel::<VideoLibrary>();
         thread::Builder::new()
             .name("neotv-video-watcher".into())
             .spawn(move || {
@@ -2499,13 +2671,13 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                 let mut last_roots = roots;
                 loop {
                     thread::sleep(Duration::from_secs(4));
-                    let cur_roots = discover_video_roots();
-                    let cur_fp = video_fingerprint(&cur_roots);
+                    let cur_roots = video_lib::discover_video_roots();
+                    let cur_fp = video_lib::video_fingerprint(&cur_roots);
                     if cur_roots != last_roots || cur_fp != last_fp {
-                        let scanned = scan_videos_multi(&cur_roots);
-                        last_roots = cur_roots.clone();
+                        let scanned = video_lib::scan_video_library(&cur_roots);
+                        last_roots = cur_roots;
                         last_fp = cur_fp;
-                        if vid_tx.send((cur_roots, scanned)).is_err() {
+                        if vid_tx.send(scanned).is_err() {
                             break;
                         }
                     }
@@ -2520,12 +2692,8 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
             while let Ok(update) = vid_rx.try_recv() {
                 latest = Some(update);
             }
-            if let Some((new_roots, new_items)) = latest {
-                {
-                    let mut st = st_w.borrow_mut();
-                    st.roots = new_roots;
-                    st.all_items = new_items;
-                }
+            if let Some(new_lib) = latest {
+                st_w.borrow_mut().library = new_lib;
                 rebuild_list(&st_w, &ui_w);
             }
             glib::ControlFlow::Continue
@@ -2571,6 +2739,12 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
             if let Ok(raw) = fs::read_to_string(&cmd_path) {
                 let _ = fs::remove_file(&cmd_path);
                 match raw.trim() {
+                    "launch" => {
+                        win_cmd.set_visible(true);
+                        win_cmd.unminimize();
+                        consume_shell_launch(&st_cmd, &p_cmd);
+                        win_cmd.present();
+                    }
                     "player" => {
                         win_cmd.set_visible(true);
                         win_cmd.unminimize();
@@ -2587,12 +2761,8 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
                         win_cmd.close();
                     }
                     "rescan" => {
-                        let roots = discover_video_roots();
-                        {
-                            let mut st = st_cmd.borrow_mut();
-                            st.all_items = scan_videos_multi(&roots);
-                            st.roots = roots;
-                        }
+                        let roots = video_lib::discover_video_roots();
+                        st_cmd.borrow_mut().library = video_lib::scan_video_library(&roots);
                         rebuild_list(&st_cmd, &ui_cmd);
                     }
                     "play-pause" => {
@@ -2617,16 +2787,19 @@ fn build_ui(app: &adw::Application, cli_target: Option<String>) -> Rc<dyn Fn(Opt
         });
     }
 
-    let reveal_fn: Rc<dyn Fn(Option<String>)> = {
+    let reveal_fn: Rc<dyn Fn(Option<String>, bool)> = {
         let win_r = window.clone();
         let st_r = state.clone();
         let p_r = player_ui.clone();
-        Rc::new(move |target_opt: Option<String>| {
+        Rc::new(move |target_opt: Option<String>, launch_from_shell: bool| {
             win_r.set_visible(true);
             win_r.unminimize();
-            if let Some(target) = target_opt {
+            if launch_from_shell && consume_shell_launch(&st_r, &p_r) {
+                // opened straight into fullscreen player
+            } else if let Some(target) = target_opt {
                 let decoded = decode_cli_target(&target);
                 if !decoded.is_empty() {
+                    p_r.player_only.set(false);
                     p_r.open_target(&st_r, &decoded, None);
                 }
             }
@@ -2650,27 +2823,33 @@ fn main() {
         .build();
 
     let pending_target: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-    let reveal_ref: Rc<RefCell<Option<Rc<dyn Fn(Option<String>)>>>> =
+    let pending_from_shell: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let reveal_ref: Rc<RefCell<Option<Rc<dyn Fn(Option<String>, bool)>>>> =
         Rc::new(RefCell::new(None));
 
     let pending_cmd = Rc::clone(&pending_target);
+    let pending_fs = Rc::clone(&pending_from_shell);
     app.connect_command_line(move |app, cmd| {
-        let args = cmd.arguments();
-        if args.len() > 1
-            && let Some(s) = args[1].to_str()
-        {
-            *pending_cmd.borrow_mut() = Some(s.to_string());
+        for arg in cmd.arguments().into_iter().skip(1) {
+            if let Some(s) = arg.to_str() {
+                if s == "--from-shell" {
+                    pending_fs.set(true);
+                } else {
+                    *pending_cmd.borrow_mut() = Some(s.to_string());
+                }
+            }
         }
         app.activate();
         0.into()
     });
 
     app.connect_activate(move |app| {
+        let from_shell = pending_from_shell.replace(false);
         let target = pending_target.borrow_mut().take();
         if let Some(reveal) = reveal_ref.borrow().as_ref() {
-            reveal(target);
+            reveal(target, from_shell);
         } else {
-            let reveal = build_ui(app, target);
+            let reveal = build_ui(app, target, from_shell);
             *reveal_ref.borrow_mut() = Some(reveal);
         }
     });

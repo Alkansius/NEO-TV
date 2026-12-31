@@ -6,17 +6,19 @@ mod panels;
 mod sysmon;
 
 use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use i18n::tr;
 
 use gtk4::gdk::Key;
-use gtk4::glib;
+use gtk4::{gio, glib};
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CenterBox, Entry, EventControllerKey, Grid, Image, Label,
-    Orientation, PolicyType, PropagationPhase, ScrolledWindow, Stack, StackTransitionType,
-    WindowHandle, pango,
+    Align, Box as GtkBox, Button, CenterBox, ContentFit, Entry, EventControllerKey, Grid, Image,
+    Label, Orientation, Overflow, Overlay, Picture, PolicyType, PropagationPhase, ScrolledWindow,
+    Stack, StackTransitionType, WindowHandle, pango,
 };
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
@@ -24,6 +26,103 @@ use libadwaita::prelude::AdwApplicationWindowExt;
 const APP_ID: &str = "org.neotv.Settings";
 const SETTINGS_CSS: &str = include_str!("../style.css");
 const GRID_COLUMNS: i32 = 4;
+
+const WALLPAPER_CANDIDATES: &[&str] = &[
+    "/workspace/assets/wallpapers/default.png",
+    "/usr/share/backgrounds/neotv/default.png",
+    "/usr/share/backgrounds/oneos/default.png",
+    "/usr/share/backgrounds/eon-os/default.png",
+];
+
+fn xdg_config_home() -> PathBuf {
+    std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(home).join(".config")
+        })
+}
+
+fn decode_file_uri(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('\'').trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let bytes = without_scheme.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    let path = PathBuf::from(decoded);
+    if path.is_file() { Some(path) } else { None }
+}
+
+fn background_settings() -> Option<gio::Settings> {
+    let source = gio::SettingsSchemaSource::default()?;
+    source.lookup("org.gnome.desktop.background", true)?;
+    Some(gio::Settings::new("org.gnome.desktop.background"))
+}
+
+fn resolve_frost_backdrop_path(bg_settings: Option<&gio::Settings>) -> Option<PathBuf> {
+    if neotv_core::now_playing::sync_backdrop_enabled()
+        && let Some(active) = neotv_core::now_playing::read_active()
+        && let Some(photo) = neotv_core::now_playing::collect_photos(&active).into_iter().next()
+    {
+        return Some(photo);
+    }
+    if let Some(gs) = bg_settings {
+        for key in ["picture-uri-dark", "picture-uri"] {
+            if let Some(path) = decode_file_uri(gs.string(key).as_str()) {
+                return Some(path);
+            }
+        }
+    }
+    for rel in ["neotv/wallpaper", "eon-de/wallpaper"] {
+        let saved = xdg_config_home().join(rel);
+        if let Ok(text) = fs::read_to_string(&saved)
+            && let Some(path) = decode_file_uri(&text)
+        {
+            return Some(path);
+        }
+    }
+    if let Ok(env_path) = std::env::var("NEOTV_WALLPAPER") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    WALLPAPER_CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+fn apply_frost_backdrop(picture: &Picture, bg_settings: Option<&gio::Settings>) {
+    if let Some(path) = resolve_frost_backdrop_path(bg_settings) {
+        picture.set_filename(Some(&path));
+        picture.set_visible(true);
+    } else {
+        picture.set_filename(None::<&str>);
+        picture.set_visible(false);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PanelSpec {
@@ -197,7 +296,10 @@ fn rebuild_grid(
     apply_tile_focus(tiles, visible, focused_pos);
 }
 
-fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(PanelSpec)> {
+fn build_ui(
+    app: &adw::Application,
+    initial_panel: Option<String>,
+) -> (Rc<dyn Fn(PanelSpec)>, Rc<dyn Fn()>) {
     neotv_core::init_dark_theme(SETTINGS_CSS);
     if let Some(display) = gtk4::gdk::Display::default() {
         let theme = gtk4::IconTheme::for_display(&display);
@@ -597,12 +699,66 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
         });
     }
 
+    let bg_settings = background_settings();
+    let frost_bg = Picture::new();
+    frost_bg.add_css_class("eon-settings-frost-bg");
+    frost_bg.set_content_fit(ContentFit::Cover);
+    frost_bg.set_can_shrink(true);
+    frost_bg.set_hexpand(true);
+    frost_bg.set_vexpand(true);
+    frost_bg.set_halign(Align::Fill);
+    frost_bg.set_valign(Align::Fill);
+    frost_bg.set_can_target(false);
+    frost_bg.set_can_focus(false);
+    apply_frost_backdrop(&frost_bg, bg_settings.as_ref());
+
+    let refresh_frost: Rc<dyn Fn()> = {
+        let pic = frost_bg.clone();
+        let gs = bg_settings.clone();
+        Rc::new(move || apply_frost_backdrop(&pic, gs.as_ref()))
+    };
+
+    if let Some(gs) = bg_settings.as_ref() {
+        let pic_dark = frost_bg.clone();
+        let gs_dark = gs.clone();
+        gs.connect_changed(Some("picture-uri-dark"), move |_, _| {
+            apply_frost_backdrop(&pic_dark, Some(&gs_dark));
+        });
+        let pic_light = frost_bg.clone();
+        let gs_light = gs.clone();
+        gs.connect_changed(Some("picture-uri"), move |_, _| {
+            apply_frost_backdrop(&pic_light, Some(&gs_light));
+        });
+        // Keep GSettings alive for the lifetime of the window so signals stay connected.
+        let gs_keep = gs.clone();
+        window.connect_destroy(move |_| {
+            let _ = &gs_keep;
+        });
+    }
+
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.add_css_class("eon-settings-frame");
+    root.set_hexpand(true);
+    root.set_vexpand(true);
     root.append(&header_handle);
     root.append(&stack);
 
-    window.set_content(Some(&root));
+    let frost_clip = Overlay::new();
+    frost_clip.add_css_class("eon-settings-frost-clip");
+    frost_clip.set_overflow(Overflow::Hidden);
+    frost_clip.set_hexpand(true);
+    frost_clip.set_vexpand(true);
+    frost_clip.set_child(Some(&frost_bg));
+    frost_clip.add_overlay(&root);
+    frost_clip.set_measure_overlay(&root, true);
+
+    let shell = GtkBox::new(Orientation::Vertical, 0);
+    shell.add_css_class("eon-settings-shell");
+    shell.set_hexpand(true);
+    shell.set_vexpand(true);
+    shell.append(&frost_clip);
+
+    window.set_content(Some(&shell));
 
     let opened_initial = if let Some(arg) = initial_panel
         && let Some(spec) = find_panel_spec(&arg)
@@ -620,7 +776,7 @@ fn build_ui(app: &adw::Application, initial_panel: Option<String>) -> Rc<dyn Fn(
             gtk4::prelude::GtkWindowExt::set_focus(&win_unfocus, None::<&gtk4::Widget>);
         });
     }
-    open_panel
+    (open_panel, refresh_frost)
 }
 
 fn main() -> glib::ExitCode {
@@ -632,6 +788,7 @@ fn main() -> glib::ExitCode {
 
     let init_ref = Rc::new(RefCell::new(initial_panel));
     let opener_ref: Rc<RefCell<Option<Rc<dyn Fn(PanelSpec)>>>> = Rc::new(RefCell::new(None));
+    let frost_ref: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let init_cmd = Rc::clone(&init_ref);
     app.connect_command_line(move |app, cmd| {
         let args = cmd.arguments();
@@ -647,6 +804,9 @@ fn main() -> glib::ExitCode {
     app.connect_activate(move |app| {
         let panel = init_ref.borrow_mut().take();
         if let Some(win) = app.active_window() {
+            if let Some(refresh) = frost_ref.borrow().as_ref() {
+                refresh();
+            }
             if let Some(arg) = panel
                 && let Some(spec) = find_panel_spec(&arg)
                 && let Some(opener) = opener_ref.borrow().as_ref()
@@ -655,8 +815,9 @@ fn main() -> glib::ExitCode {
             }
             win.present();
         } else {
-            let opener = build_ui(app, panel);
+            let (opener, refresh) = build_ui(app, panel);
             *opener_ref.borrow_mut() = Some(opener);
+            *frost_ref.borrow_mut() = Some(refresh);
         }
     });
 

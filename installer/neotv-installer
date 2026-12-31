@@ -98,8 +98,10 @@ STRINGS = {
         "done_title": "NeoTV встановлено!",
         "done_sub": "Вийміть USB-носій і перезавантажте пристрій, щоб запустити NeoTV.",
         "reboot_now": "Перезавантажити",
+        "power_off": "Вимкнути",
         "fail_title": "Помилка встановлення",
         "fail_sub": "Під час інсталяції сталася помилка. Деталі у журналі нижче.",
+        "remote_hints": "▲▼ Навігація   ·   ◀▶ Змінити   ·   OK Вибрати   ·   Назад Повернутись",
     },
     "en": {
         "window_title": "Install NeoTV",
@@ -140,8 +142,22 @@ STRINGS = {
         "done_title": "NeoTV is Installed!",
         "done_sub": "Remove the USB installation media and restart to boot into NeoTV.",
         "reboot_now": "Reboot Now",
+        "power_off": "Power Off",
         "fail_title": "Installation Failed",
         "fail_sub": "An error occurred during installation. Check the log below for details.",
+        "remote_hints": "▲▼ Navigate   ·   ◀▶ Change   ·   OK Select   ·   Back Previous step",
+    },
+    "pl": {
+        "power_off": "Wyłącz",
+        "remote_hints": "▲▼ Nawigacja   ·   ◀▶ Zmień   ·   OK Wybierz   ·   Wstecz Poprzedni krok",
+    },
+    "de": {
+        "power_off": "Ausschalten",
+        "remote_hints": "▲▼ Navigieren   ·   ◀▶ Ändern   ·   OK Auswählen   ·   Zurück Vorheriger Schritt",
+    },
+    "fr": {
+        "power_off": "Éteindre",
+        "remote_hints": "▲▼ Naviguer   ·   ◀▶ Modifier   ·   OK Sélectionner   ·   Retour Étape précédente",
     },
 }
 
@@ -215,28 +231,46 @@ window.neotv-installer-window {
     color: #fecaca;
 }
 button.neotv-primary-btn {
-    padding: 8px 24px;
+    padding: 10px 28px;
     border-radius: 999px;
     background-color: #4bc3f2;
     color: #061018;
+    font-size: 16px;
     font-weight: 700;
     border: none;
 }
 button.neotv-danger-btn {
-    padding: 8px 24px;
+    padding: 10px 28px;
     border-radius: 999px;
     background-color: #ef4444;
     color: #ffffff;
+    font-size: 16px;
     font-weight: 700;
     border: none;
 }
 button.neotv-secondary-btn {
-    padding: 8px 20px;
+    padding: 10px 24px;
     border-radius: 999px;
     background-color: rgba(255, 255, 255, 0.10);
     color: #f1f5f9;
+    font-size: 16px;
     font-weight: 500;
     border: none;
+}
+.neotv-step-arrow {
+    color: rgba(103, 232, 249, 0.72);
+    font-size: 14px;
+    font-weight: 600;
+}
+.neotv-remote-hints {
+    padding: 6px 18px;
+    margin-bottom: 14px;
+    border-radius: 999px;
+    background-color: rgba(15, 22, 32, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: rgba(203, 213, 225, 0.78);
+    font-size: 12.5px;
+    font-weight: 500;
 }
 .neotv-log-scroll {
     border: 1px solid rgba(255, 255, 255, 0.10);
@@ -254,11 +288,33 @@ button.neotv-primary-btn:focus-visible,
 button.neotv-danger-btn:focus-visible,
 button.neotv-secondary-btn:focus-visible,
 row.is-remote-focused {
-    outline: 2.5px solid #4bc3f2;
+    outline: 3px solid #4bc3f2;
     outline-offset: 2px;
-    box-shadow: 0 0 18px rgba(75, 195, 242, 0.48);
+    box-shadow: 0 0 22px rgba(75, 195, 242, 0.55);
+}
+row.is-remote-focused {
+    background-color: rgba(75, 195, 242, 0.14);
 }
 """
+
+
+def _keys(*names: str) -> tuple[int, ...]:
+    out = []
+    for name in names:
+        val = getattr(Gdk, name, None)
+        if val is not None:
+            out.append(val)
+    return tuple(out)
+
+
+KEYS_UP = _keys("KEY_Up", "KEY_KP_Up")
+KEYS_DOWN = _keys("KEY_Down", "KEY_KP_Down")
+KEYS_LEFT = _keys("KEY_Left", "KEY_KP_Left")
+KEYS_RIGHT = _keys("KEY_Right", "KEY_KP_Right")
+KEYS_OK = _keys("KEY_Return", "KEY_KP_Enter", "KEY_Select", "KEY_space", "KEY_Execute")
+KEYS_BACK = _keys("KEY_Escape", "KEY_Back", "KEY_BackSpace", "KEY_XF86Back")
+KEYS_PAGE_UP = _keys("KEY_Page_Up", "KEY_ChannelUp", "KEY_KP_Page_Up")
+KEYS_PAGE_DOWN = _keys("KEY_Page_Down", "KEY_ChannelDown", "KEY_KP_Page_Down")
 
 
 def find_asset(*candidates: str) -> str | None:
@@ -401,10 +457,14 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         self.lang = LANGUAGES[self.lang_idx][0]
         self.current_step = 0
         self.disks: list[dict] = []
+        self.disk_rows: list[tuple[Adw.ActionRow, Gtk.CheckButton, dict]] = []
         self.selected_disk: dict | None = None
         self.installing = False
         self.timezones = list_timezones()
         self._last_remote_widget: Gtk.Widget | None = None
+        self._focused_leaf: Gtk.Widget | None = None
+        self._cursor_hide_id: int | None = None
+        self._hidden_cursor = Gdk.Cursor.new_from_name("none", None)
 
         self.set_default_size(960, 680)
         self.set_size_request(760, 560)
@@ -412,6 +472,7 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
 
         self._build_ui()
         self._install_remote_nav()
+        self._install_remote_cursor()
         self._apply_language_selection(self.lang_idx, sync_region=True)
         self._go_to_step(0)
 
@@ -481,6 +542,11 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
 
         root_box.append(self.footer)
 
+        self.hints_lbl = Gtk.Label()
+        self.hints_lbl.add_css_class("neotv-remote-hints")
+        self.hints_lbl.set_halign(Gtk.Align.CENTER)
+        root_box.append(self.hints_lbl)
+
     def _wrap_page(self, inner: Gtk.Widget) -> Gtk.Widget:
         clamp = Adw.Clamp()
         clamp.set_maximum_size(700)
@@ -537,6 +603,10 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         self.lang_title_lbl = Gtk.Label()
         lang_card.append(self.lang_title_lbl)
 
+        lang_prev_lbl = Gtk.Label(label="◀")
+        lang_prev_lbl.add_css_class("neotv-step-arrow")
+        lang_card.append(lang_prev_lbl)
+
         lang_model = Gtk.StringList.new([label for _, _, label, _, _ in LANGUAGES])
         self.lang_dropdown = Gtk.DropDown(
             model=lang_model,
@@ -545,6 +615,10 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         self.lang_dropdown.set_selected(self.lang_idx)
         self.lang_dropdown.connect("notify::selected", self._on_lang_selected)
         lang_card.append(self.lang_dropdown)
+
+        lang_next_lbl = Gtk.Label(label="▶")
+        lang_next_lbl.add_css_class("neotv-step-arrow")
+        lang_card.append(lang_next_lbl)
         box.append(lang_card)
 
         self.start_install_btn = Gtk.Button()
@@ -572,8 +646,9 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         tz_model = Gtk.StringList.new(self.timezones)
         self.tz_row = Adw.ComboRow()
         self.tz_row.set_model(tz_model)
-        self.tz_row.set_enable_search(True)
+        self.tz_row.set_enable_search(False)
         self.tz_row.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
+        self.tz_row.set_subtitle("◀ / ▶")
         if "Europe/Kyiv" in self.timezones:
             self.tz_row.set_selected(self.timezones.index("Europe/Kyiv"))
         group.add(self.tz_row)
@@ -582,6 +657,7 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         self.kb_row = Adw.ComboRow()
         self.kb_row.set_model(kb_model)
         self.kb_row.set_selected(0)
+        self.kb_row.set_subtitle("◀ / ▶")
         group.add(self.kb_row)
 
         box.append(group)
@@ -703,6 +779,7 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         log_scroll.add_css_class("neotv-log-scroll")
         log_scroll.set_min_content_height(210)
         log_scroll.set_child(self.log_view)
+        self.log_scroll = log_scroll
         self.log_expander.set_child(log_scroll)
         box.append(self.log_expander)
 
@@ -717,11 +794,20 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         self.done_status.set_paintable(DoneBadgePaintable())
         box.append(self.done_status)
 
+        done_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        done_btns.set_halign(Gtk.Align.CENTER)
+
         self.reboot_btn = Gtk.Button()
         self.reboot_btn.add_css_class("neotv-primary-btn")
-        self.reboot_btn.set_halign(Gtk.Align.CENTER)
         self.reboot_btn.connect("clicked", self._on_reboot)
-        box.append(self.reboot_btn)
+        done_btns.append(self.reboot_btn)
+
+        self.poweroff_btn = Gtk.Button()
+        self.poweroff_btn.add_css_class("neotv-secondary-btn")
+        self.poweroff_btn.connect("clicked", self._on_poweroff)
+        done_btns.append(self.poweroff_btn)
+
+        box.append(done_btns)
 
         self.stack.add_named(self._wrap_page(box), "done")
 
@@ -789,6 +875,8 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         self.done_status.set_title(self.t("done_title"))
         self.done_status.set_description(self.t("done_sub"))
         self.reboot_btn.set_label(self.t("reboot_now"))
+        self.poweroff_btn.set_label(self.t("power_off"))
+        self.hints_lbl.set_text(self.t("remote_hints"))
 
         self._update_nav_buttons()
 
@@ -797,6 +885,7 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
             self.disk_list_box.remove(child)
 
         self.disks = discover_disks()
+        self.disk_rows = []
         prev_path = self.selected_disk["path"] if self.selected_disk else None
         self.selected_disk = None
 
@@ -804,6 +893,8 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
             self.disk_list_box.set_visible(False)
             self.no_disk_status.set_visible(True)
             self._update_nav_buttons()
+            if self.current_step == 2:
+                GLib.idle_add(self._focus_step_default, 2)
             return
 
         self.disk_list_box.set_visible(True)
@@ -816,6 +907,7 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
             row.set_subtitle(f"{d['size_str']}  ·  {d['tran']}")
 
             radio = Gtk.CheckButton()
+            radio.set_can_focus(False)
             if first_btn is None:
                 first_btn = radio
             else:
@@ -829,12 +921,15 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
             row.add_prefix(radio)
             row.set_activatable_widget(radio)
             self.disk_list_box.append(row)
+            self.disk_rows.append((row, radio, d))
 
         if self.selected_disk is None and self.disks and first_btn is not None:
             first_btn.set_active(True)
             self.selected_disk = self.disks[0]
 
         self._update_nav_buttons()
+        if self.current_step == 2:
+            GLib.idle_add(self._focus_step_default, 2)
 
     def _on_disk_toggled(self, btn: Gtk.CheckButton, disk: dict):
         if btn.get_active():
@@ -909,6 +1004,39 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
             self.stack.set_visible_child_name("done")
         self._update_nav_buttons()
         GLib.idle_add(self._focus_step_default, step)
+        GLib.timeout_add(240, self._focus_step_default_if_step, step)
+
+    def _focus_step_default_if_step(self, step: int) -> bool:
+        if self.current_step == step and self._focused_leaf is None:
+            self._focus_step_default(step)
+        elif self.current_step == step and (
+            self._last_remote_widget is None or not self._last_remote_widget.get_mapped()
+        ):
+            self._focus_step_default(step)
+        return False
+
+    def _install_remote_cursor(self):
+        self.set_cursor(self._hidden_cursor)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", self._on_pointer_motion)
+        self.add_controller(motion)
+
+    def _hide_cursor_cb(self) -> bool:
+        self._cursor_hide_id = None
+        self.set_cursor(self._hidden_cursor)
+        return False
+
+    def _on_pointer_motion(self, *_args):
+        self.set_cursor(None)
+        if self._cursor_hide_id is not None:
+            GLib.source_remove(self._cursor_hide_id)
+        self._cursor_hide_id = GLib.timeout_add(2500, self._hide_cursor_cb)
+
+    def _hide_cursor_now(self):
+        if self._cursor_hide_id is not None:
+            GLib.source_remove(self._cursor_hide_id)
+            self._cursor_hide_id = None
+        self.set_cursor(self._hidden_cursor)
 
     def _install_remote_nav(self):
         ctrl = Gtk.EventControllerKey()
@@ -916,6 +1044,11 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         ctrl.connect("key-pressed", self._on_remote_key)
         self.add_controller(ctrl)
         self.connect("notify::focus-widget", self._on_focus_widget_changed)
+        self.stack.connect("notify::transition-running", self._on_stack_transition)
+
+    def _on_stack_transition(self, *_args):
+        if not self.stack.get_transition_running():
+            self._focus_step_default_if_step(self.current_step)
 
     def _set_remote_highlight(self, widget: Gtk.Widget | None):
         if self._last_remote_widget is not None:
@@ -999,7 +1132,7 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
     def _find_current_leaf(rows, focus: Gtk.Widget) -> tuple[int, int] | None:
         for r_idx, row in enumerate(rows):
             for c_idx, (leaf, _) in enumerate(row):
-                if focus == leaf or focus.is_ancestor(leaf):
+                if focus == leaf or leaf.is_ancestor(focus):
                     return (r_idx, c_idx)
         return None
 
@@ -1014,7 +1147,7 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         page = self.stack.get_visible_child()
         if not isinstance(page, Gtk.ScrolledWindow):
             return
-        if target.is_ancestor(self.footer):
+        if self.footer.is_ancestor(target):
             return
         adj = page.get_vadjustment()
         page_sz = adj.get_page_size()
@@ -1032,9 +1165,42 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
             adj.set_value(min(max_v, adj.get_value() + (y1 - page_sz) + 48.0))
 
     def _focus_remote_widget(self, widget: Gtk.Widget):
+        self._focused_leaf = widget
         widget.grab_focus()
         self._set_remote_highlight(widget)
         self._scroll_remote_widget(widget)
+
+    def _restore_focus_after_popover(self) -> bool:
+        target = self._focused_leaf or self._last_remote_widget
+        if target is not None and target.get_visible() and target.get_sensitive():
+            self._focus_remote_widget(target)
+        return False
+
+    @staticmethod
+    def _step_selector(widget: Gtk.Widget, delta: int) -> bool:
+        if not isinstance(widget, (Gtk.DropDown, Adw.ComboRow)):
+            return False
+        model = widget.get_model()
+        if model is None:
+            return False
+        n = int(model.get_n_items())
+        if n <= 0:
+            return False
+        cur = int(widget.get_selected())
+        nxt = (cur + delta) % n
+        widget.set_selected(nxt)
+        return True
+
+    def _find_disk_row(self, widget: Gtk.Widget) -> tuple[Adw.ActionRow, Gtk.CheckButton, dict] | None:
+        for row, radio, disk in self.disk_rows:
+            if widget == row or row.is_ancestor(widget):
+                return (row, radio, disk)
+        return None
+
+    def _scroll_log(self, delta: float):
+        adj = self.log_scroll.get_vadjustment()
+        max_v = max(0.0, adj.get_upper() - adj.get_page_size())
+        adj.set_value(max(0.0, min(max_v, adj.get_value() + delta)))
 
     def _focus_step_default(self, step: int) -> bool:
         target: Gtk.Widget | None = None
@@ -1043,14 +1209,22 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         elif step == 1:
             target = self.tz_row
         elif step == 2:
-            first_row = self.disk_list_box.get_first_child()
-            target = first_row if (first_row is not None and self.disk_list_box.get_visible()) else self.refresh_disk_btn
+            if self.disk_rows and self.disk_list_box.get_visible():
+                target = next(
+                    (row for row, radio, _ in self.disk_rows if radio.get_active()),
+                    self.disk_rows[0][0],
+                )
+            else:
+                target = self.refresh_disk_btn
         elif step == 3:
             target = self.wipe_switch
         elif step == 5:
             target = self.reboot_btn
-        elif step == 4 and self.fail_banner.get_visible():
-            target = self.back_btn
+        elif step == 4:
+            if self.fail_banner.get_visible():
+                target = self.back_btn
+            else:
+                target = self.log_expander
 
         if target is not None and target.get_visible() and target.get_sensitive():
             self._focus_remote_widget(target)
@@ -1059,11 +1233,20 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
             if rows:
                 self._focus_remote_widget(rows[0][0][0])
             else:
+                self._focused_leaf = None
                 self._set_remote_highlight(None)
         return False
 
-    @staticmethod
-    def _activate_remote_leaf(w: Gtk.Widget):
+    def _activate_remote_leaf(self, w: Gtk.Widget):
+        disk_match = self._find_disk_row(w)
+        if disk_match is not None:
+            _row, radio, _disk = disk_match
+            if radio.get_active():
+                if self.next_btn.get_visible() and self.next_btn.get_sensitive():
+                    self._focus_remote_widget(self.next_btn)
+            else:
+                radio.set_active(True)
+            return
         if isinstance(w, Adw.SwitchRow):
             w.set_active(not w.get_active())
         elif isinstance(w, Gtk.CheckButton):
@@ -1076,19 +1259,25 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
             w.activate()
 
     def _on_remote_key(self, _ctrl, keyval: int, _keycode: int, _state) -> bool:
+        self._hide_cursor_now()
         focus = self.get_focus()
         if focus is not None:
             popover = focus.get_ancestor(Gtk.Popover.__gtype__)
             if isinstance(popover, Gtk.Popover):
-                if keyval in (Gdk.KEY_Escape, Gdk.KEY_Back):
+                if keyval in KEYS_BACK:
                     popover.popdown()
+                    GLib.idle_add(self._restore_focus_after_popover)
                     return True
-                if keyval == Gdk.KEY_Select:
-                    focus.activate()
-                    return True
+                if keyval in KEYS_OK:
+                    if keyval == getattr(Gdk, "KEY_Select", None):
+                        focus.activate()
+                    GLib.timeout_add(80, self._restore_focus_after_popover)
+                    return False
+                if keyval in KEYS_PAGE_UP or keyval in KEYS_PAGE_DOWN:
+                    return False
                 return False
 
-        if keyval in (Gdk.KEY_Escape, Gdk.KEY_Back):
+        if keyval in KEYS_BACK:
             if not self.installing and self.current_step > 0 and self.current_step <= 4:
                 self._on_back()
                 return True
@@ -1096,22 +1285,23 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
 
         rows = self._collect_remote_rows()
         if not rows:
+            if self.current_step == 4 and self.log_expander.get_expanded():
+                if keyval in KEYS_UP:
+                    self._scroll_log(-80.0)
+                    return True
+                if keyval in KEYS_DOWN:
+                    self._scroll_log(80.0)
+                    return True
             return False
 
         pos = self._find_current_leaf(rows, focus) if focus is not None else None
+        if pos is None and self._focused_leaf is not None:
+            pos = self._find_current_leaf(rows, self._focused_leaf)
         if pos is None:
-            if keyval in (Gdk.KEY_Up, Gdk.KEY_KP_Up, Gdk.KEY_Left, Gdk.KEY_KP_Left):
+            if keyval in KEYS_UP or keyval in KEYS_LEFT:
                 self._focus_remote_widget(rows[-1][-1][0])
                 return True
-            if keyval in (
-                Gdk.KEY_Down,
-                Gdk.KEY_KP_Down,
-                Gdk.KEY_Right,
-                Gdk.KEY_KP_Right,
-                Gdk.KEY_Return,
-                Gdk.KEY_KP_Enter,
-                Gdk.KEY_Select,
-            ):
+            if keyval in KEYS_DOWN or keyval in KEYS_RIGHT or keyval in KEYS_OK:
                 self._focus_remote_widget(rows[0][0][0])
                 return True
             return False
@@ -1120,41 +1310,73 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
         cur, cur_rect = rows[r][c]
         cur_cx = cur_rect.get_x() + cur_rect.get_width() * 0.5
 
-        if keyval in (Gdk.KEY_Up, Gdk.KEY_KP_Up):
+        if keyval in KEYS_UP:
+            if (
+                self.current_step == 4
+                and cur == self.back_btn
+                and self.log_expander.get_expanded()
+                and self.log_scroll.get_vadjustment().get_value() > 1.0
+            ):
+                self._scroll_log(-90.0)
+                return True
             next_r = (r - 1) % len(rows)
             next_c = self._closest_in_row(rows[next_r], cur_cx)
             self._focus_remote_widget(rows[next_r][next_c][0])
             return True
-        if keyval in (Gdk.KEY_Down, Gdk.KEY_KP_Down):
+        if keyval in KEYS_DOWN:
+            if self.current_step == 4 and cur == self.log_expander and self.log_expander.get_expanded():
+                adj = self.log_scroll.get_vadjustment()
+                max_v = max(0.0, adj.get_upper() - adj.get_page_size())
+                if adj.get_value() < max_v - 1.0:
+                    self._scroll_log(90.0)
+                    return True
             next_r = (r + 1) % len(rows)
             next_c = self._closest_in_row(rows[next_r], cur_cx)
             self._focus_remote_widget(rows[next_r][next_c][0])
             return True
-        if keyval in (Gdk.KEY_Page_Up,):
+        if keyval in KEYS_PAGE_UP:
+            if cur == self.tz_row and self._step_selector(cur, -10):
+                return True
+            if self.current_step == 4 and self.log_expander.get_expanded():
+                self._scroll_log(-180.0)
+                return True
             next_r = max(0, r - 4)
             next_c = self._closest_in_row(rows[next_r], cur_cx)
             self._focus_remote_widget(rows[next_r][next_c][0])
             return True
-        if keyval in (Gdk.KEY_Page_Down,):
+        if keyval in KEYS_PAGE_DOWN:
+            if cur == self.tz_row and self._step_selector(cur, 10):
+                return True
+            if self.current_step == 4 and self.log_expander.get_expanded():
+                self._scroll_log(180.0)
+                return True
             next_r = min(len(rows) - 1, r + 4)
             next_c = self._closest_in_row(rows[next_r], cur_cx)
             self._focus_remote_widget(rows[next_r][next_c][0])
             return True
-        if keyval in (Gdk.KEY_Left, Gdk.KEY_KP_Left):
+        if keyval in KEYS_LEFT:
             if len(rows[r]) > 1:
                 next_c = (c - 1) % len(rows[r])
                 self._focus_remote_widget(rows[r][next_c][0])
+            elif self._step_selector(cur, -1):
+                pass
+            elif (disk_match := self._find_disk_row(cur)) is not None:
+                disk_match[1].set_active(True)
             elif isinstance(cur, Adw.SwitchRow) and cur.get_active():
                 cur.set_active(False)
             return True
-        if keyval in (Gdk.KEY_Right, Gdk.KEY_KP_Right):
+        if keyval in KEYS_RIGHT:
             if len(rows[r]) > 1:
                 next_c = (c + 1) % len(rows[r])
                 self._focus_remote_widget(rows[r][next_c][0])
+            elif self._step_selector(cur, 1):
+                pass
+            elif (disk_match := self._find_disk_row(cur)) is not None:
+                disk_match[1].set_active(True)
             elif isinstance(cur, Adw.SwitchRow) and not cur.get_active():
                 cur.set_active(True)
             return True
-        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_Select, Gdk.KEY_space):
+        if keyval in KEYS_OK:
             self._activate_remote_leaf(cur)
             return True
         return False
@@ -1257,10 +1479,19 @@ class NeoTvInstallerWindow(Adw.ApplicationWindow):
             self.fail_banner.set_visible(True)
             self.log_expander.set_expanded(True)
             self._update_nav_buttons()
+            GLib.idle_add(self._focus_step_default, 4)
         return False
 
     def _on_reboot(self, *_args):
         for cmd in (["loginctl", "reboot"], ["reboot"], ["pkexec", "reboot"]):
+            try:
+                subprocess.Popen(cmd)
+                return
+            except OSError:
+                continue
+
+    def _on_poweroff(self, *_args):
+        for cmd in (["loginctl", "poweroff"], ["poweroff"], ["pkexec", "poweroff"]):
             try:
                 subprocess.Popen(cmd)
                 return

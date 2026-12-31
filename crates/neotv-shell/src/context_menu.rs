@@ -1,10 +1,14 @@
-//! Remote-navigable + mouse-clickable dark-glass context menu anchored beside the NeoTV dock.
+//! Remote-navigable + mouse-clickable dark-glass context menu for the horizontal NeoTV XMB bar.
+//! Opens **upward** above the focused icon (with a downward chevron `⌄`) when idle at the bottom,
+//! or **downward** below the raised bar (with an upward chevron `⌃`) when expanded.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{Align, Button, Label, Orientation, Revealer, RevealerTransitionType};
+
+const MENU_WIDTH_EST: i32 = 228;
 
 pub struct ContextMenuAction {
     pub label_markup: String,
@@ -19,6 +23,8 @@ struct MenuRow {
 #[derive(Clone)]
 pub struct DockContextMenu {
     revealer: Revealer,
+    arrow_up: Label,
+    arrow_down: Label,
     panel: gtk4::Box,
     rows: Rc<RefCell<Vec<MenuRow>>>,
     focused_idx: Rc<Cell<usize>>,
@@ -26,35 +32,42 @@ pub struct DockContextMenu {
 
 impl DockContextMenu {
     pub fn new() -> Self {
-        let arrow = Label::new(Some("‹"));
-        arrow.add_css_class("neotv-ctx-arrow");
-        arrow.set_valign(Align::Start);
-        arrow.set_margin_top(16);
+        let arrow_up = Label::new(Some("⌃"));
+        arrow_up.add_css_class("neotv-ctx-arrow");
+        arrow_up.set_halign(Align::Start);
+        arrow_up.set_visible(false);
 
         let panel = gtk4::Box::new(Orientation::Vertical, 2);
         panel.add_css_class("neotv-ctx-menu");
-        panel.set_valign(Align::Start);
+        panel.set_halign(Align::Start);
 
-        let wrap = gtk4::Box::new(Orientation::Horizontal, 4);
+        let arrow_down = Label::new(Some("⌄"));
+        arrow_down.add_css_class("neotv-ctx-arrow");
+        arrow_down.set_halign(Align::Start);
+
+        let wrap = gtk4::Box::new(Orientation::Vertical, 2);
         wrap.add_css_class("neotv-ctx-wrap");
         wrap.set_halign(Align::Start);
         wrap.set_valign(Align::Start);
-        wrap.append(&arrow);
+        wrap.append(&arrow_up);
         wrap.append(&panel);
+        wrap.append(&arrow_down);
 
         let revealer = Revealer::builder()
             .transition_type(RevealerTransitionType::Crossfade)
             .transition_duration(140)
             .reveal_child(false)
             .halign(Align::Start)
-            .valign(Align::Start)
-            .margin_start(86)
-            .margin_top(120)
+            .valign(Align::End)
+            .margin_start(28)
+            .margin_bottom(108)
             .child(&wrap)
             .build();
 
         Self {
             revealer,
+            arrow_up,
+            arrow_down,
             panel,
             rows: Rc::new(RefCell::new(Vec::new())),
             focused_idx: Rc::new(Cell::new(0)),
@@ -69,14 +82,13 @@ impl DockContextMenu {
         self.revealer.reveals_child()
     }
 
-    pub fn open_at(&self, margin_top: i32, items: Vec<ContextMenuAction>) {
+    fn populate(&self, items: Vec<ContextMenuAction>) {
         while let Some(child) = self.panel.first_child() {
             self.panel.remove(&child);
         }
         self.rows.borrow_mut().clear();
 
         let rev_c = self.revealer.clone();
-
         for item in items.into_iter() {
             let lbl = Label::new(None);
             lbl.set_markup(&item.label_markup);
@@ -104,7 +116,46 @@ impl DockContextMenu {
 
         self.focused_idx.set(0);
         apply_focus(&self.rows.borrow(), 0);
-        self.revealer.set_margin_top(margin_top.max(24));
+    }
+
+    pub fn open_above_bottom(
+        &self,
+        anchor_center_x: i32,
+        screen_w: i32,
+        items: Vec<ContextMenuAction>,
+    ) {
+        self.populate(items);
+        let max_start = (screen_w - MENU_WIDTH_EST - 16).max(16);
+        let start_x = (anchor_center_x - MENU_WIDTH_EST / 2).clamp(16, max_start);
+        let chevron_x = (anchor_center_x - start_x - 8).clamp(18, MENU_WIDTH_EST - 30);
+        self.arrow_up.set_visible(false);
+        self.arrow_down.set_visible(true);
+        self.arrow_down.set_margin_start(chevron_x);
+        self.revealer.set_valign(Align::End);
+        self.revealer.set_margin_start(start_x);
+        self.revealer.set_margin_top(0);
+        self.revealer.set_margin_bottom(108);
+        self.revealer.set_reveal_child(true);
+    }
+
+    pub fn open_below_bar(
+        &self,
+        anchor_center_x: i32,
+        screen_w: i32,
+        top_y: i32,
+        items: Vec<ContextMenuAction>,
+    ) {
+        self.populate(items);
+        let max_start = (screen_w - MENU_WIDTH_EST - 16).max(16);
+        let start_x = (anchor_center_x - MENU_WIDTH_EST / 2).clamp(16, max_start);
+        let chevron_x = (anchor_center_x - start_x - 8).clamp(18, MENU_WIDTH_EST - 30);
+        self.arrow_down.set_visible(false);
+        self.arrow_up.set_visible(true);
+        self.arrow_up.set_margin_start(chevron_x);
+        self.revealer.set_valign(Align::Start);
+        self.revealer.set_margin_start(start_x);
+        self.revealer.set_margin_bottom(0);
+        self.revealer.set_margin_top(top_y.max(24));
         self.revealer.set_reveal_child(true);
     }
 

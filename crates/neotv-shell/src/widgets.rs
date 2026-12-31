@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Grid, Image, Label, Orientation};
-use neotv_core::i18n::Lang;
+use gtk4::{Align, Box as GtkBox, Grid, Image, Label, Orientation, pango};
+use neotv_core::i18n::{Lang, pick};
 use serde_json::Value;
 
 const USER_AGENT: &str = "NeoTV-Shell/0.1 (https://github.com/alkansius/NeoTV)";
@@ -62,8 +62,17 @@ pub struct CalendarWidget {
     root: GtkBox,
     header: Label,
     grid: Grid,
+    holidays_box: GtkBox,
     last_ymd: Rc<Cell<(i32, i32, i32)>>,
     lang: Lang,
+}
+
+#[derive(Clone, Copy)]
+struct HolidayEntry {
+    day: i32,
+    ua: bool,
+    fi: bool,
+    name: &'static str,
 }
 
 impl CalendarWidget {
@@ -87,13 +96,20 @@ impl CalendarWidget {
         grid.set_row_spacing(0);
         grid.set_halign(Align::End);
 
+        let holidays_box = GtkBox::new(Orientation::Vertical, 3);
+        holidays_box.add_css_class("neotv-cal-holidays");
+        holidays_box.set_halign(Align::End);
+        holidays_box.set_margin_top(6);
+
         root.append(&header);
         root.append(&grid);
+        root.append(&holidays_box);
 
         let w = Self {
             root,
             header,
             grid,
+            holidays_box,
             last_ymd: Rc::new(Cell::new((0, 0, 0))),
             lang,
         };
@@ -130,6 +146,11 @@ impl CalendarWidget {
         while let Some(child) = self.grid.first_child() {
             self.grid.remove(&child);
         }
+        while let Some(child) = self.holidays_box.first_child() {
+            self.holidays_box.remove(&child);
+        }
+
+        let month_holidays = holidays_for_month(year, month, self.lang);
 
         let dows = match self.lang {
             Lang::Uk => DOW_UK,
@@ -171,6 +192,10 @@ impl CalendarWidget {
             let col = cell % 7;
             let day_num = cell - first_dow + 1;
 
+            let mut hol_ua = false;
+            let mut hol_fi = false;
+            let mut hol_tip: Option<String> = None;
+
             let lbl = if day_num < 1 {
                 let l = Label::new(Some(&(prev_month_days + day_num).to_string()));
                 l.add_css_class("neotv-cal-day");
@@ -184,8 +209,36 @@ impl CalendarWidget {
             } else {
                 let l = Label::new(Some(&day_num.to_string()));
                 l.add_css_class("neotv-cal-day");
+                let day_hits: Vec<&HolidayEntry> =
+                    month_holidays.iter().filter(|h| h.day == day_num).collect();
+                for h in &day_hits {
+                    hol_ua |= h.ua;
+                    hol_fi |= h.fi;
+                }
+                if !day_hits.is_empty() {
+                    let tip = day_hits
+                        .iter()
+                        .map(|h| {
+                            let tag = match (h.ua, h.fi) {
+                                (true, true) => "UA/FI",
+                                (true, false) => "UA",
+                                (false, true) => "FI",
+                                (false, false) => "",
+                            };
+                            format!("{tag}: {}", h.name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    hol_tip = Some(tip);
+                }
                 if day_num == day {
                     l.add_css_class("is-today");
+                } else if hol_ua && hol_fi {
+                    l.add_css_class("is-holiday-both");
+                } else if hol_ua {
+                    l.add_css_class("is-holiday-ua");
+                } else if hol_fi {
+                    l.add_css_class("is-holiday-fi");
                 }
                 l
             };
@@ -193,7 +246,7 @@ impl CalendarWidget {
             lbl.set_valign(Align::Center);
             lbl.set_width_chars(2);
 
-            let cell_box = GtkBox::new(Orientation::Vertical, 0);
+            let cell_box = GtkBox::new(Orientation::Vertical, 1);
             cell_box.add_css_class("neotv-cal-cell");
             if col < 6 {
                 cell_box.add_css_class("has-right-sep");
@@ -201,15 +254,75 @@ impl CalendarWidget {
             if row < 6 {
                 cell_box.add_css_class("has-bottom-sep");
             }
+            if let Some(tip) = hol_tip {
+                cell_box.set_tooltip_text(Some(&tip));
+            }
             cell_box.set_halign(Align::Fill);
             cell_box.set_valign(Align::Fill);
             cell_box.append(&lbl);
+
+            if hol_ua || hol_fi {
+                let dots = GtkBox::new(Orientation::Horizontal, 3);
+                dots.set_halign(Align::Center);
+                dots.set_valign(Align::Center);
+                if hol_ua {
+                    let d = GtkBox::new(Orientation::Horizontal, 0);
+                    d.add_css_class("neotv-cal-dot");
+                    d.add_css_class("is-ua");
+                    dots.append(&d);
+                }
+                if hol_fi {
+                    let d = GtkBox::new(Orientation::Horizontal, 0);
+                    d.add_css_class("neotv-cal-dot");
+                    d.add_css_class("is-fi");
+                    dots.append(&d);
+                }
+                cell_box.append(&dots);
+            }
+
             self.grid.attach(&cell_box, col, row, 1, 1);
 
             if row == 6 && col == 6 {
                 break;
             }
         }
+
+        // Compact right-aligned holiday legend for the displayed month (max 6 lines).
+        for entry in month_holidays.iter().take(6) {
+            let row = GtkBox::new(Orientation::Horizontal, 6);
+            row.add_css_class("neotv-cal-hol-row");
+            row.set_halign(Align::End);
+
+            let name_lbl = Label::new(Some(entry.name));
+            name_lbl.add_css_class("neotv-cal-hol-name");
+            name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            name_lbl.set_max_width_chars(24);
+            name_lbl.set_halign(Align::End);
+            row.append(&name_lbl);
+
+            if entry.ua {
+                let b = Label::new(Some("UA"));
+                b.add_css_class("neotv-cal-hol-badge");
+                b.add_css_class("is-ua");
+                row.append(&b);
+            }
+            if entry.fi {
+                let b = Label::new(Some("FI"));
+                b.add_css_class("neotv-cal-hol-badge");
+                b.add_css_class("is-fi");
+                row.append(&b);
+            }
+
+            let day_lbl = Label::new(Some(&format!("{:02}", entry.day)));
+            day_lbl.add_css_class("neotv-cal-hol-day");
+            if entry.day == day {
+                day_lbl.add_css_class("is-today");
+            }
+            row.append(&day_lbl);
+
+            self.holidays_box.append(&row);
+        }
+        self.holidays_box.set_visible(!month_holidays.is_empty());
     }
 }
 
@@ -234,6 +347,177 @@ fn days_in_month_raw(year: i32, month: i32) -> i32 {
 
 fn days_in_month(year: i32, month: i32) -> i32 {
     days_in_month_raw(year, month)
+}
+
+fn add_days(mut y: i32, mut m: i32, mut d: i32, delta: i32) -> (i32, i32, i32) {
+    d += delta;
+    while d > days_in_month_raw(y, m) {
+        d -= days_in_month_raw(y, m);
+        m += 1;
+        if m > 12 {
+            m = 1;
+            y += 1;
+        }
+    }
+    while d < 1 {
+        m -= 1;
+        if m < 1 {
+            m = 12;
+            y -= 1;
+        }
+        d += days_in_month_raw(y, m);
+    }
+    (y, m, d)
+}
+
+fn weekday_sun0(y: i32, m: i32, d: i32) -> i32 {
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if m < 3 { y - 1 } else { y };
+    (y + y / 4 - y / 100 + y / 400 + T[(m - 1) as usize] + d).rem_euclid(7)
+}
+
+/// Western Gregorian Easter Sunday (Meeus/Jones/Butcher).
+fn gregorian_easter(y: i32) -> (i32, i32, i32) {
+    let a = y % 19;
+    let b = y / 100;
+    let c = y % 100;
+    let d = b / 4;
+    let e = b % 4;
+    let f = (b + 8) / 25;
+    let g = (b - f + 1) / 3;
+    let h = (19 * a + b - d - g + 15) % 30;
+    let i = c / 4;
+    let k = c % 4;
+    let l = (32 + 2 * e + 2 * i - h - k) % 7;
+    let m = (a + 11 * h + 22 * l) / 451;
+    let month = (h + l - 7 * m + 114) / 31;
+    let day = ((h + l - 7 * m + 114) % 31) + 1;
+    (y, month, day)
+}
+
+/// Orthodox Easter Sunday (Meeus Julian algorithm shifted to Gregorian calendar).
+fn orthodox_easter(y: i32) -> (i32, i32, i32) {
+    let a = y % 4;
+    let b = y % 7;
+    let c = y % 19;
+    let d = (19 * c + 15) % 30;
+    let e = (2 * a + 4 * b - d + 34) % 7;
+    let jul_month = (d + e + 114) / 31;
+    let jul_day = ((d + e + 114) % 31) + 1;
+    let century_shift = (y / 100) - (y / 400) - 2;
+    add_days(y, jul_month, jul_day, century_shift)
+}
+
+/// Finnish Midsummer Day (Saturday between June 20 and June 26).
+fn fi_midsummer_day(y: i32) -> (i32, i32, i32) {
+    for d in 20..=26 {
+        if weekday_sun0(y, 6, d) == 6 {
+            return (y, 6, d);
+        }
+    }
+    (y, 6, 20)
+}
+
+/// Finnish All Saints' Day (Saturday between Oct 31 and Nov 6).
+fn fi_all_saints_day(y: i32) -> (i32, i32, i32) {
+    for delta in 0..7 {
+        let (yy, mm, dd) = add_days(y, 10, 31, delta);
+        if weekday_sun0(yy, mm, dd) == 6 {
+            return (yy, mm, dd);
+        }
+    }
+    (y, 11, 1)
+}
+
+fn push_holiday(
+    list: &mut Vec<HolidayEntry>,
+    target_month: i32,
+    (hy, hm, hd): (i32, i32, i32),
+    target_year: i32,
+    ua: bool,
+    fi: bool,
+    name: &'static str,
+) {
+    if hy != target_year || hm != target_month {
+        return;
+    }
+    if let Some(existing) = list.iter_mut().find(|e| e.day == hd && e.name == name) {
+        existing.ua |= ua;
+        existing.fi |= fi;
+        return;
+    }
+    list.push(HolidayEntry {
+        day: hd,
+        ua,
+        fi,
+        name,
+    });
+}
+
+fn holidays_for_month(year: i32, month: i32, lang: Lang) -> Vec<HolidayEntry> {
+    let mut out = Vec::new();
+    let p = |en: &'static str, uk: &'static str, pl: &'static str, de: &'static str, fr: &'static str| {
+        pick(lang, en, uk, pl, de, fr)
+    };
+
+    // Shared & Fixed Ukrainian public holidays (Law № 3258-IX / Revised Julian calendar)
+    push_holiday(&mut out, month, (year, 1, 1), year, true, true,
+        p("New Year's Day", "Новий рік", "Nowy Rok", "Neujahr", "Jour de l'An"));
+    push_holiday(&mut out, month, (year, 1, 6), year, false, true,
+        p("Epiphany", "Богоявлення", "Święto Trzech Króli", "Heilige Drei Könige", "Épiphanie"));
+    push_holiday(&mut out, month, (year, 3, 8), year, true, false,
+        p("Women's Day", "Міжн. жіночий день", "Dzień Kobiet", "Frauentag", "Journée des femmes"));
+    push_holiday(&mut out, month, (year, 5, 1), year, true, true,
+        p("Labour Day / Vappu", "День праці / Vappu", "Święto Pracy / Vappu", "Tag der Arbeit / Vappu", "Fête du Travail / Vappu"));
+    push_holiday(&mut out, month, (year, 5, 8), year, true, false,
+        p("Remembrance & Victory", "День пам’яті та перемоги", "Dzień Pamięci", "Tag des Gedenkens", "Mémoire et Victoire"));
+    push_holiday(&mut out, month, (year, 6, 28), year, true, false,
+        p("Constitution Day (UA)", "День Конституції", "Dzień Konstytucji UA", "Verfassungstag UA", "Constitution (UA)"));
+    push_holiday(&mut out, month, (year, 7, 15), year, true, false,
+        p("Ukrainian Statehood", "День Державності", "Państwowość UA", "Staatlichkeitstag UA", "État ukrainien"));
+    push_holiday(&mut out, month, (year, 8, 24), year, true, false,
+        p("Independence Day (UA)", "День Незалежності", "Niepodległość UA", "Unabhängigkeitstag UA", "Indépendance (UA)"));
+    push_holiday(&mut out, month, (year, 10, 1), year, true, false,
+        p("Defenders Day", "День захисників", "Dzień Obrońców UA", "Tag der Verteidiger", "Défenseurs (UA)"));
+    push_holiday(&mut out, month, (year, 12, 6), year, false, true,
+        p("Independence Day (FI)", "День незалежності FI", "Niepodległość FI", "Unabhängigkeitstag FI", "Indépendance (FI)"));
+    push_holiday(&mut out, month, (year, 12, 24), year, false, true,
+        p("Christmas Eve", "Святвечір", "Wigilia", "Heiligabend", "Réveillon de Noël"));
+    push_holiday(&mut out, month, (year, 12, 25), year, true, true,
+        p("Christmas Day", "Різдво Христове", "Boże Narodzenie", "Weihnachtstag", "Noël"));
+    push_holiday(&mut out, month, (year, 12, 26), year, false, true,
+        p("St. Stephen's Day", "День Св. Стефана", "Drugi dzień Świąt", "2. Weihnachtstag", "Saint-Étienne"));
+
+    // Movable Finnish holidays (Gregorian Easter + Midsummer + All Saints' Day)
+    let (ge_y, ge_m, ge_d) = gregorian_easter(year);
+    push_holiday(&mut out, month, add_days(ge_y, ge_m, ge_d, -2), year, false, true,
+        p("Good Friday", "Страсна п’ятниця", "Wielki Piątek", "Karfreitag", "Vendredi saint"));
+    push_holiday(&mut out, month, (ge_y, ge_m, ge_d), year, false, true,
+        p("Easter Sunday", "Великдень", "Wielkanoc", "Ostersonntag", "Pâques"));
+    push_holiday(&mut out, month, add_days(ge_y, ge_m, ge_d, 1), year, false, true,
+        p("Easter Monday", "Великодній понеділок", "Poniedz. Wielkanocny", "Ostermontag", "Lundi de Pâques"));
+    push_holiday(&mut out, month, add_days(ge_y, ge_m, ge_d, 39), year, false, true,
+        p("Ascension Day", "Вознесіння", "Wniebowstąpienie", "Christi Himmelfahrt", "Ascension"));
+    push_holiday(&mut out, month, add_days(ge_y, ge_m, ge_d, 49), year, false, true,
+        p("Pentecost", "П’ятидесятниця", "Zesłanie Ducha Św.", "Pfingstsonntag", "Pentecôte"));
+
+    let (ms_y, ms_m, ms_d) = fi_midsummer_day(year);
+    push_holiday(&mut out, month, add_days(ms_y, ms_m, ms_d, -1), year, false, true,
+        p("Midsummer Eve", "Переддень Івана Купала", "Wigilia Midsummer", "Mittsommerabend", "Veille de la Saint-Jean"));
+    push_holiday(&mut out, month, (ms_y, ms_m, ms_d), year, false, true,
+        p("Midsummer Day", "Івана Купала (Juhannus)", "Midsummer", "Mittsommertag", "Saint-Jean"));
+    push_holiday(&mut out, month, fi_all_saints_day(year), year, false, true,
+        p("All Saints' Day", "День усіх святих", "Wszystkich Świętych", "Allerheiligen", "Toussaint"));
+
+    // Movable Ukrainian holidays (Orthodox Easter + Trinity)
+    let (oe_y, oe_m, oe_d) = orthodox_easter(year);
+    push_holiday(&mut out, month, (oe_y, oe_m, oe_d), year, true, false,
+        p("Easter Sunday", "Великдень", "Wielkanoc", "Ostersonntag", "Pâques"));
+    push_holiday(&mut out, month, add_days(oe_y, oe_m, oe_d, 49), year, true, false,
+        p("Trinity (Pentecost)", "Трійця", "Trójca Święta", "Pfingsten", "Pentecôte"));
+
+    out.sort_by_key(|e| (e.day, !e.ua, !e.fi));
+    out
 }
 
 #[derive(Clone)]

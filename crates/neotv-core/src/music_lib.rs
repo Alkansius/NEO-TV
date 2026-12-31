@@ -6,8 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::metadata;
-use crate::tags;
+use crate::music_meta as metadata;
+use crate::music_tags as tags;
 
 const AUDIO_EXTS: &[&str] = &[
     "mp3", "flac", "ogg", "opus", "m4a", "aac", "wav", "wma", "wv", "ape",
@@ -76,7 +76,6 @@ pub struct MusicLibrary {
     pub artists: Vec<GroupEntry>,
     pub albums: Vec<GroupEntry>,
     pub genres: Vec<GroupEntry>,
-    #[allow(dead_code)]
     pub years: Vec<GroupEntry>,
 }
 

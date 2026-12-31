@@ -8,14 +8,11 @@
 //!   right-aligned album cover, full-width thin cyan seek bar, bottom circular transport row,
 //!   and slide-out Queue overlay.
 
-mod artist_backdrop;
-mod library;
-mod metadata;
 mod mpv;
-mod tags;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -37,8 +34,10 @@ use libadwaita::prelude::AdwApplicationWindowExt;
 use neotv_core::i18n::{Lang, current_lang, pick};
 use neotv_core::telemetry;
 
-use artist_backdrop::ArtistBackdrop;
-use library::{GroupEntry, MusicLibrary, Track};
+use neotv_core::artist_backdrop::ArtistBackdrop;
+use neotv_core::music_lib::{self as library, GroupEntry, MusicLibrary, Track};
+use neotv_core::music_meta as metadata;
+use neotv_core::music_tags as tags;
 use mpv::{MpvEngine, MpvEvent};
 
 const APP_ID: &str = "org.neotv.Music";
@@ -1249,7 +1248,119 @@ fn toggle_play_pause(state_rc: &Rc<RefCell<PlayerState>>, w: &Widgets, engine: &
     sync_now_playing_ui(&st, w);
 }
 
-fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, Vec<PathBuf>)> {
+fn music_launch_path() -> PathBuf {
+    let cache_base = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let h = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(h).join(".cache")
+        });
+    cache_base.join("neotv").join("music-launch.json")
+}
+
+fn consume_shell_launch(
+    state_rc: &Rc<RefCell<PlayerState>>,
+    w: &Widgets,
+    eng: &Rc<MpvEngine>,
+    player_only: &Rc<Cell<bool>>,
+    unknown_lbl: &str,
+) -> bool {
+    let path = music_launch_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let _ = fs::remove_file(&path);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let p_only = v
+        .get("player_only")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let start_idx = v
+        .get("index")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    let paths: Vec<PathBuf> = v
+        .get("paths")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        return false;
+    }
+
+    let cache_dir = library::cache_covers_dir();
+    let queue: Vec<usize> = {
+        let mut st = state_rc.borrow_mut();
+        let mut lookup: HashMap<PathBuf, usize> = st
+            .library
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (fs::canonicalize(&t.path).unwrap_or_else(|_| t.path.clone()), i))
+            .collect();
+        let mut q = Vec::with_capacity(paths.len());
+        for p in paths {
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if let Some(&idx) = lookup.get(&canon) {
+                q.push(idx);
+            } else if p.is_file() {
+                let (tag, cover) = tags::read_tags_and_cover(&p, &cache_dir, true);
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Track")
+                    .to_string();
+                let track = Track {
+                    title: tag.title.unwrap_or(stem),
+                    artist: tag
+                        .album_artist
+                        .or(tag.artist)
+                        .unwrap_or_else(|| unknown_lbl.to_string()),
+                    album: tag.album.unwrap_or_else(|| unknown_lbl.to_string()),
+                    genre: tag.genre.unwrap_or_else(|| unknown_lbl.to_string()),
+                    year: tag.year,
+                    track_number: tag.track_number.unwrap_or(1),
+                    cover_path: cover,
+                    backdrop_path: None,
+                    path: p,
+                };
+                let idx = st.library.tracks.len();
+                st.library.tracks.push(track);
+                lookup.insert(canon, idx);
+                q.push(idx);
+            }
+        }
+        q
+    };
+    if queue.is_empty() {
+        return false;
+    }
+    let pos = start_idx.min(queue.len() - 1);
+    player_only.set(p_only);
+    state_rc.borrow_mut().queue = queue;
+    play_queue_index(state_rc, w, eng, pos);
+    state_rc.borrow_mut().np_focus = 2;
+    apply_np_focus(w, 2);
+    w.queue_revealer.set_reveal_child(false);
+    w.stack.set_transition_type(StackTransitionType::None);
+    w.stack.set_visible_child_name("now-playing");
+    true
+}
+
+fn build_ui(
+    app: &adw::Application,
+    cli_paths: Vec<PathBuf>,
+    from_shell: bool,
+) -> Rc<dyn Fn(bool, bool, Vec<PathBuf>)> {
     neotv_core::init_dark_theme(MUSIC_CSS);
     register_icon_paths();
 
@@ -1827,6 +1938,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
 
     // Minimize instead of closing while actively playing so reopening restores the UI seamlessly.
     let force_quit = Rc::new(Cell::new(false));
+    let player_only = Rc::new(Cell::new(false));
     {
         let fq_c = force_quit.clone();
         let st_c = state.clone();
@@ -1883,16 +1995,22 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         })
     };
 
-    let reveal_fn: Rc<dyn Fn(bool, Vec<PathBuf>)> = {
+    let reveal_fn: Rc<dyn Fn(bool, bool, Vec<PathBuf>)> = {
         let win_r = window.clone();
         let st_r = state.clone();
         let w_r = widgets.clone();
+        let eng_r = engine.clone();
         let poke_r = poke_idle.clone();
         let play_r = play_cli_files.clone();
-        Rc::new(move |prefer_now_playing: bool, files: Vec<PathBuf>| {
+        let po_r = player_only.clone();
+        let unk_r = unknown_lbl.to_string();
+        Rc::new(move |prefer_now_playing: bool, launch_from_shell: bool, files: Vec<PathBuf>| {
             win_r.set_visible(true);
             win_r.unminimize();
-            if !files.is_empty() {
+            if launch_from_shell && consume_shell_launch(&st_r, &w_r, &eng_r, &po_r, &unk_r) {
+                poke_r();
+            } else if !files.is_empty() {
+                po_r.set(false);
                 play_r(files);
                 poke_r();
             } else if prefer_now_playing || st_r.borrow().queue_pos.is_some() {
@@ -1906,8 +2024,10 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         })
     };
 
-    // Optional CLI file playback support
-    if !cli_paths.is_empty() {
+    // Optional shell launch queue or CLI file playback support
+    if from_shell && consume_shell_launch(&state, &widgets, &engine, &player_only, unknown_lbl) {
+        poke_idle();
+    } else if !cli_paths.is_empty() {
         play_cli_files(cli_paths);
     }
 
@@ -1938,11 +2058,30 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
         });
     }
     {
+        let st_c = state.clone();
         let w_c = widgets.clone();
+        let eng_c = engine.clone();
+        let po_c = player_only.clone();
+        let fq_c = force_quit.clone();
         np_back_btn.connect_clicked(move |_| {
             w_c.queue_revealer.set_reveal_child(false);
-            w_c.stack.set_transition_type(StackTransitionType::SlideRight);
-            w_c.stack.set_visible_child_name("library");
+            if po_c.get() {
+                let playing = {
+                    let st = st_c.borrow();
+                    st.queue_pos.is_some() && !st.paused
+                };
+                if playing {
+                    w_c.window.minimize();
+                } else {
+                    neotv_core::now_playing::clear_if_owner();
+                    fq_c.set(true);
+                    eng_c.quit();
+                    w_c.window.close();
+                }
+            } else {
+                w_c.stack.set_transition_type(StackTransitionType::SlideRight);
+                w_c.stack.set_visible_child_name("library");
+            }
         });
     }
     {
@@ -2169,6 +2308,7 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
     let eng_k = engine.clone();
     let poke_k = poke_idle.clone();
     let fq_k = force_quit.clone();
+    let po_k = player_only.clone();
     let menu_pop_k = menu_pop.clone();
     let pop_focus_k = pop_focus.clone();
     let pop_btns_k = pop_buttons.clone();
@@ -2264,8 +2404,23 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
                 if w_k.queue_revealer.reveals_child() {
                     w_k.queue_revealer.set_reveal_child(false);
                 } else if on_np {
-                    w_k.stack.set_transition_type(StackTransitionType::SlideRight);
-                    w_k.stack.set_visible_child_name("library");
+                    if po_k.get() {
+                        let playing = {
+                            let st = st_k.borrow();
+                            st.queue_pos.is_some() && !st.paused
+                        };
+                        if playing {
+                            w_k.window.minimize();
+                        } else {
+                            neotv_core::now_playing::clear_if_owner();
+                            fq_k.set(true);
+                            eng_k.quit();
+                            w_k.window.close();
+                        }
+                    } else {
+                        w_k.stack.set_transition_type(StackTransitionType::SlideRight);
+                        w_k.stack.set_visible_child_name("library");
+                    }
                 } else if st_k.borrow().in_drill() {
                     exit_drill(&st_k, &w_k);
                 } else {
@@ -2680,11 +2835,14 @@ fn build_ui(app: &adw::Application, cli_paths: Vec<PathBuf>) -> Rc<dyn Fn(bool, 
             if let Ok(raw) = std::fs::read_to_string(&cmd_path) {
                 let _ = std::fs::remove_file(&cmd_path);
                 match raw.trim() {
+                    "launch" => {
+                        reveal_cmd(true, true, Vec::new());
+                    }
                     "now-playing" => {
-                        reveal_cmd(true, Vec::new());
+                        reveal_cmd(true, false, Vec::new());
                     }
                     "show" => {
-                        reveal_cmd(false, Vec::new());
+                        reveal_cmd(false, false, Vec::new());
                     }
                     "quit" => {
                         neotv_core::now_playing::clear_if_owner();
@@ -2737,12 +2895,25 @@ fn main() {
         .build();
 
     let pending_paths: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
-    let reveal_ref: Rc<RefCell<Option<Rc<dyn Fn(bool, Vec<PathBuf>)>>>> =
+    let pending_from_shell: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let reveal_ref: Rc<RefCell<Option<Rc<dyn Fn(bool, bool, Vec<PathBuf>)>>>> =
         Rc::new(RefCell::new(None));
 
     let pending_cmd = Rc::clone(&pending_paths);
+    let pending_fs = Rc::clone(&pending_from_shell);
     app.connect_command_line(move |app, cmd| {
-        let paths: Vec<PathBuf> = cmd.arguments().into_iter().skip(1).map(PathBuf::from).collect();
+        let mut from_shell = false;
+        let mut paths = Vec::new();
+        for arg in cmd.arguments().into_iter().skip(1) {
+            if arg.to_str() == Some("--from-shell") {
+                from_shell = true;
+            } else {
+                paths.push(PathBuf::from(arg));
+            }
+        }
+        if from_shell {
+            pending_fs.set(true);
+        }
         if !paths.is_empty() {
             *pending_cmd.borrow_mut() = paths;
         }
@@ -2751,11 +2922,12 @@ fn main() {
     });
 
     app.connect_activate(move |app| {
+        let from_shell = pending_from_shell.replace(false);
         let paths = std::mem::take(&mut *pending_paths.borrow_mut());
         if let Some(reveal) = reveal_ref.borrow().as_ref() {
-            reveal(false, paths);
+            reveal(from_shell, from_shell, paths);
         } else {
-            let reveal = build_ui(app, paths);
+            let reveal = build_ui(app, paths, from_shell);
             *reveal_ref.borrow_mut() = Some(reveal);
         }
     });
