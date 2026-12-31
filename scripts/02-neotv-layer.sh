@@ -156,6 +156,9 @@ install -m 0755 "${PROJECT_DIR}/scripts/neotv-update.sh" "${ROOTFS}/usr/bin/neot
 install -m 0755 "${PROJECT_DIR}/scripts/neotv-start" "${ROOTFS}/usr/libexec/neotv-start"
 install -m 0755 "${PROJECT_DIR}/scripts/neotv-hdd-automount" "${ROOTFS}/usr/libexec/neotv-hdd-automount"
 install -m 0755 "${PROJECT_DIR}/scripts/neotv-audio-tv-init" "${ROOTFS}/usr/libexec/neotv-audio-tv-init"
+install -m 0755 "${PROJECT_DIR}/scripts/neotv-support" "${ROOTFS}/usr/libexec/neotv-support"
+mkdir -p "${ROOTFS}/etc/avahi/services" "${ROOTFS}/var/log/neotv-support"
+install -m 0644 "${PROJECT_DIR}/config/avahi/neotv-support.service" "${ROOTFS}/etc/avahi/services/neotv-support.service"
 
 install -m 0644 "${PROJECT_DIR}/share/applications/org.neotv.Video.desktop" \
     "${ROOTFS}/usr/share/applications/org.neotv.Video.desktop"
@@ -247,6 +250,7 @@ chmod 0644 "${ROOTFS}/etc/greetd/config.toml"
 install -m 0644 "${PROJECT_DIR}/config/pam.d/greetd" "${ROOTFS}/etc/pam.d/greetd"
 install -m 0755 "${PROJECT_DIR}/config/openrc/neotv-greeter" "${ROOTFS}/etc/init.d/neotv-greeter"
 install -m 0755 "${PROJECT_DIR}/config/openrc/neotv-hdd-automount" "${ROOTFS}/etc/init.d/neotv-hdd-automount"
+install -m 0755 "${PROJECT_DIR}/config/openrc/neotv-support" "${ROOTFS}/etc/init.d/neotv-support"
 
 cat > "${ROOTFS}/etc/conf.d/neotv-greeter" <<'EOF'
 rc_need="dbus elogind polkit udev"
@@ -264,6 +268,7 @@ del_rc_service seatd
 add_rc_service avahi-daemon default
 add_rc_service openrc-settingsd default
 add_rc_service neotv-hdd-automount default
+add_rc_service neotv-support default
 add_rc_service neotv-greeter default
 add_rc_service crond default
 

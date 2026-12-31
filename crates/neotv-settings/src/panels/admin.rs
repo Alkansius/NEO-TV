@@ -121,6 +121,11 @@ fn set_network_display_enabled(enabled: bool) {
     }
 }
 
+fn is_support_active() -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9095));
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_ok()
+}
+
 fn read_lan_ip() -> Option<String> {
     if let Some(out) = run_cmd(
         "sh",
@@ -619,6 +624,35 @@ pub fn build_system_panel() -> GtkBox {
         },
     );
     page.append(&make_card(vec![cast_switch_row, cast_status_row]));
+
+    // Read-only LAN Remote Support & Live Log Streamer
+    page.append(&make_group_title("Remote Support"));
+    let support_ok = is_support_active();
+    let support_badge = Label::new(Some(if support_ok {
+        tr("Active (Read-Only LAN)")
+    } else {
+        tr("Inactive")
+    }));
+    support_badge.add_css_class(if support_ok {
+        "eon-pill-accent"
+    } else {
+        "eon-pill-muted"
+    });
+    let primary_url = match read_lan_ip() {
+        Some(ip) => format!("http://{ip}:9095"),
+        None => "http://neotv.local:9095".to_string(),
+    };
+    let support_url_lbl = Label::new(Some(&primary_url));
+    support_url_lbl.add_css_class("eon-row-sub");
+    support_url_lbl.set_selectable(true);
+    page.append(&make_card(vec![
+        make_row_with_widget("Status", None, &support_badge),
+        make_row_with_widget(
+            "Log Stream URL",
+            Some("http://neotv.local:9095"),
+            &support_url_lbl,
+        ),
+    ]));
 
     page.append(&make_group_title("About This Device"));
     let os_name = read_os_name();

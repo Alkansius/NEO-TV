@@ -2366,5 +2366,22 @@ fn main() {
 
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_activate(build_ui);
+
+    // One-shot self-bootstrap migration after updating from pre-neotv-support builds.
+    if std::path::Path::new("/etc/neotv-installed").is_file()
+        && !std::path::Path::new("/usr/libexec/neotv-support").is_file()
+        && std::path::Path::new("/usr/bin/neotv-update").is_file()
+    {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(4));
+            let _ = std::process::Command::new("pkexec")
+                .args(["/usr/bin/neotv-update", "--auto"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
+    }
+
     app.run();
 }

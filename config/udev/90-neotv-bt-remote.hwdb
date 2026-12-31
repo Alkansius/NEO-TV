@@ -1,0 +1,7 @@
+# NeoTV Bluetooth HID remote mappings (Hubi BT, generic BLE/Classic TV remotes)
+evdev:input:b0005*
+ KEYBOARD_KEY_c0041=enter
+ KEYBOARD_KEY_c0224=back
+ KEYBOARD_KEY_c0223=homepage
+ KEYBOARD_KEY_c0040=menu
+ KEYBOARD_KEY_c0221=search

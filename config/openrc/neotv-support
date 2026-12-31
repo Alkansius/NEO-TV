@@ -1,0 +1,18 @@
+#!/sbin/openrc-run
+# OpenRC service for NeoTV read-only LAN Remote Support & live log streamer (port 9095)
+
+name="neotv-support"
+description="NeoTV Read-Only LAN Remote Support & Log Streamer"
+supervisor=supervise-daemon
+command=/usr/libexec/neotv-support
+output_log="/var/log/neotv-support/service.log"
+error_log="/var/log/neotv-support/service.log"
+
+depend() {
+	need localmount
+	after dbus bluetooth networkmanager avahi-daemon
+}
+
+start_pre() {
+	checkpath -d -m 0755 /var/log/neotv-support
+}

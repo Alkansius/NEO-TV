@@ -1,0 +1,2 @@
+# Keep Bluetooth USB controllers awake (prevents sleeping BLE remotes like Hubi BT from dropping)
+ACTION=="add", SUBSYSTEM=="usb", ATTR{bDeviceClass}=="e0", ATTR{bDeviceSubClass}=="01", ATTR{bDeviceProtocol}=="01", TEST=="power/control", ATTR{power/control}="on"

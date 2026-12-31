@@ -73,6 +73,7 @@ done
 
 load_state() {
     NEOTV_REPO_SHA=""
+    NEOTV_BINS_SHA=""
     NEOTV_LOGO_HASH=""
     NEOTV_LAST_SYNC=""
     if [ -f "$STATE_FILE" ]; then
@@ -86,6 +87,7 @@ save_state() {
     mkdir -p "$STATE_DIR"
     cat > "${STATE_FILE}.tmp" <<EOF
 NEOTV_REPO_SHA='${NEOTV_REPO_SHA}'
+NEOTV_BINS_SHA='${NEOTV_BINS_SHA}'
 NEOTV_LOGO_HASH='${NEOTV_LOGO_HASH}'
 NEOTV_LAST_SYNC='${now_utc}'
 EOF
@@ -117,13 +119,31 @@ atomic_install_bin() {
     dst_bin="$2"
     [ -f "$src_bin" ] || return 1
     check_not_glibc_binary "$src_bin" || { log "Rejected non-musl binary: $(basename "$src_bin")"; return 1; }
+    if [ -f "$dst_bin" ] && cmp -s "$src_bin" "$dst_bin" 2>/dev/null; then
+        return 2
+    fi
     mkdir -p "$(dirname "$dst_bin")"
     cp -f "$src_bin" "${dst_bin}.new"
     chmod 0755 "${dst_bin}.new"
     mv -f "${dst_bin}.new" "$dst_bin"
 }
 
+check_pending_migration() {
+    [ -f /etc/neotv-installed ] || return 1
+    if [ ! -x /usr/libexec/neotv-support ] \
+        || [ ! -x /etc/init.d/neotv-support ] \
+        || [ ! -f /etc/udev/hwdb.d/90-neotv-bt-remote.hwdb ] \
+        || ! grep -q '^HandlePowerKey=ignore' /etc/elogind/logind.conf 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
 load_state
+PENDING_MIGRATION=0
+if check_pending_migration; then
+    PENDING_MIGRATION=1
+fi
 REMOTE_SHA="$(fetch_repo_sha || true)"
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
@@ -131,7 +151,9 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     if [ -x "$APK_BIN" ]; then
         UPGRADABLE_PKGS="$("$APK_BIN" list --upgradable 2>/dev/null | awk 'NF{c++} END{print c+0}')"
     fi
-    if [ -n "$REMOTE_SHA" ] && [ "$REMOTE_SHA" != "$NEOTV_REPO_SHA" ]; then
+    if [ "$PENDING_MIGRATION" -eq 1 ]; then
+        log "Update available: remote support & Bluetooth profiles"
+    elif [ -n "$REMOTE_SHA" ] && [ "$REMOTE_SHA" != "$NEOTV_REPO_SHA" ]; then
         log "Update available: ${NEOTV_REPO_SHA:-none} -> ${REMOTE_SHA}"
     elif [ "$UPGRADABLE_PKGS" -gt 0 ]; then
         log "Update available: ${UPGRADABLE_PKGS} Alpine package(s)"
@@ -161,6 +183,7 @@ trap 'rm -rf "$WORK_DIR" "$LOCK_FILE"' EXIT INT TERM
 
 NEED_INITRAMFS=0
 NEED_RELOAD=0
+NEED_BT_RESTART=0
 
 # 1. Install prebuilt musl binaries (local dir or GitHub ota-latest release)
 if [ "$SKIP_BINS" -eq 0 ]; then
@@ -170,31 +193,41 @@ if [ "$SKIP_BINS" -eq 0 ]; then
     elif command -v curl >/dev/null 2>&1; then
         BASE_DL="https://github.com/${REPO_SLUG}/releases/download/ota-latest"
         TARBALL="neotv-bins-musl-x86_64.tar.gz"
-        if curl -fsSL --max-time 180 "${BASE_DL}/${TARBALL}" -o "${WORK_DIR}/${TARBALL}" 2>/dev/null \
-            && curl -fsSL --max-time 30 "${BASE_DL}/${TARBALL}.sha256" -o "${WORK_DIR}/${TARBALL}.sha256" 2>/dev/null; then
+        if curl -fsSL --max-time 30 "${BASE_DL}/${TARBALL}.sha256" -o "${WORK_DIR}/${TARBALL}.sha256" 2>/dev/null; then
             exp="$(awk 'NR==1{print $1}' "${WORK_DIR}/${TARBALL}.sha256")"
-            act="$(sha256sum "${WORK_DIR}/${TARBALL}" | awk '{print $1}')"
-            if [ -n "$exp" ] && [ "$exp" = "$act" ]; then
-                mkdir -p "${WORK_DIR}/bins"
-                tar -xzf "${WORK_DIR}/${TARBALL}" -C "${WORK_DIR}/bins" && BIN_SRC="${WORK_DIR}/bins"
-            else
-                log "SHA-256 verification failed for ${TARBALL}"
+            if [ -n "$exp" ] && [ "$FORCE" -ne 1 ] && [ "$exp" = "$NEOTV_BINS_SHA" ]; then
+                log "Prebuilt binaries already match ota-latest (${exp})."
+            elif [ -n "$exp" ] && curl -fsSL --max-time 180 "${BASE_DL}/${TARBALL}" -o "${WORK_DIR}/${TARBALL}" 2>/dev/null; then
+                act="$(sha256sum "${WORK_DIR}/${TARBALL}" | awk '{print $1}')"
+                if [ "$exp" = "$act" ]; then
+                    mkdir -p "${WORK_DIR}/bins"
+                    if tar -xzf "${WORK_DIR}/${TARBALL}" -C "${WORK_DIR}/bins"; then
+                        BIN_SRC="${WORK_DIR}/bins"
+                        NEOTV_BINS_SHA="$exp"
+                    fi
+                else
+                    log "SHA-256 verification failed for ${TARBALL}"
+                fi
             fi
         fi
     fi
 
     if [ -n "$BIN_SRC" ]; then
         for b in neotv-shell neotv-settings neotv-music neotv-video neotv-connect neotv-cast; do
-            if [ -f "${BIN_SRC}/${b}" ] && atomic_install_bin "${BIN_SRC}/${b}" "/usr/bin/${b}"; then
-                [ "$b" = "neotv-shell" ] && NEED_RELOAD=1
-                log "Updated binary: ${b}"
+            if [ -f "${BIN_SRC}/${b}" ]; then
+                rc=0
+                atomic_install_bin "${BIN_SRC}/${b}" "/usr/bin/${b}" || rc=$?
+                if [ "$rc" -eq 0 ]; then
+                    [ "$b" = "neotv-shell" ] && NEED_RELOAD=1
+                    log "Updated binary: ${b}"
+                fi
             fi
         done
     fi
 fi
 
-# 2. Sync configs & Plymouth splash from GitHub tarball
-if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$REMOTE_SHA" != "$NEOTV_REPO_SHA" ]; }; then
+# 2. Sync configs, Bluetooth profiles, Remote Support & Plymouth splash from GitHub tarball
+if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$PENDING_MIGRATION" -eq 1 ] || [ "$REMOTE_SHA" != "$NEOTV_REPO_SHA" ]; }; then
     if curl -fsSL --max-time 120 "https://github.com/${REPO_SLUG}/archive/${REMOTE_SHA}.tar.gz" -o "${WORK_DIR}/repo.tar.gz" 2>/dev/null; then
         mkdir -p "${WORK_DIR}/repo"
         tar -xzf "${WORK_DIR}/repo.tar.gz" --strip-components=1 -C "${WORK_DIR}/repo"
@@ -203,9 +236,55 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$REMOTE_SHA" != "$NEOTV_RE
         [ -f "${SRC}/scripts/neotv-update.sh" ] && install -m 0755 "${SRC}/scripts/neotv-update.sh" /usr/bin/neotv-update
         [ -f "${SRC}/scripts/neotv-hdd-automount" ] && install -m 0755 "${SRC}/scripts/neotv-hdd-automount" /usr/libexec/neotv-hdd-automount
         [ -f "${SRC}/scripts/neotv-audio-tv-init" ] && install -m 0755 "${SRC}/scripts/neotv-audio-tv-init" /usr/libexec/neotv-audio-tv-init
+        [ -f "${SRC}/scripts/neotv-support" ] && install -m 0755 "${SRC}/scripts/neotv-support" /usr/libexec/neotv-support
         [ -f "${SRC}/config/openrc/neotv-hdd-automount" ] && install -m 0755 "${SRC}/config/openrc/neotv-hdd-automount" /etc/init.d/neotv-hdd-automount
-        [ -d "${SRC}/config/wireplumber/wireplumber.conf.d" ] && mkdir -p /etc/wireplumber/wireplumber.conf.d && cp -af "${SRC}/config/wireplumber/wireplumber.conf.d/." /etc/wireplumber/wireplumber.conf.d/
-        [ -d "${SRC}/config/bluetooth" ] && mkdir -p /etc/bluetooth && cp -af "${SRC}/config/bluetooth/." /etc/bluetooth/
+        [ -f "${SRC}/config/openrc/neotv-support" ] && install -m 0755 "${SRC}/config/openrc/neotv-support" /etc/init.d/neotv-support
+        if [ -f "${SRC}/config/avahi/neotv-support.service" ]; then
+            mkdir -p /etc/avahi/services
+            install -m 0644 "${SRC}/config/avahi/neotv-support.service" /etc/avahi/services/neotv-support.service
+        fi
+        if [ -d "${SRC}/config/wireplumber/wireplumber.conf.d" ]; then
+            mkdir -p /etc/wireplumber/wireplumber.conf.d
+            cp -af "${SRC}/config/wireplumber/wireplumber.conf.d/." /etc/wireplumber/wireplumber.conf.d/
+            NEED_BT_RESTART=1
+        fi
+        if [ -d "${SRC}/config/bluetooth" ]; then
+            mkdir -p /etc/bluetooth
+            for bf in "${SRC}/config/bluetooth/"*; do
+                [ -f "$bf" ] || continue
+                dst_bf="/etc/bluetooth/$(basename "$bf")"
+                if [ ! -f "$dst_bf" ] || ! cmp -s "$bf" "$dst_bf" 2>/dev/null; then
+                    install -m 0644 "$bf" "$dst_bf"
+                    NEED_BT_RESTART=1
+                fi
+            done
+        fi
+        if [ -f "${SRC}/config/udev/90-neotv-bt-remote.hwdb" ]; then
+            mkdir -p /etc/udev/hwdb.d
+            install -m 0644 "${SRC}/config/udev/90-neotv-bt-remote.hwdb" /etc/udev/hwdb.d/90-neotv-bt-remote.hwdb
+            NEED_BT_RESTART=1
+        fi
+        if [ -f "${SRC}/config/udev/87-neotv-bt-remote.rules" ]; then
+            mkdir -p /etc/udev/rules.d
+            install -m 0644 "${SRC}/config/udev/87-neotv-bt-remote.rules" /etc/udev/rules.d/87-neotv-bt-remote.rules
+            NEED_BT_RESTART=1
+        fi
+        if [ -f "${SRC}/config/system/logind.conf" ]; then
+            mkdir -p /etc/elogind
+            install -m 0644 "${SRC}/config/system/logind.conf" /etc/elogind/logind.conf
+            pkill -HUP elogind 2>/dev/null || true
+        fi
+        for kmod in hid-generic uhid hidp uinput; do
+            if [ -f /etc/modules ] && ! grep -qx "$kmod" /etc/modules 2>/dev/null; then
+                printf '%s\n' "$kmod" >> /etc/modules
+            fi
+            command -v modprobe >/dev/null 2>&1 && modprobe -q "$kmod" 2>/dev/null || true
+        done
+        if [ "$NEED_BT_RESTART" -eq 1 ] && command -v udevadm >/dev/null 2>&1; then
+            udevadm hwdb --update 2>/dev/null || true
+            udevadm control --reload-rules 2>/dev/null || true
+            udevadm trigger --subsystem-match=input 2>/dev/null || true
+        fi
         [ -d "${SRC}/config/wayland" ] && mkdir -p /etc/neotv/wayland && cp -af "${SRC}/config/wayland/." /etc/neotv/wayland/
         if [ -f "${SRC}/config/wayland/rc.xml" ]; then
             [ -d /etc/skel/.config/labwc ] && install -m 0644 "${SRC}/config/wayland/rc.xml" /etc/skel/.config/labwc/rc.xml
@@ -285,6 +364,21 @@ case "${2:-}" in
 esac
 EOF_NM
     chmod 0755 /etc/NetworkManager/dispatcher.d/90-neotv-ota
+
+    if [ -x /etc/init.d/neotv-support ] && command -v rc-update >/dev/null 2>&1; then
+        rc-update add neotv-support default >/dev/null 2>&1 || true
+    fi
+    if [ -x /etc/init.d/neotv-support ] && command -v rc-service >/dev/null 2>&1; then
+        if [ "$PENDING_MIGRATION" -eq 1 ] || ! rc-service neotv-support status >/dev/null 2>&1; then
+            rc-service neotv-support restart >/dev/null 2>&1 || rc-service neotv-support start >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ "$NEED_BT_RESTART" -eq 1 ] && [ -x /etc/init.d/bluetooth ] && command -v rc-service >/dev/null 2>&1; then
+        rc-service bluetooth restart >/dev/null 2>&1 || true
+    fi
+    if [ -f /etc/avahi/services/neotv-support.service ] && [ -x /etc/init.d/avahi-daemon ] && command -v rc-service >/dev/null 2>&1; then
+        rc-service avahi-daemon reload >/dev/null 2>&1 || rc-service avahi-daemon start >/dev/null 2>&1 || true
+    fi
 fi
 
 save_state

@@ -248,6 +248,11 @@ if command -v udiskie >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x udiskie >/dev/
     udiskie --no-tray --automount --no-notify >/dev/null 2>&1 &
 fi
 
+# One-shot OTA migration trigger on already-installed systems missing Remote Support.
+if [ -f /etc/neotv-installed ] && [ ! -x /usr/libexec/neotv-support ] && [ -x /usr/bin/neotv-update ]; then
+    (sleep 5; exec pkexec /usr/bin/neotv-update --auto) >/dev/null 2>&1 &
+fi
+
 # Apply saved display configuration, or default to 125% scaling on enabled outputs.
 apply_display_scale() {
     displays_cfg="${XDG_CONFIG_HOME:-${HOME}/.config}/eon-de/displays.sh"

@@ -209,15 +209,7 @@ else
 fi
 
 mkdir -p "${ROOTFS}/etc/elogind"
-cat > "${ROOTFS}/etc/elogind/logind.conf" <<'EOF'
-# NeoTV elogind configuration: clean up user session processes on logout/shutdown.
-[Login]
-KillUserProcesses=yes
-KillExcludeUsers=root
-InhibitDelayMaxSec=1
-UserStopDelaySec=1
-EOF
-chmod 0644 "${ROOTFS}/etc/elogind/logind.conf"
+install -m 0644 "${PROJECT_DIR}/config/system/logind.conf" "${ROOTFS}/etc/elogind/logind.conf"
 
 cat > "${ROOTFS}/etc/environment" <<'EOF'
 LANG=uk_UA.UTF-8
@@ -385,8 +377,10 @@ i2c-dev
 i2c-hid
 i2c-hid-acpi
 hid-multitouch
+hid-generic
 uhid
 hidp
+uinput
 bluetooth
 btusb
 rfcomm
@@ -719,6 +713,10 @@ chmod 0644 "${ROOTFS}/etc/conf.d/bluetooth"
 mkdir -p "${ROOTFS}/etc/bluetooth"
 install -m 0644 "${PROJECT_DIR}/config/bluetooth/main.conf" "${ROOTFS}/etc/bluetooth/main.conf"
 install -m 0644 "${PROJECT_DIR}/config/bluetooth/input.conf" "${ROOTFS}/etc/bluetooth/input.conf"
+mkdir -p "${ROOTFS}/etc/udev/hwdb.d"
+install -m 0644 "${PROJECT_DIR}/config/udev/90-neotv-bt-remote.hwdb" "${ROOTFS}/etc/udev/hwdb.d/90-neotv-bt-remote.hwdb"
+install -m 0644 "${PROJECT_DIR}/config/udev/87-neotv-bt-remote.rules" "${ROOTFS}/etc/udev/rules.d/87-neotv-bt-remote.rules"
+chroot_exec udevadm hwdb --update 2>/dev/null || true
 add_rc_service plymouth-quit default
 [ -x "${ROOTFS}/etc/init.d/chronyd" ] && add_rc_service chronyd default
 [ -x "${ROOTFS}/etc/init.d/upower" ] && add_rc_service upower default

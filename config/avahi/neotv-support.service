@@ -1,0 +1,16 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name replace-wildcards="yes">NeoTV Support (%h)</name>
+  <service>
+    <type>_neotv-support._tcp</type>
+    <port>9095</port>
+    <txt-record>mode=read-only</txt-record>
+    <txt-record>path=/</txt-record>
+  </service>
+  <service>
+    <type>_http._tcp</type>
+    <port>9095</port>
+    <txt-record>app=neotv-support</txt-record>
+  </service>
+</service-group>

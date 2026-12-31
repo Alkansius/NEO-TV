@@ -496,11 +496,16 @@ struct BtDevice {
     profiles: Vec<&'static str>,
 }
 
-fn bt_kind_and_icon(bt_icon: &str) -> (&'static str, &'static str) {
+fn bt_kind_and_icon(bt_icon: &str, name: &str) -> (&'static str, &'static str) {
     let low = bt_icon.trim().to_ascii_lowercase();
+    let name_low = name.trim().to_ascii_lowercase();
     if low.contains("gaming") || low.contains("gamepad") || low.contains("joystick") {
         ("Gamepad", "input-gaming-symbolic")
-    } else if low.contains("remote") {
+    } else if low.contains("remote")
+        || name_low.contains("hubi")
+        || name_low.contains("remote")
+        || name_low.contains("airmouse")
+    {
         ("Remote", "input-keyboard-symbolic")
     } else if low.contains("mouse") {
         ("Mouse", "input-mouse-symbolic")
@@ -512,6 +517,8 @@ fn bt_kind_and_icon(bt_icon: &str) -> (&'static str, &'static str) {
         ("Headphones", "audio-headphones-symbolic")
     } else if low.starts_with("audio-") || low.contains("speaker") {
         ("Audio", "audio-speakers-symbolic")
+    } else if low.contains("tablet") || name_low.contains("ipad") || name_low.contains("tablet") {
+        ("Tablet", "phone-symbolic")
     } else if low.contains("phone") {
         ("Phone", "phone-symbolic")
     } else {
@@ -586,7 +593,7 @@ fn list_bt_devices() -> Vec<BtDevice> {
             .lines()
             .find_map(|l| l.trim().strip_prefix("Icon:").map(|s| s.trim()))
             .unwrap_or("");
-        let (kind_label, icon_name) = bt_kind_and_icon(raw_icon);
+        let (kind_label, icon_name) = bt_kind_and_icon(raw_icon, &name);
         let battery_pct = parse_bt_battery(&info);
         let info_low = info.to_ascii_lowercase();
         let profiles = parse_bt_profiles(&info);
@@ -881,6 +888,7 @@ pub fn build_bluetooth_panel() -> GtkBox {
                             run_cmd_status("bluetoothctl", &["disconnect", &mac_w])?;
                             Ok(format!("{name_w}: {}", tr("Disconnect")))
                         } else {
+                            let _ = run_cmd_status("bluetoothctl", &["trust", &mac_w]);
                             if !paired {
                                 let _ = run_cmd_status(
                                     "bluetoothctl",
@@ -895,7 +903,15 @@ pub fn build_bluetooth_panel() -> GtkBox {
                                 );
                             }
                             let _ = run_cmd_status("bluetoothctl", &["trust", &mac_w]);
-                            run_cmd_status("bluetoothctl", &["--timeout", "15", "connect", &mac_w])?;
+                            if let Err(err) =
+                                run_cmd_status("bluetoothctl", &["--timeout", "15", "connect", &mac_w])
+                            {
+                                let already_connected = run_cmd("bluetoothctl", &["info", &mac_w])
+                                    .is_some_and(|inf| inf.contains("Connected: yes"));
+                                if !already_connected {
+                                    return Err(err);
+                                }
+                            }
                             Ok(format!("{name_w}: {}", tr("Connected")))
                         }
                     });
@@ -1032,6 +1048,8 @@ pub fn build_bluetooth_panel() -> GtkBox {
             st_s.set_text(tr("Scanning…"));
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
+                let _ = run_cmd("bluetoothctl", &["power", "on"]);
+                let _ = run_cmd("bluetoothctl", &["pairable", "on"]);
                 let _ = run_cmd("bluetoothctl", &["--timeout", "6", "scan", "on"]);
                 let _ = tx.send(());
             });

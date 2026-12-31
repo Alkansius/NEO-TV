@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""NeoTV read-only LAN Remote Support & Live Log Streamer.
+
+Serves strictly read-only GET endpoints on port 9095 (mDNS: http://neotv.local:9095)
+restricted to LAN / loopback / link-local peers. Records /dev/kmsg and session logs
+to /var/log/neotv-support/ with periodic fsync() so logs survive sudden hard reboots.
+Pure Python 3 stdlib — zero external dependencies.
+"""
+
+from collections import deque
+from datetime import datetime
+import glob
+import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import os
+import queue
+import socket
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlparse
+
+PORT = int(os.environ.get("NEOTV_SUPPORT_PORT", "9095"))
+LOG_DIR = os.environ.get("NEOTV_SUPPORT_LOG_DIR", "/var/log/neotv-support")
+MAX_LOG_BYTES = 2 * 1024 * 1024
+RING_MAX_LINES = 800
+SSE_INIT_LINES = 80
+
+CURRENT_KMSG = os.path.join(LOG_DIR, "current-kmsg.log")
+PREVIOUS_KMSG = os.path.join(LOG_DIR, "previous-kmsg.log")
+CURRENT_SESSION = os.path.join(LOG_DIR, "current-session.log")
+PREVIOUS_SESSION = os.path.join(LOG_DIR, "previous-session.log")
+
+TAIL_FILES_STATIC = [
+    "/run/openrc-boot.log",
+    "/run/neotv-greeter/greetd.log",
+    "/tmp/neotv-shell.log",
+    "/tmp/neotv-music.log",
+    "/tmp/neotv-video.log",
+    "/var/log/neotv-update.log",
+    "/home/home/.cache/neotv-session.log",
+]
+
+ring_lock = threading.Lock()
+ring_buf = deque(maxlen=RING_MAX_LINES)
+sse_lock = threading.Lock()
+sse_clients = []
+stop_event = threading.Event()
+
+
+def now_ts():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def is_lan_peer(addr_str):
+    try:
+        ip = ipaddress.ip_address(addr_str)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+
+
+def broadcast_line(line):
+    with ring_lock:
+        ring_buf.append(line)
+    with sse_lock:
+        dead = []
+        for q in sse_clients:
+            try:
+                q.put_nowait(line)
+            except queue.Full:
+                dead.append(q)
+        for q in dead:
+            try:
+                sse_clients.remove(q)
+            except ValueError:
+                pass
+
+
+def rotate_boot_logs():
+    os.makedirs(LOG_DIR, exist_ok=True)
+    for cur, prev in ((CURRENT_KMSG, PREVIOUS_KMSG), (CURRENT_SESSION, PREVIOUS_SESSION)):
+        try:
+            if os.path.isfile(cur) and os.path.getsize(cur) > 0:
+                os.replace(cur, prev)
+        except OSError:
+            pass
+    for cur in (CURRENT_KMSG, CURRENT_SESSION):
+        try:
+            with open(cur, "a", encoding="utf-8", errors="replace") as f:
+                f.write(f"=== NeoTV Remote Support boot session started {now_ts()} ===\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            pass
+
+
+class PersistedWriter:
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.last_sync = 0.0
+        self.fh = None
+        self._open()
+
+    def _open(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            self.fh = open(self.path, "a", encoding="utf-8", errors="replace")
+        except OSError:
+            self.fh = None
+
+    def write_line(self, line):
+        with self.lock:
+            if self.fh is None:
+                self._open()
+            if self.fh is None:
+                return
+            try:
+                if self.fh.tell() > MAX_LOG_BYTES:
+                    self.fh.close()
+                    trimmed = read_tail(self.path, MAX_LOG_BYTES // 2)
+                    self.fh = open(self.path, "w", encoding="utf-8", errors="replace")
+                    self.fh.write("...[rotated older entries]...\n")
+                    self.fh.write(trimmed)
+                self.fh.write(line + "\n")
+                self.fh.flush()
+                now = time.monotonic()
+                if now - self.last_sync >= 2.0:
+                    os.fsync(self.fh.fileno())
+                    self.last_sync = now
+            except OSError:
+                try:
+                    self.fh.close()
+                except OSError:
+                    pass
+                self.fh = None
+
+    def flush_sync(self):
+        with self.lock:
+            if self.fh is not None:
+                try:
+                    self.fh.flush()
+                    os.fsync(self.fh.fileno())
+                    self.last_sync = time.monotonic()
+                except OSError:
+                    pass
+
+
+def read_tail(path, max_bytes=262144):
+    if not os.path.isfile(path):
+        return ""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                data = f.read()
+                nl = data.find(b"\n")
+                if nl != -1 and nl + 1 < len(data):
+                    data = data[nl + 1 :]
+                return "...[truncated]...\n" + data.decode("utf-8", errors="replace")
+            return f.read().decode("utf-8", errors="replace")
+    except OSError as exc:
+        return f"[unreadable {path}: {exc}]\n"
+
+
+def run_cmd(argv, timeout=8):
+    try:
+        proc = subprocess.run(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        return proc.stdout.strip()
+    except FileNotFoundError:
+        return f"[missing command: {argv[0]}]"
+    except subprocess.TimeoutExpired:
+        return f"[timeout after {timeout}s: {' '.join(argv)}]"
+    except OSError as exc:
+        return f"[error running {' '.join(argv)}: {exc}]"
+
+
+def discover_tail_files():
+    paths = list(TAIL_FILES_STATIC)
+    for p in sorted(glob.glob("/run/user/*/neotv-session.log")):
+        if p not in paths:
+            paths.append(p)
+    return paths
+
+
+def kmsg_recorder(writer):
+    # Try streaming /dev/kmsg cleanly; fall back to periodic dmesg -T snapshot if unreadable.
+    try:
+        fd = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        fd = None
+
+    if fd is not None:
+        buf = b""
+        try:
+            while not stop_event.is_set():
+                try:
+                    chunk = os.read(fd, 8192)
+                except BlockingIOError:
+                    writer.flush_sync()
+                    stop_event.wait(0.35)
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    stop_event.wait(0.35)
+                    continue
+                buf += chunk
+                # /dev/kmsg delivers one record per read (terminated by '\n').
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    text = raw.decode("utf-8", errors="replace")
+                    if ";" in text:
+                        meta, msg = text.split(";", 1)
+                        tag = f"[kmsg {meta.split(',')[0]}]"
+                    else:
+                        tag = "[kmsg]"
+                        msg = text
+                    line = f"{now_ts()} {tag} {msg}"
+                    writer.write_line(line)
+                    broadcast_line(line)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return
+
+    # Fallback: dmesg snapshot every 30s
+    seen_last = ""
+    while not stop_event.is_set():
+        out = run_cmd(["dmesg", "-T"], timeout=5)
+        if out and not out.startswith("[missing"):
+            lines = out.splitlines()
+            tail = lines[-120:] if len(lines) > 120 else lines
+            if tail and tail[-1] != seen_last:
+                seen_last = tail[-1]
+                for item in tail[-25:]:
+                    line = f"{now_ts()} [dmesg] {item}"
+                    writer.write_line(line)
+                    broadcast_line(line)
+        writer.flush_sync()
+        stop_event.wait(30.0)
+
+
+def session_tailer(writer):
+    offsets = {}
+    inodes = {}
+    first_pass = True
+    while not stop_event.is_set():
+        for path in discover_tail_files():
+            if not os.path.isfile(path):
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            ino = st.st_ino
+            prev_ino = inodes.get(path)
+            if prev_ino != ino:
+                inodes[path] = ino
+                # On first pass capture up to last 32 KiB so immediate history is preserved.
+                offsets[path] = max(0, st.st_size - 32768) if first_pass else 0
+            pos = offsets.get(path, 0)
+            if st.st_size < pos:
+                pos = 0
+            if st.st_size == pos:
+                continue
+            try:
+                with open(path, "rb") as f:
+                    f.seek(pos)
+                    data = f.read(65536)
+                    offsets[path] = f.tell()
+            except OSError:
+                continue
+            tag = os.path.basename(path)
+            for raw_line in data.decode("utf-8", errors="replace").splitlines():
+                if not raw_line.strip():
+                    continue
+                line = f"{now_ts()} [{tag}] {raw_line}"
+                writer.write_line(line)
+                broadcast_line(line)
+        first_pass = False
+        writer.flush_sync()
+        stop_event.wait(0.8)
+
+
+def section(title, body):
+    return f"\n==================== {title} ====================\n{body.rstrip()}\n"
+
+
+def get_previous_logs():
+    parts = [
+        section("PREVIOUS KERNEL LOG (current boot - 1)", read_tail(PREVIOUS_KMSG) or "(none recorded yet)"),
+        section("PREVIOUS SESSION LOG (current boot - 1)", read_tail(PREVIOUS_SESSION) or "(none recorded yet)"),
+    ]
+    pstore_files = sorted(glob.glob("/sys/fs/pstore/*"))
+    if pstore_files:
+        for pf in pstore_files:
+            parts.append(section(f"PSTORE {pf}", read_tail(pf, 131072)))
+    else:
+        parts.append(section("PSTORE (/sys/fs/pstore)", "(empty — no panic/oops crash records stored)"))
+    return "".join(parts).lstrip()
+
+
+def get_kmsg_text():
+    out = read_tail(CURRENT_KMSG, 393216)
+    if out.strip():
+        return out
+    return run_cmd(["dmesg", "-T"], timeout=6)
+
+
+def get_session_logs():
+    parts = []
+    for path in discover_tail_files():
+        if os.path.isfile(path):
+            parts.append(section(path, read_tail(path, 131072) or "(empty)"))
+    if os.path.isfile(CURRENT_SESSION):
+        parts.append(section(CURRENT_SESSION, read_tail(CURRENT_SESSION, 196608) or "(empty)"))
+    return "".join(parts).lstrip() or "(no session logs found)"
+
+
+def get_bt_and_input():
+    parts = [
+        section("BLUETOOTH CONTROLLER (bluetoothctl show)", run_cmd(["bluetoothctl", "show"], 5)),
+        section("BLUETOOTH DEVICES (bluetoothctl devices)", run_cmd(["bluetoothctl", "devices"], 5)),
+    ]
+    devs = run_cmd(["bluetoothctl", "devices"], 5)
+    info_blocks = []
+    for line in devs.splitlines():
+        if line.startswith("Device "):
+            bits = line.split(" ", 2)
+            if len(bits) >= 2:
+                mac = bits[1].strip()
+                info_blocks.append(f"--- {line} ---\n" + run_cmd(["bluetoothctl", "info", mac], 4))
+    if info_blocks:
+        parts.append(section("BLUETOOTH DEVICE INFO", "\n\n".join(info_blocks)))
+    parts.append(section("RFKILL", run_cmd(["rfkill", "list"], 4)))
+    parts.append(section("USB DEVICES (lsusb)", run_cmd(["lsusb"], 5)))
+    parts.append(section("INPUT DEVICES (/proc/bus/input/devices)", read_tail("/proc/bus/input/devices", 131072)))
+    return "".join(parts).lstrip()
+
+
+def get_snapshot():
+    parts = [
+        section("HOSTNAME & TIME", f"{socket.gethostname()}  |  {now_ts()}"),
+        section("UNAME & UPTIME", f"{run_cmd(['uname', '-a'], 3)}\n{run_cmd(['uptime'], 3)}"),
+        section("KERNEL CMDLINE", read_tail("/proc/cmdline", 8192)),
+        section("OTA STATE (/var/lib/neotv-update/state)", read_tail("/var/lib/neotv-update/state", 8192) or "(missing)"),
+        section("ELOGIND CONFIG (/etc/elogind/logind.conf)", read_tail("/etc/elogind/logind.conf", 8192) or "(missing)"),
+        section("NETWORK (ip -br addr)", run_cmd(["ip", "-br", "addr"], 4)),
+        section("MEMORY (free -m)", run_cmd(["free", "-m"], 4)),
+        section("DISK (df -h)", run_cmd(["df", "-h"], 4)),
+        section("PROCESSES (ps)", run_cmd(["ps", "-eo", "pid,ppid,user,stat,comm,args"], 5)),
+    ]
+    return "".join(parts).lstrip()
+
+
+def get_full_bundle():
+    return (
+        f"NeoTV Remote Support Diagnostic Bundle\nGenerated: {now_ts()}\n"
+        + "\n"
+        + get_snapshot()
+        + "\n"
+        + get_previous_logs()
+        + "\n"
+        + section("CURRENT KERNEL LOG", get_kmsg_text())
+        + "\n"
+        + get_session_logs()
+        + "\n"
+        + get_bt_and_input()
+    )
+
+
+HTML_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NeoTV Remote Support</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Inter, system-ui, sans-serif; background: #070b11; color: #e2e8f0; display: flex; flex-direction: column; height: 100vh; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; background: #0d1420; border-bottom: 1px solid rgba(255,255,255,0.1); flex-wrap: wrap; }
+  .brand { font-size: 16px; font-weight: 700; color: #f8fafc; letter-spacing: 0.01em; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(75,195,242,0.16); color: #67e8f9; border: 1px solid rgba(75,195,242,0.45); }
+  .host { font-size: 12px; color: #94a3b8; margin-right: auto; }
+  button, a.btn { cursor: pointer; font: inherit; font-size: 12.5px; padding: 6px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.06); color: #e2e8f0; text-decoration: none; }
+  button:hover, a.btn:hover { background: rgba(255,255,255,0.14); }
+  button.active { background: rgba(75,195,242,0.22); border-color: #4bc3f2; color: #67e8f9; }
+  a.primary { background: #4bc3f2; border-color: #4bc3f2; color: #051018; font-weight: 600; }
+  nav { display: flex; gap: 8px; padding: 10px 20px; background: #0a1019; border-bottom: 1px solid rgba(255,255,255,0.08); flex-wrap: wrap; align-items: center; }
+  .spacer { margin-left: auto; font-size: 12px; color: #94a3b8; display: flex; gap: 10px; align-items: center; }
+  pre { flex: 1; margin: 0; padding: 14px 20px; overflow: auto; font: 12px/1.45 "JetBrains Mono", ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; color: #dbeafe; background: #05090e; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; background: #f87171; margin-right: 4px; }
+  .dot.ok { background: #34d399; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">NeoTV Remote Support</div>
+  <span class="badge">Read-Only LAN</span>
+  <span class="host">__HOST__</span>
+  <button id="refreshBtn" onclick="reloadTab()">Refresh</button>
+  <a class="btn primary" href="/api/bundle" download="neotv-diagnostics.txt">Download Full Bundle</a>
+</header>
+<nav>
+  <button class="tab active" data-tab="live">Live Stream</button>
+  <button class="tab" data-tab="previous">Previous Boot</button>
+  <button class="tab" data-tab="kmsg">Kernel dmesg</button>
+  <button class="tab" data-tab="session">Session &amp; Shell</button>
+  <button class="tab" data-tab="bt">Bluetooth &amp; Input</button>
+  <button class="tab" data-tab="snapshot">System Snapshot</button>
+  <div class="spacer">
+    <label><input type="checkbox" id="autoscroll" checked> Auto-scroll</label>
+    <span><span class="dot" id="dot"></span><span id="connState">Connecting…</span></span>
+  </div>
+</nav>
+<pre id="out">Connecting to live stream…</pre>
+<script>
+const out = document.getElementById('out');
+const dot = document.getElementById('dot');
+const connState = document.getElementById('connState');
+const autoscroll = document.getElementById('autoscroll');
+let curTab = 'live';
+let liveLines = [];
+let es = null;
+
+function setOutput(text) {
+  out.textContent = text;
+  if (autoscroll.checked) out.scrollTop = out.scrollHeight;
+}
+
+function connectSSE() {
+  if (es) es.close();
+  es = new EventSource('/stream');
+  es.onopen = () => { dot.className = 'dot ok'; connState.textContent = 'Live'; };
+  es.onerror = () => { dot.className = 'dot'; connState.textContent = 'Reconnecting…'; };
+  es.onmessage = (ev) => {
+    liveLines.push(ev.data);
+    if (liveLines.length > 1000) liveLines.shift();
+    if (curTab === 'live') {
+      out.textContent += (out.textContent ? '\\n' : '') + ev.data;
+      if (autoscroll.checked) out.scrollTop = out.scrollHeight;
+    }
+  };
+}
+
+async function reloadTab() {
+  if (curTab === 'live') {
+    setOutput(liveLines.join('\\n') || '(waiting for new log lines…)');
+    return;
+  }
+  const map = {
+    previous: '/api/previous',
+    kmsg: '/api/kmsg',
+    session: '/api/session',
+    bt: '/api/bt',
+    snapshot: '/api/snapshot',
+  };
+  setOutput('Loading…');
+  try {
+    const res = await fetch(map[curTab]);
+    const txt = await res.text();
+    setOutput(txt || '(empty)');
+  } catch (e) {
+    setOutput('Request failed: ' + e);
+  }
+}
+
+for (const btn of document.querySelectorAll('.tab')) {
+  btn.addEventListener('click', () => {
+    for (const b of document.querySelectorAll('.tab')) b.classList.remove('active');
+    btn.classList.add('active');
+    curTab = btn.dataset.tab;
+    reloadTab();
+  });
+}
+
+connectSSE();
+</script>
+</body>
+</html>
+"""
+
+
+class SupportHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def _deny(self, code, msg):
+        data = (msg + "\n").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_text(self, text, content_type="text/plain; charset=utf-8", extra_headers=None):
+        data = text.encode("utf-8", errors="replace")
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        client_ip = self.client_address[0]
+        if not is_lan_peer(client_ip):
+            self._deny(403, "Forbidden: LAN access only.")
+            return
+
+        path = urlparse(self.path).path
+        if path == "/health":
+            self._send_text("ok\n")
+            return
+        if path == "/":
+            page = HTML_PAGE.replace("__HOST__", html.escape(socket.gethostname()))
+            self._send_text(page, content_type="text/html; charset=utf-8")
+            return
+        if path == "/api/previous":
+            self._send_text(get_previous_logs())
+            return
+        if path == "/api/kmsg":
+            self._send_text(get_kmsg_text())
+            return
+        if path == "/api/session":
+            self._send_text(get_session_logs())
+            return
+        if path == "/api/bt":
+            self._send_text(get_bt_and_input())
+            return
+        if path == "/api/snapshot":
+            self._send_text(get_snapshot())
+            return
+        if path == "/api/bundle":
+            self._send_text(
+                get_full_bundle(),
+                extra_headers={"Content-Disposition": 'attachment; filename="neotv-diagnostics.txt"'},
+            )
+            return
+        if path == "/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            q = queue.Queue(maxsize=400)
+            with ring_lock:
+                initial = list(ring_buf)[-SSE_INIT_LINES:]
+            with sse_lock:
+                sse_clients.append(q)
+            try:
+                for line in initial:
+                    payload = f"data: {line.replace(chr(13), '').replace(chr(10), ' ')}\n\n"
+                    self.wfile.write(payload.encode("utf-8", errors="replace"))
+                self.wfile.flush()
+                while not stop_event.is_set():
+                    try:
+                        line = q.get(timeout=15.0)
+                        payload = f"data: {line.replace(chr(13), '').replace(chr(10), ' ')}\n\n"
+                        self.wfile.write(payload.encode("utf-8", errors="replace"))
+                        self.wfile.flush()
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                with sse_lock:
+                    try:
+                        sse_clients.remove(q)
+                    except ValueError:
+                        pass
+            return
+
+        self._deny(404, "Not found.")
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main():
+    rotate_boot_logs()
+    kmsg_writer = PersistedWriter(CURRENT_KMSG)
+    sess_writer = PersistedWriter(CURRENT_SESSION)
+
+    t_kmsg = threading.Thread(target=kmsg_recorder, args=(kmsg_writer,), name="neotv-kmsg", daemon=True)
+    t_sess = threading.Thread(target=session_tailer, args=(sess_writer,), name="neotv-sess", daemon=True)
+    t_kmsg.start()
+    t_sess.start()
+
+    server = ReusableThreadingHTTPServer(("0.0.0.0", PORT), SupportHandler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        kmsg_writer.flush_sync()
+        sess_writer.flush_sync()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
