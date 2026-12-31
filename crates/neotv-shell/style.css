@@ -25,7 +25,7 @@ artistbackdrop.is-fallback-blur {
             rgba(3, 6, 10, 0.04) 76%,
             rgba(3, 6, 10, 0.36) 100%
         );
-    transition: background-color 220ms ease;
+    transition: background-color 320ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .neotv-scrim.is-expanded {

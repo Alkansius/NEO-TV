@@ -242,15 +242,22 @@ struct StatusOverlay {
     bt_icon: Image,
 }
 
+type BarFrameCb = Rc<RefCell<Option<Box<dyn Fn(f64, f64)>>>>;
+
 #[derive(Clone)]
 struct BarAnimator {
     fixed: Fixed,
     bar: gtk4::Box,
     cur_x: Rc<Cell<f64>>,
     cur_y: Rc<Cell<f64>>,
+    start_x: Rc<Cell<f64>>,
+    start_y: Rc<Cell<f64>>,
     tgt_x: Rc<Cell<f64>>,
     tgt_y: Rc<Cell<f64>>,
+    start_at: Rc<Cell<Instant>>,
+    duration_secs: Rc<Cell<f64>>,
     running: Rc<Cell<bool>>,
+    on_frame: BarFrameCb,
 }
 
 impl BarAnimator {
@@ -261,23 +268,48 @@ impl BarAnimator {
             bar,
             cur_x: Rc::new(Cell::new(init_x)),
             cur_y: Rc::new(Cell::new(init_y)),
+            start_x: Rc::new(Cell::new(init_x)),
+            start_y: Rc::new(Cell::new(init_y)),
             tgt_x: Rc::new(Cell::new(init_x)),
             tgt_y: Rc::new(Cell::new(init_y)),
+            start_at: Rc::new(Cell::new(Instant::now())),
+            duration_secs: Rc::new(Cell::new(0.32)),
             running: Rc::new(Cell::new(false)),
+            on_frame: Rc::new(RefCell::new(None)),
         }
+    }
+
+    fn set_on_frame<F: Fn(f64, f64) + 'static>(&self, cb: F) {
+        *self.on_frame.borrow_mut() = Some(Box::new(cb));
     }
 
     fn snap_to(&self, x: f64, y: f64) {
         self.cur_x.set(x);
         self.cur_y.set(y);
+        self.start_x.set(x);
+        self.start_y.set(y);
         self.tgt_x.set(x);
         self.tgt_y.set(y);
         self.fixed.move_(&self.bar, x, y);
+        if let Some(cb) = self.on_frame.borrow().as_ref() {
+            cb(x, y);
+        }
     }
 
     fn animate_to(&self, x: f64, y: f64) {
+        let sx = self.cur_x.get();
+        let sy = self.cur_y.get();
+        if (x - sx).abs() < 0.5 && (y - sy).abs() < 0.5 {
+            self.snap_to(x, y);
+            return;
+        }
+        self.start_x.set(sx);
+        self.start_y.set(sy);
         self.tgt_x.set(x);
         self.tgt_y.set(y);
+        self.start_at.set(Instant::now());
+        // Vertical expand/collapse glides slightly longer; horizontal tab hops feel snappier.
+        self.duration_secs.set(if (y - sy).abs() > 20.0 { 0.34 } else { 0.24 });
         if self.running.get() {
             return;
         }
@@ -286,29 +318,43 @@ impl BarAnimator {
         let bar = self.bar.clone();
         let cur_x = self.cur_x.clone();
         let cur_y = self.cur_y.clone();
+        let start_x = self.start_x.clone();
+        let start_y = self.start_y.clone();
         let tgt_x = self.tgt_x.clone();
         let tgt_y = self.tgt_y.clone();
+        let start_at = self.start_at.clone();
+        let duration_secs = self.duration_secs.clone();
         let running = self.running.clone();
-        glib::timeout_add_local(Duration::from_millis(16), move || {
+        let on_frame = self.on_frame.clone();
+        self.bar.add_tick_callback(move |_, _| {
+            let dur = duration_secs.get().max(0.05);
+            let t = (start_at.get().elapsed().as_secs_f64() / dur).clamp(0.0, 1.0);
+            // Smooth cubic ease-out synced to compositor vblank.
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let sx = start_x.get();
+            let sy = start_y.get();
             let tx = tgt_x.get();
             let ty = tgt_y.get();
-            let cx = cur_x.get();
-            let cy = cur_y.get();
-            let dx = tx - cx;
-            let dy = ty - cy;
-            if dx.abs() < 0.6 && dy.abs() < 0.6 {
-                cur_x.set(tx);
-                cur_y.set(ty);
-                fixed.move_(&bar, tx, ty);
-                running.set(false);
-                return glib::ControlFlow::Break;
-            }
-            let nx = cx + dx * 0.25;
-            let ny = cy + dy * 0.25;
+            let nx = sx + (tx - sx) * eased;
+            let ny = sy + (ty - sy) * eased;
             cur_x.set(nx);
             cur_y.set(ny);
             fixed.move_(&bar, nx, ny);
-            glib::ControlFlow::Continue
+            if let Some(cb) = on_frame.borrow().as_ref() {
+                cb(nx, ny);
+            }
+            if t >= 1.0 {
+                cur_x.set(tx);
+                cur_y.set(ty);
+                fixed.move_(&bar, tx, ty);
+                if let Some(cb) = on_frame.borrow().as_ref() {
+                    cb(tx, ty);
+                }
+                running.set(false);
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
         });
     }
 }
@@ -412,8 +458,10 @@ impl LauncherUi {
         self.xmb_focus.set(focus);
 
         let (tx, ty) = self.target_bar_pos(true, idx);
+        // Anchor shelf directly beneath the icon bar's current Y before animating upward
+        // so the text travels rigidly with the bar instead of jumping ahead to the top.
+        self.xmb_content.set_top_margin(self.bar_anim.cur_y.get().round() as i32 + 94);
         self.bar_anim.animate_to(tx, ty);
-        self.xmb_content.set_top_margin(ty.round() as i32 + 94);
 
         let section = self.slots[idx].kind.section();
         let is_media = matches!(section, XmbSection::Music | XmbSection::Video);
@@ -434,7 +482,6 @@ impl LauncherUi {
         self.focused_idx.set(idx);
         let (tx, ty) = self.target_bar_pos(true, idx);
         self.bar_anim.animate_to(tx, ty);
-        self.xmb_content.set_top_margin(ty.round() as i32 + 94);
 
         let section = self.slots[idx].kind.section();
         let is_media = matches!(section, XmbSection::Music | XmbSection::Video);
@@ -1429,6 +1476,12 @@ fn build_launcher_ui(
     };
 
     let xmb_content = XmbContent::new(lang, backdrop.clone(), xmb_callbacks);
+    {
+        let xmb_sync = xmb_content.clone();
+        bar_anim.set_on_frame(move |_x, y| {
+            xmb_sync.set_top_margin(y.round() as i32 + 94);
+        });
+    }
 
     let right_col = gtk4::Box::new(Orientation::Vertical, 0);
     right_col.set_halign(Align::End);

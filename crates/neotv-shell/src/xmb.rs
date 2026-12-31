@@ -496,7 +496,7 @@ impl XmbContent {
 
         let revealer = Revealer::builder()
             .transition_type(RevealerTransitionType::Crossfade)
-            .transition_duration(200)
+            .transition_duration(300)
             .reveal_child(false)
             .halign(Align::Fill)
             .valign(Align::Fill)
@@ -766,7 +766,10 @@ impl XmbContent {
     }
 
     pub fn set_top_margin(&self, top_px: i32) {
-        self.revealer.set_margin_top(top_px.max(120));
+        let clamped = top_px.max(94);
+        if self.revealer.margin_top() != clamped {
+            self.revealer.set_margin_top(clamped);
+        }
     }
 
     pub fn set_revealed(&self, revealed: bool) {
@@ -1169,7 +1172,7 @@ impl XmbContent {
                 box_clip.append(&pic);
             } else {
                 let icon = Image::from_icon_name(fallback_icon);
-                icon.set_pixel_size(24);
+                icon.set_pixel_size((w.min(h) / 2).max(24));
                 icon.set_halign(Align::Center);
                 icon.set_valign(Align::Center);
                 icon.set_hexpand(true);
@@ -1227,6 +1230,7 @@ impl XmbContent {
                 title: String,
                 sub: Option<String>,
                 img: Option<PathBuf>,
+                size: i32,
             },
         }
         let (specs, actions, crumb, empty_msg) = {
@@ -1249,6 +1253,7 @@ impl XmbContent {
                                 title: t.title.clone(),
                                 sub: Some(format!("{}  ·  {}", t.artist, t.album)),
                                 img: t.cover_path.clone(),
+                                size: 54,
                             });
                             acts.push(RowAction::MusicPlay {
                                 queue: q_paths.clone(),
@@ -1273,6 +1278,7 @@ impl XmbContent {
                                 title: g.title.clone(),
                                 sub: Some(g.subtitle.clone()),
                                 img: g.image_path.clone(),
+                                size: 96,
                             });
                             acts.push(RowAction::MusicGroup(g.clone()));
                         }
@@ -1363,11 +1369,16 @@ impl XmbContent {
         for (idx, s) in specs.into_iter().enumerate() {
             match s {
                 Spec::Text { title, sub } => self.append_row(idx, &title, sub.as_deref(), None),
-                Spec::Cover { title, sub, img } => self.append_row(
+                Spec::Cover {
+                    title,
+                    sub,
+                    img,
+                    size,
+                } => self.append_row(
                     idx,
                     &title,
                     sub.as_deref(),
-                    Some((img, 54, 54, "audio-x-generic-symbolic", false)),
+                    Some((img, size, size, "audio-x-generic-symbolic", false)),
                 ),
             }
         }

@@ -910,7 +910,12 @@ fn populate_music_page(
         let hbox = gtk4::Box::new(Orientation::Horizontal, 24);
         hbox.add_css_class("neotv-lib-row-inner");
         if !is_artist_list {
-            let art = make_cover_widget(art_path.as_deref(), 76, circular);
+            let art_size = if active_tab == LibraryTab::Albums && !is_drill {
+                128
+            } else {
+                76
+            };
+            let art = make_cover_widget(art_path.as_deref(), art_size, circular);
             hbox.append(&art);
         }
         hbox.append(&text_col);
