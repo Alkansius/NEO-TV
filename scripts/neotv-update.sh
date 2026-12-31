@@ -202,7 +202,7 @@ WORK_DIR="$(mktemp -d /tmp/neotv-ota.XXXXXX)"
 trap 'rm -rf "$WORK_DIR" "$LOCK_FILE"' EXIT INT TERM
 
 NEED_INITRAMFS=0
-NEED_RELOAD=0
+NEED_RELOAD="${NEOTV_PENDING_RELOAD:-0}"
 NEED_BT_RESTART=0
 NEED_SUPPORT_RESTART=0
 NEED_BT_REMOTE_RESTART=0
@@ -255,7 +255,24 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$PENDING_MIGRATION" -eq 1 
         tar -xzf "${WORK_DIR}/repo.tar.gz" --strip-components=1 -C "${WORK_DIR}/repo"
         SRC="${WORK_DIR}/repo"
 
-        [ -f "${SRC}/scripts/neotv-update.sh" ] && install -m 0755 "${SRC}/scripts/neotv-update.sh" /usr/bin/neotv-update
+        if [ -f "${SRC}/scripts/neotv-update.sh" ]; then
+            UPDATER_CHANGED=0
+            if [ ! -f /usr/bin/neotv-update ] || ! cmp -s "${SRC}/scripts/neotv-update.sh" /usr/bin/neotv-update 2>/dev/null; then
+                UPDATER_CHANGED=1
+            fi
+            install -m 0755 "${SRC}/scripts/neotv-update.sh" /usr/bin/neotv-update
+            if [ "$UPDATER_CHANGED" -eq 1 ] && [ "${NEOTV_UPDATE_REEXEC:-0}" -eq 0 ]; then
+                log "Updater updated; re-executing new neotv-update to apply migrations..."
+                save_state
+                trap - EXIT INT TERM
+                rm -rf "$WORK_DIR" "$LOCK_FILE"
+                set -- --force --no-bins
+                [ "$AUTO_MODE" -eq 1 ] && set -- "$@" --auto
+                [ "$SKIP_APK" -eq 1 ] && set -- "$@" --no-apk
+                [ "$NO_RESTART" -eq 1 ] && set -- "$@" --no-restart
+                NEOTV_UPDATE_REEXEC=1 NEOTV_PENDING_RELOAD="$NEED_RELOAD" exec /usr/bin/neotv-update "$@"
+            fi
+        fi
         [ -f "${SRC}/scripts/neotv-hdd-automount" ] && install -m 0755 "${SRC}/scripts/neotv-hdd-automount" /usr/libexec/neotv-hdd-automount
         [ -f "${SRC}/scripts/neotv-audio-tv-init" ] && install -m 0755 "${SRC}/scripts/neotv-audio-tv-init" /usr/libexec/neotv-audio-tv-init
         if [ -f "${SRC}/scripts/neotv-support" ]; then
