@@ -77,60 +77,6 @@ impl MusicTab {
             Self::Year => pick(lang, "Year", "Рік", "Rok", "Jahr", "Année"),
         }
     }
-
-    fn icon_name(self) -> &'static str {
-        match self {
-            Self::Artist => "avatar-default-symbolic",
-            Self::Albums => "media-optical-cd-audio-symbolic",
-            Self::Songs => "audio-x-generic-symbolic",
-            Self::Genres => "tag-symbolic",
-            Self::Year => "x-office-calendar-symbolic",
-        }
-    }
-}
-
-fn video_tab_icon(tab: VideoTab) -> &'static str {
-    match tab {
-        VideoTab::Movies => "video-x-generic-symbolic",
-        VideoTab::MusicVideo => "applications-multimedia-symbolic",
-        VideoTab::TvShow => "tv-symbolic",
-        VideoTab::Videos => "folder-videos-symbolic",
-    }
-}
-
-fn build_xmb_tab_icon_btn(icon_name: &str, tooltip: &str, active: bool, is_np: bool) -> Button {
-    let icon = Image::from_icon_name(icon_name);
-    icon.set_pixel_size(24);
-    icon.add_css_class("neotv-xmb-tab-icon");
-    icon.set_halign(Align::Center);
-    icon.set_valign(Align::Center);
-
-    let indicator = gtk4::Box::new(Orientation::Horizontal, 0);
-    indicator.add_css_class("neotv-xmb-tab-indicator");
-    indicator.set_halign(Align::Center);
-    indicator.set_valign(Align::End);
-
-    let inner = gtk4::Box::new(Orientation::Vertical, 4);
-    inner.set_halign(Align::Center);
-    inner.set_valign(Align::Center);
-    inner.append(&icon);
-    inner.append(&indicator);
-
-    let btn = Button::builder()
-        .child(&inner)
-        .tooltip_text(tooltip)
-        .has_frame(false)
-        .can_focus(false)
-        .build();
-    btn.add_css_class("neotv-xmb-tab-btn");
-    btn.set_size_request(54, 48);
-    if active {
-        btn.add_css_class("is-active");
-    }
-    if is_np {
-        btn.add_css_class("is-np");
-    }
-    btn
 }
 
 #[derive(Clone)]
@@ -507,7 +453,7 @@ pub struct XmbContent {
 
 impl XmbContent {
     pub fn new(lang: Lang, backdrop: ArtistBackdrop, callbacks: XmbCallbacks) -> Self {
-        let tabs_row = gtk4::Box::new(Orientation::Horizontal, 14);
+        let tabs_row = gtk4::Box::new(Orientation::Horizontal, 22);
         tabs_row.add_css_class("neotv-xmb-tabs");
         tabs_row.set_halign(Align::Start);
 
@@ -1067,7 +1013,13 @@ impl XmbContent {
                     return;
                 }
                 for tab in MusicTab::ALL {
-                    let btn = build_xmb_tab_icon_btn(tab.icon_name(), tab.label(lang), tab == m_tab, false);
+                    let btn = Button::with_label(tab.label(lang));
+                    btn.add_css_class("neotv-xmb-tab-btn");
+                    if tab == m_tab {
+                        btn.add_css_class("is-active");
+                    }
+                    btn.set_has_frame(false);
+                    btn.set_can_focus(false);
                     let xmb_c = self.clone();
                     btn.connect_clicked(move |_| {
                         xmb_c.state.borrow_mut().music_tab = tab;
@@ -1079,19 +1031,18 @@ impl XmbContent {
                 let music_playing = neotv_core::now_playing::read_active()
                     .is_some_and(|np| np.kind == "music");
                 if music_playing {
-                    let np_btn = build_xmb_tab_icon_btn(
-                        "media-playback-start-symbolic",
-                        pick(
-                            lang,
-                            "Now Playing",
-                            "Зараз грає",
-                            "Teraz odtwarzane",
-                            "Läuft gerade",
-                            "En cours",
-                        ),
-                        false,
-                        true,
-                    );
+                    let np_btn = Button::with_label(pick(
+                        lang,
+                        "Now Playing",
+                        "Зараз грає",
+                        "Teraz odtwarzane",
+                        "Läuft gerade",
+                        "En cours",
+                    ));
+                    np_btn.add_css_class("neotv-xmb-tab-btn");
+                    np_btn.add_css_class("is-np");
+                    np_btn.set_has_frame(false);
+                    np_btn.set_can_focus(false);
                     let cb = self.callbacks.on_open_music_now_playing.clone();
                     np_btn.connect_clicked(move |_| cb());
                     self.tabs_row.append(&np_btn);
@@ -1103,7 +1054,13 @@ impl XmbContent {
                     return;
                 }
                 for tab in VideoTab::ALL {
-                    let btn = build_xmb_tab_icon_btn(video_tab_icon(tab), tab.label(lang), tab == v_tab, false);
+                    let btn = Button::with_label(tab.label(lang));
+                    btn.add_css_class("neotv-xmb-tab-btn");
+                    if tab == v_tab {
+                        btn.add_css_class("is-active");
+                    }
+                    btn.set_has_frame(false);
+                    btn.set_can_focus(false);
                     let xmb_c = self.clone();
                     btn.connect_clicked(move |_| {
                         xmb_c.state.borrow_mut().video_tab = tab;

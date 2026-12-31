@@ -175,69 +175,36 @@ button.neotv-dock-btn.is-focused {
 }
 
 .neotv-xmb-tabs {
-    margin-bottom: 10px;
+    margin-bottom: 6px;
 }
 
-/* PS3 XMB + Fluent frosted-glass icon subcategory buttons */
 button.neotv-xmb-tab-btn {
-    min-width: 54px;
-    min-height: 48px;
-    padding: 6px 8px 5px 8px;
-    border-radius: 14px;
-    background-color: rgba(255, 255, 255, 0.06);
-    background-image: linear-gradient(
-        145deg,
-        rgba(255, 255, 255, 0.11) 0%,
-        rgba(255, 255, 255, 0.01) 100%
-    );
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 6px 16px rgba(0, 0, 0, 0.28);
+    padding: 2px 0;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
     outline: none;
-    color: rgba(248, 250, 252, 0.72);
-    transition: background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease, color 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    font-size: 25px;
+    font-weight: 300;
+    color: rgba(248, 250, 252, 0.62);
+    letter-spacing: -0.02em;
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.62);
+    transition: color 180ms ease;
 }
 
 button.neotv-xmb-tab-btn:hover {
-    background-color: rgba(255, 255, 255, 0.14);
-    border-color: rgba(255, 255, 255, 0.28);
-    color: #ffffff;
-    transform: scale(1.06);
+    color: rgba(255, 255, 255, 0.94);
 }
 
 button.neotv-xmb-tab-btn.is-active {
-    background-color: rgba(75, 195, 242, 0.22);
-    background-image: linear-gradient(
-        145deg,
-        rgba(147, 232, 255, 0.24) 0%,
-        rgba(75, 195, 242, 0.06) 100%
-    );
-    border-color: rgba(103, 232, 249, 0.78);
-    color: #67e8f9;
-    box-shadow: 0 0 22px rgba(75, 195, 242, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.30);
-    transform: scale(1.10);
+    color: #4bc3f2;
+    font-weight: 400;
 }
 
 button.neotv-xmb-tab-btn.is-np {
-    background-color: rgba(75, 195, 242, 0.14);
-    border-color: rgba(103, 232, 249, 0.42);
-    color: #67e8f9;
-}
-
-.neotv-xmb-tab-icon {
-    -gtk-icon-style: symbolic;
-}
-
-.neotv-xmb-tab-indicator {
-    min-width: 18px;
-    min-height: 2.5px;
-    border-radius: 999px;
-    background-color: transparent;
-    transition: background-color 180ms ease, box-shadow 180ms ease;
-}
-
-button.neotv-xmb-tab-btn.is-active .neotv-xmb-tab-indicator {
-    background-color: #67e8f9;
-    box-shadow: 0 0 8px rgba(103, 232, 249, 0.85);
+    color: rgba(103, 232, 249, 0.88);
+    font-weight: 400;
 }
 
 .neotv-xmb-crumb {
@@ -490,15 +457,15 @@ button.neotv-ctx-row:hover {
 }
 
 .neotv-cal-header {
-    font-size: 18px;
+    font-size: 16px;
     font-weight: 300;
     color: rgba(248, 250, 252, 0.92);
-    margin-bottom: 6px;
+    margin-bottom: 4px;
     text-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
 }
 
 .neotv-cal-cell {
-    padding: 5px 7px;
+    padding: 3px 6px;
     background-color: transparent;
 }
 
@@ -518,14 +485,14 @@ button.neotv-ctx-row:hover {
 }
 
 .neotv-cal-day {
-    min-width: 28px;
-    min-height: 28px;
-    font-size: 14px;
+    min-width: 26px;
+    min-height: 26px;
+    font-size: 13.5px;
     font-weight: 400;
     color: rgba(248, 250, 252, 0.94);
     font-feature-settings: "tnum";
     border-radius: 999px;
-    padding: 2px;
+    padding: 1px;
     text-shadow: 0 1px 8px rgba(0, 0, 0, 0.55);
 }
 
@@ -573,8 +540,21 @@ button.neotv-ctx-row:hover {
     box-shadow: 0 0 4px rgba(96, 165, 250, 0.75);
 }
 
+.neotv-cal-holidays-panel {
+    background-color: transparent;
+}
+
+.neotv-cal-hol-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: rgba(248, 250, 252, 0.86);
+    letter-spacing: 0.02em;
+    margin-bottom: 2px;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+}
+
 .neotv-cal-holidays {
-    margin-top: 6px;
+    margin-top: 0;
 }
 
 .neotv-cal-hol-row {
@@ -582,9 +562,9 @@ button.neotv-ctx-row:hover {
 }
 
 .neotv-cal-hol-name {
-    font-size: 11px;
+    font-size: 12.5px;
     font-weight: 400;
-    color: rgba(226, 232, 240, 0.84);
+    color: rgba(226, 232, 240, 0.88);
     text-shadow: 0 1px 6px rgba(0, 0, 0, 0.65);
 }
 
@@ -610,7 +590,7 @@ button.neotv-ctx-row:hover {
 
 .neotv-cal-hol-day {
     min-width: 18px;
-    font-size: 11px;
+    font-size: 12.5px;
     font-weight: 600;
     color: rgba(248, 250, 252, 0.90);
     font-feature-settings: "tnum";

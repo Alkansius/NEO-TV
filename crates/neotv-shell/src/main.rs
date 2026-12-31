@@ -243,48 +243,6 @@ struct StatusOverlay {
 }
 
 #[derive(Clone)]
-struct ClipRefs {
-    status_box: gtk4::Box,
-    root_overlay: Overlay,
-    slots: Rc<Vec<DockSlot>>,
-}
-
-fn apply_clock_edge_fade(fixed: &Fixed, refs: &ClipRefs, bar_x: f64) {
-    let screen_w = refs.root_overlay.width();
-    if screen_w <= 100 {
-        return;
-    }
-    let clock_left = refs
-        .status_box
-        .compute_bounds(&refs.root_overlay)
-        .map(|b| b.x() as f64)
-        .filter(|&x| x > 100.0 && x < screen_w as f64)
-        .unwrap_or_else(|| (screen_w as f64) - 380.0);
-    let clip_x = (clock_left - 14.0).max(200.0);
-    let right_margin = ((screen_w as f64) - clip_x).round().max(0.0) as i32;
-    if fixed.margin_end() != right_margin {
-        fixed.set_margin_end(right_margin);
-    }
-    let fade_len = 130.0;
-    let fade_start = clip_x - fade_len;
-    for (i, slot) in refs.slots.iter().enumerate() {
-        let slot_left = bar_x + (i as f64) * SLOT_PITCH;
-        let slot_right = slot_left + (SLOT_SIZE as f64);
-        let slot_mid = (slot_left + slot_right) * 0.5;
-        let alpha = if slot_right <= fade_start {
-            1.0
-        } else if slot_left >= clip_x {
-            0.0
-        } else {
-            let t = ((clip_x - slot_mid) / fade_len).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
-        slot.wrap.set_opacity(alpha);
-        slot.wrap.set_can_target(alpha > 0.04);
-    }
-}
-
-#[derive(Clone)]
 struct BarAnimator {
     fixed: Fixed,
     bar: gtk4::Box,
@@ -293,7 +251,6 @@ struct BarAnimator {
     tgt_x: Rc<Cell<f64>>,
     tgt_y: Rc<Cell<f64>>,
     running: Rc<Cell<bool>>,
-    clip_refs: Rc<RefCell<Option<ClipRefs>>>,
 }
 
 impl BarAnimator {
@@ -307,22 +264,6 @@ impl BarAnimator {
             tgt_x: Rc::new(Cell::new(init_x)),
             tgt_y: Rc::new(Cell::new(init_y)),
             running: Rc::new(Cell::new(false)),
-            clip_refs: Rc::new(RefCell::new(None)),
-        }
-    }
-
-    fn set_clip_refs(&self, status_box: gtk4::Box, root_overlay: Overlay, slots: Rc<Vec<DockSlot>>) {
-        *self.clip_refs.borrow_mut() = Some(ClipRefs {
-            status_box,
-            root_overlay,
-            slots,
-        });
-        self.refresh_clip();
-    }
-
-    fn refresh_clip(&self) {
-        if let Some(refs) = self.clip_refs.borrow().as_ref() {
-            apply_clock_edge_fade(&self.fixed, refs, self.cur_x.get());
         }
     }
 
@@ -332,7 +273,6 @@ impl BarAnimator {
         self.tgt_x.set(x);
         self.tgt_y.set(y);
         self.fixed.move_(&self.bar, x, y);
-        self.refresh_clip();
     }
 
     fn animate_to(&self, x: f64, y: f64) {
@@ -349,7 +289,6 @@ impl BarAnimator {
         let tgt_x = self.tgt_x.clone();
         let tgt_y = self.tgt_y.clone();
         let running = self.running.clone();
-        let clip_refs = self.clip_refs.clone();
         glib::timeout_add_local(Duration::from_millis(16), move || {
             let tx = tgt_x.get();
             let ty = tgt_y.get();
@@ -361,9 +300,6 @@ impl BarAnimator {
                 cur_x.set(tx);
                 cur_y.set(ty);
                 fixed.move_(&bar, tx, ty);
-                if let Some(refs) = clip_refs.borrow().as_ref() {
-                    apply_clock_edge_fade(&fixed, refs, tx);
-                }
                 running.set(false);
                 return glib::ControlFlow::Break;
             }
@@ -372,9 +308,6 @@ impl BarAnimator {
             cur_x.set(nx);
             cur_y.set(ny);
             fixed.move_(&bar, nx, ny);
-            if let Some(refs) = clip_refs.borrow().as_ref() {
-                apply_clock_edge_fade(&fixed, refs, nx);
-            }
             glib::ControlFlow::Continue
         });
     }
@@ -456,6 +389,7 @@ impl LauncherUi {
             self.scrim.remove_css_class("is-expanded");
             self.bar_anim.bar.remove_css_class("is-expanded");
         }
+        self.calendar.set_holidays_visible(!exp);
         self.xmb_content.set_list_focused(exp && self.xmb_focus.get() == XmbFocus::List);
     }
 
@@ -1085,8 +1019,6 @@ fn build_status_overlay() -> (gtk4::Box, StatusOverlay) {
     container.add_css_class("neotv-status-block");
     container.set_halign(Align::End);
     container.set_valign(Align::Start);
-    container.set_margin_top(22);
-    container.set_margin_end(34);
     container.append(&top_row);
     container.append(&icons_row);
 
@@ -1498,17 +1430,28 @@ fn build_launcher_ui(
 
     let xmb_content = XmbContent::new(lang, backdrop.clone(), xmb_callbacks);
 
+    let right_col = gtk4::Box::new(Orientation::Vertical, 0);
+    right_col.set_halign(Align::End);
+    right_col.set_valign(Align::Fill);
+    right_col.set_vexpand(true);
+    right_col.set_margin_top(20);
+    right_col.set_margin_bottom(22);
+    right_col.set_margin_end(34);
+    right_col.set_can_target(false);
+    right_col.append(&status_box);
+    right_col.append(calendar.widget());
+    right_col.append(weather.widget());
+
     let root_overlay = Overlay::new();
     root_overlay.set_hexpand(true);
     root_overlay.set_vexpand(true);
     root_overlay.set_child(Some(&scrim));
     root_overlay.add_overlay(xmb_content.widget());
+    root_overlay.add_overlay(calendar.holidays_widget());
     root_overlay.add_overlay(&bar_fixed);
     root_overlay.add_overlay(power_menu.widget());
     root_overlay.add_overlay(context_menu.widget());
-    root_overlay.add_overlay(&status_box);
-    root_overlay.add_overlay(calendar.widget());
-    root_overlay.add_overlay(weather.widget());
+    root_overlay.add_overlay(&right_col);
     root_overlay.add_overlay(power_menu.confirm_widget());
 
     let root = gtk4::Box::new(Orientation::Vertical, 0);
@@ -1524,7 +1467,7 @@ fn build_launcher_ui(
         focused_idx,
         expanded,
         xmb_focus,
-        bar_anim: bar_anim.clone(),
+        bar_anim,
         scrim,
         xmb_content,
         backdrop,
@@ -1532,7 +1475,7 @@ fn build_launcher_ui(
         previewing_media,
         power_menu,
         context_menu,
-        root_overlay: root_overlay.clone(),
+        root_overlay,
         status,
         calendar,
         weather,
@@ -1542,11 +1485,10 @@ fn build_launcher_ui(
         fallback_mon_w: mon_w,
         lang,
     };
-    bar_anim.set_clip_refs(status_box, root_overlay, slots.clone());
     *ui_cell.borrow_mut() = Some(ui.clone());
     ui.sync_bar_chrome();
 
-    // Keep bar position and clock-edge clip accurate if window size or clock width changes.
+    // Keep bar position accurate if window size changes (e.g. resizing nested window).
     {
         let ui_r = ui.clone();
         let last_dims = Rc::new(Cell::new((0, 0)));
@@ -1559,8 +1501,6 @@ fn build_launcher_ui(
                 if ui_r.expanded.get() {
                     ui_r.xmb_content.set_top_margin(ty.round() as i32 + 94);
                 }
-            } else {
-                ui_r.bar_anim.refresh_clip();
             }
             glib::ControlFlow::Continue
         });

@@ -15,7 +15,10 @@ use std::time::Duration;
 
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Grid, Image, Label, Orientation, pango};
+use gtk4::{
+    Align, Box as GtkBox, Grid, Image, Label, Orientation, Overlay, Revealer,
+    RevealerTransitionType, pango,
+};
 use neotv_core::i18n::{Lang, pick};
 use serde_json::Value;
 
@@ -62,7 +65,11 @@ pub struct CalendarWidget {
     root: GtkBox,
     header: Label,
     grid: Grid,
+    holidays_revealer: Revealer,
+    holidays_title: Label,
     holidays_box: GtkBox,
+    holidays_allowed: Rc<Cell<bool>>,
+    has_holidays: Rc<Cell<bool>>,
     last_ymd: Rc<Cell<(i32, i32, i32)>>,
     lang: Lang,
 }
@@ -77,11 +84,13 @@ struct HolidayEntry {
 
 impl CalendarWidget {
     pub fn new(lang: Lang) -> Self {
-        let root = GtkBox::new(Orientation::Vertical, 6);
+        let root = GtkBox::new(Orientation::Vertical, 4);
         root.add_css_class("neotv-calendar-block");
         root.set_halign(Align::End);
         root.set_valign(Align::Center);
-        root.set_margin_end(34);
+        root.set_vexpand(true);
+        root.set_margin_top(6);
+        root.set_margin_bottom(6);
         root.set_can_target(false);
 
         let header = Label::new(None);
@@ -91,25 +100,50 @@ impl CalendarWidget {
         let grid = Grid::new();
         grid.add_css_class("neotv-cal-grid");
         grid.set_column_homogeneous(true);
-        grid.set_row_homogeneous(true);
+        grid.set_row_homogeneous(false);
         grid.set_column_spacing(0);
         grid.set_row_spacing(0);
         grid.set_halign(Align::End);
 
-        let holidays_box = GtkBox::new(Orientation::Vertical, 3);
-        holidays_box.add_css_class("neotv-cal-holidays");
-        holidays_box.set_halign(Align::End);
-        holidays_box.set_margin_top(6);
-
         root.append(&header);
         root.append(&grid);
-        root.append(&holidays_box);
+
+        let holidays_title = Label::new(None);
+        holidays_title.add_css_class("neotv-cal-hol-title");
+        holidays_title.set_halign(Align::Start);
+
+        let holidays_box = GtkBox::new(Orientation::Vertical, 4);
+        holidays_box.add_css_class("neotv-cal-holidays");
+        holidays_box.set_halign(Align::Start);
+
+        let holidays_panel = GtkBox::new(Orientation::Vertical, 4);
+        holidays_panel.add_css_class("neotv-cal-holidays-panel");
+        holidays_panel.set_halign(Align::Start);
+        holidays_panel.set_valign(Align::Start);
+        holidays_panel.append(&holidays_title);
+        holidays_panel.append(&holidays_box);
+
+        let holidays_revealer = Revealer::builder()
+            .transition_type(RevealerTransitionType::Crossfade)
+            .transition_duration(200)
+            .halign(Align::Start)
+            .valign(Align::Start)
+            .margin_top(26)
+            .margin_start(34)
+            .can_target(false)
+            .reveal_child(false)
+            .child(&holidays_panel)
+            .build();
 
         let w = Self {
             root,
             header,
             grid,
+            holidays_revealer,
+            holidays_title,
             holidays_box,
+            holidays_allowed: Rc::new(Cell::new(true)),
+            has_holidays: Rc::new(Cell::new(false)),
             last_ymd: Rc::new(Cell::new((0, 0, 0))),
             lang,
         };
@@ -119,6 +153,16 @@ impl CalendarWidget {
 
     pub fn widget(&self) -> &GtkBox {
         &self.root
+    }
+
+    pub fn holidays_widget(&self) -> &Revealer {
+        &self.holidays_revealer
+    }
+
+    pub fn set_holidays_visible(&self, visible: bool) {
+        self.holidays_allowed.set(visible);
+        self.holidays_revealer
+            .set_reveal_child(visible && self.has_holidays.get());
     }
 
     pub fn refresh_if_needed(&self) {
@@ -187,7 +231,8 @@ impl CalendarWidget {
             days_in_month_raw(year, month - 1)
         };
 
-        for cell in 0..42 {
+        let total_weeks = ((first_dow + days_in_month + 6) / 7).clamp(5, 6);
+        for cell in 0..(total_weeks * 7) {
             let row = (cell / 7) + 1;
             let col = cell % 7;
             let day_num = cell - first_dow + 1;
@@ -246,25 +291,15 @@ impl CalendarWidget {
             lbl.set_valign(Align::Center);
             lbl.set_width_chars(2);
 
-            let cell_box = GtkBox::new(Orientation::Vertical, 1);
-            cell_box.add_css_class("neotv-cal-cell");
-            if col < 6 {
-                cell_box.add_css_class("has-right-sep");
-            }
-            if row < 6 {
-                cell_box.add_css_class("has-bottom-sep");
-            }
-            if let Some(tip) = hol_tip {
-                cell_box.set_tooltip_text(Some(&tip));
-            }
-            cell_box.set_halign(Align::Fill);
-            cell_box.set_valign(Align::Fill);
-            cell_box.append(&lbl);
+            let cell_overlay = Overlay::new();
+            cell_overlay.set_halign(Align::Center);
+            cell_overlay.set_valign(Align::Center);
+            cell_overlay.set_child(Some(&lbl));
 
             if hol_ua || hol_fi {
                 let dots = GtkBox::new(Orientation::Horizontal, 3);
                 dots.set_halign(Align::Center);
-                dots.set_valign(Align::Center);
+                dots.set_valign(Align::End);
                 if hol_ua {
                     let d = GtkBox::new(Orientation::Horizontal, 0);
                     d.add_css_class("neotv-cal-dot");
@@ -277,28 +312,50 @@ impl CalendarWidget {
                     d.add_css_class("is-fi");
                     dots.append(&d);
                 }
-                cell_box.append(&dots);
+                cell_overlay.add_overlay(&dots);
             }
+
+            let cell_box = GtkBox::new(Orientation::Vertical, 0);
+            cell_box.add_css_class("neotv-cal-cell");
+            if col < 6 {
+                cell_box.add_css_class("has-right-sep");
+            }
+            if row < total_weeks {
+                cell_box.add_css_class("has-bottom-sep");
+            }
+            if let Some(tip) = hol_tip {
+                cell_box.set_tooltip_text(Some(&tip));
+            }
+            cell_box.set_halign(Align::Fill);
+            cell_box.set_valign(Align::Fill);
+            cell_box.append(&cell_overlay);
 
             self.grid.attach(&cell_box, col, row, 1, 1);
-
-            if row == 6 && col == 6 {
-                break;
-            }
         }
 
-        // Compact right-aligned holiday legend for the displayed month (max 6 lines).
-        for entry in month_holidays.iter().take(6) {
+        // Left-side top holiday events list (auto-hidden when XMB menu expands).
+        let hol_prefix = pick(
+            self.lang,
+            "Holidays",
+            "Свята",
+            "Święta",
+            "Feiertage",
+            "Jours fériés",
+        );
+        self.holidays_title
+            .set_text(&format!("{hol_prefix} · {}", months[m_idx]));
+
+        for entry in month_holidays.iter().take(8) {
             let row = GtkBox::new(Orientation::Horizontal, 6);
             row.add_css_class("neotv-cal-hol-row");
-            row.set_halign(Align::End);
+            row.set_halign(Align::Start);
 
-            let name_lbl = Label::new(Some(entry.name));
-            name_lbl.add_css_class("neotv-cal-hol-name");
-            name_lbl.set_ellipsize(pango::EllipsizeMode::End);
-            name_lbl.set_max_width_chars(24);
-            name_lbl.set_halign(Align::End);
-            row.append(&name_lbl);
+            let day_lbl = Label::new(Some(&format!("{:02}", entry.day)));
+            day_lbl.add_css_class("neotv-cal-hol-day");
+            if entry.day == day {
+                day_lbl.add_css_class("is-today");
+            }
+            row.append(&day_lbl);
 
             if entry.ua {
                 let b = Label::new(Some("UA"));
@@ -313,16 +370,19 @@ impl CalendarWidget {
                 row.append(&b);
             }
 
-            let day_lbl = Label::new(Some(&format!("{:02}", entry.day)));
-            day_lbl.add_css_class("neotv-cal-hol-day");
-            if entry.day == day {
-                day_lbl.add_css_class("is-today");
-            }
-            row.append(&day_lbl);
+            let name_lbl = Label::new(Some(entry.name));
+            name_lbl.add_css_class("neotv-cal-hol-name");
+            name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            name_lbl.set_max_width_chars(32);
+            name_lbl.set_halign(Align::Start);
+            row.append(&name_lbl);
 
             self.holidays_box.append(&row);
         }
-        self.holidays_box.set_visible(!month_holidays.is_empty());
+        let has_hols = !month_holidays.is_empty();
+        self.has_holidays.set(has_hols);
+        self.holidays_revealer
+            .set_reveal_child(self.holidays_allowed.get() && has_hols);
     }
 }
 
@@ -552,8 +612,6 @@ impl WeatherWidget {
         root.add_css_class("neotv-weather-block");
         root.set_halign(Align::End);
         root.set_valign(Align::End);
-        root.set_margin_bottom(26);
-        root.set_margin_end(34);
         root.set_can_target(false);
         root.append(&icon);
         root.append(&temp);
