@@ -56,7 +56,7 @@ const SHELL_CSS: &str = include_str!("../style.css");
 const SLOT_SIZE: i32 = 68;
 const SLOT_GAP: i32 = 24;
 const SLOT_PITCH: f64 = (SLOT_SIZE + SLOT_GAP) as f64;
-const IDLE_BAR_X: f64 = 34.0;
+const IDLE_BAR_X: f64 = EXPANDED_ANCHOR_X;
 const EXPANDED_ANCHOR_X: f64 = 124.0;
 
 const WALLPAPER_CANDIDATES: &[&str] = &[
@@ -1120,6 +1120,7 @@ fn build_context_actions(kind: &SlotKind, ui: &LauncherUi) -> Option<Vec<Context
             let spec_c = *spec;
             let tr_close = tracker.clone();
             let wins_close = latest_wins.clone();
+            let ui_close = ui.clone();
             let close_lbl = pick(
                 lang,
                 "Close App",
@@ -1133,6 +1134,9 @@ fn build_context_actions(kind: &SlotKind, ui: &LauncherUi) -> Option<Vec<Context
                 label_markup: close_lbl,
                 action: Box::new(move || {
                     close_app(spec_c, tr_close.as_ref(), &wins_close.borrow());
+                    if ui_close.expanded.get() {
+                        ui_close.collapse_xmb();
+                    }
                 }),
             };
 
@@ -2322,6 +2326,7 @@ fn build_ui(app: &adw::Application) {
             let tracker_unload = tracker.clone();
             let last_close_music: Cell<Option<Instant>> = Cell::new(None);
             let last_close_video: Cell<Option<Instant>> = Cell::new(None);
+            let prev_has_visible: Cell<bool> = Cell::new(false);
             glib::timeout_add_local(Duration::from_millis(50), move || {
                 let mut latest = None;
                 while let Ok(snap) = rx.try_recv() {
@@ -2371,10 +2376,14 @@ fn build_ui(app: &adw::Application) {
                     }
                 }
                 let has_visible = ui_t.latest_wins.borrow().iter().any(|w| !w.minimized);
+                let was_visible = prev_has_visible.replace(has_visible);
                 if has_visible {
                     ui_t.launch_grace_until.set(None);
                     sync_desktop_remote_focus(&ui_t, true);
                 } else {
+                    if was_visible && ui_t.expanded.get() {
+                        ui_t.collapse_xmb();
+                    }
                     let in_grace = ui_t
                         .launch_grace_until
                         .get()

@@ -203,8 +203,13 @@ button.neotv-xmb-tab-btn.is-active {
 }
 
 button.neotv-xmb-tab-btn.is-np {
-    color: rgba(103, 232, 249, 0.88);
+    color: rgba(103, 232, 249, 0.72);
     font-weight: 400;
+}
+
+button.neotv-xmb-tab-btn.is-np.is-active {
+    color: #4bc3f2;
+    font-weight: 500;
 }
 
 .neotv-xmb-crumb {

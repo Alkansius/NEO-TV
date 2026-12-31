@@ -355,13 +355,11 @@ fn highlight_row(
 }
 
 fn publish_video_now_playing(state: &AppState) {
-    if state.is_playing
-        && let Some(ref it) = state.current_item
-    {
+    if let Some(ref it) = state.current_item {
         let plain_roots: Vec<PathBuf> = state.library.roots.iter().map(|r| r.path.clone()).collect();
         let np = neotv_core::now_playing::NowPlayingState {
             kind: "video".to_string(),
-            playing: true,
+            playing: state.is_playing,
             pid: std::process::id(),
             key: it.query_key.clone(),
             photo_dirs: metadata::video_photo_dirs(it.meta_kind(), &it.query_key, &plain_roots),
@@ -1721,9 +1719,9 @@ fn build_player_ui(
     osd_spacer.set_vexpand(true);
     osd_spacer.set_can_target(false);
     osd_layer.set_child(Some(&osd_spacer));
+    poster_holder.set_visible(false);
     osd_layer.add_overlay(&seek_box);
     osd_layer.add_overlay(&wheel);
-    osd_layer.add_overlay(&poster_holder);
     osd_layer.add_overlay(&settings_revealer);
 
     let player_root = Overlay::new();
@@ -2420,8 +2418,12 @@ fn build_ui(
         let in_player = ui_k.player.stack.visible_child_name().as_deref() == Some("player");
         if in_player {
             let p = &ui_k.player;
+            let was_visible = p.osd_visible.get();
             p.wake_osd();
             let settings_open = st_k.borrow().settings_open;
+            if !was_visible && !settings_open {
+                return glib::Propagation::Stop;
+            }
 
             if settings_open {
                 match key {

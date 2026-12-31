@@ -384,6 +384,7 @@ struct XmbState {
     music_loading: bool,
     video_loading: bool,
     music_tab: MusicTab,
+    music_np_selected: bool,
     video_tab: VideoTab,
     music_drill: MusicDrill,
     tv_drill: TvDrill,
@@ -452,6 +453,10 @@ pub struct XmbContent {
     video_rescan_tx: mpsc::Sender<()>,
 }
 
+fn is_music_np_available() -> bool {
+    neotv_core::now_playing::read_latest_alive_kind().as_deref() == Some("music")
+}
+
 impl XmbContent {
     pub fn new(lang: Lang, backdrop: ArtistBackdrop, callbacks: XmbCallbacks) -> Self {
         let tabs_row = gtk4::Box::new(Orientation::Horizontal, 22);
@@ -515,6 +520,7 @@ impl XmbContent {
             music_loading: true,
             video_loading: true,
             music_tab: MusicTab::Artist,
+            music_np_selected: false,
             video_tab: VideoTab::Movies,
             music_drill: MusicDrill::None,
             tv_drill: TvDrill::None,
@@ -854,14 +860,24 @@ impl XmbContent {
                 if self.state.borrow().is_in_drill() {
                     return false;
                 }
-                let next_tab = {
+                let has_np = is_music_np_available();
+                {
                     let mut st = self.state.borrow_mut();
-                    let len = MusicTab::ALL.len() as i32;
-                    let i = (st.music_tab.index() as i32 + delta).rem_euclid(len) as usize;
-                    st.music_tab = MusicTab::ALL[i];
-                    st.music_tab
-                };
-                let _ = next_tab;
+                    let len = (MusicTab::ALL.len() + usize::from(has_np)) as i32;
+                    let cur = if st.music_np_selected && has_np {
+                        MusicTab::ALL.len() as i32
+                    } else {
+                        st.music_np_selected = false;
+                        st.music_tab.index() as i32
+                    };
+                    let next = (cur + delta).rem_euclid(len) as usize;
+                    if next == MusicTab::ALL.len() {
+                        st.music_np_selected = true;
+                    } else {
+                        st.music_np_selected = false;
+                        st.music_tab = MusicTab::ALL[next];
+                    }
+                }
                 self.rebuild(true);
                 self.play_slide(delta);
                 true
@@ -925,6 +941,17 @@ impl XmbContent {
     }
 
     pub fn activate_focused(&self) {
+        let open_np = {
+            let st = self.state.borrow();
+            st.section == XmbSection::Music
+                && !st.is_in_drill()
+                && st.music_np_selected
+                && is_music_np_available()
+        };
+        if open_np {
+            (self.callbacks.on_open_music_now_playing)();
+            return;
+        }
         let idx = self.state.borrow().focused();
         self.activate_index(idx);
     }
@@ -999,7 +1026,20 @@ impl XmbContent {
 
     pub fn refresh_now_playing_tab(&self) {
         if self.revealer.reveals_child() && self.state.borrow().section == XmbSection::Music {
-            self.rebuild_tabs_only();
+            let stale_np = {
+                let mut st = self.state.borrow_mut();
+                if st.music_np_selected && !is_music_np_available() {
+                    st.music_np_selected = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if stale_np {
+                self.rebuild(true);
+            } else {
+                self.rebuild_tabs_only();
+            }
         }
     }
 
@@ -1007,12 +1047,13 @@ impl XmbContent {
         while let Some(child) = self.tabs_row.first_child() {
             self.tabs_row.remove(&child);
         }
-        let (section, lang, m_tab, v_tab, in_drill) = {
+        let (section, lang, m_tab, m_np_sel, v_tab, in_drill) = {
             let st = self.state.borrow();
             (
                 st.section,
                 st.lang,
                 st.music_tab,
+                st.music_np_selected,
                 st.video_tab,
                 st.is_in_drill(),
             )
@@ -1023,19 +1064,32 @@ impl XmbContent {
                 if in_drill {
                     return;
                 }
+                let music_alive = is_music_np_available();
+                let np_active = m_np_sel && music_alive;
                 for tab in MusicTab::ALL {
                     let btn = Button::with_label(tab.label(lang));
                     btn.add_css_class("neotv-xmb-tab-btn");
-                    if tab == m_tab {
+                    if tab == m_tab && !np_active {
                         btn.add_css_class("is-active");
                     }
                     btn.set_has_frame(false);
                     btn.set_can_focus(false);
                     let xmb_c = self.clone();
                     btn.connect_clicked(move |_| {
-                        let prev = xmb_c.state.borrow().music_tab.index();
-                        xmb_c.state.borrow_mut().music_tab = tab;
-                        xmb_c.state.borrow_mut().music_drill = MusicDrill::None;
+                        let prev = {
+                            let st = xmb_c.state.borrow();
+                            if st.music_np_selected {
+                                MusicTab::ALL.len()
+                            } else {
+                                st.music_tab.index()
+                            }
+                        };
+                        {
+                            let mut st = xmb_c.state.borrow_mut();
+                            st.music_np_selected = false;
+                            st.music_tab = tab;
+                            st.music_drill = MusicDrill::None;
+                        }
                         xmb_c.rebuild(true);
                         if tab.index() != prev {
                             xmb_c.play_slide(if tab.index() > prev { 1 } else { -1 });
@@ -1043,9 +1097,7 @@ impl XmbContent {
                     });
                     self.tabs_row.append(&btn);
                 }
-                let music_playing = neotv_core::now_playing::read_active()
-                    .is_some_and(|np| np.kind == "music");
-                if music_playing {
+                if music_alive {
                     let np_btn = Button::with_label(pick(
                         lang,
                         "Now Playing",
@@ -1056,6 +1108,9 @@ impl XmbContent {
                     ));
                     np_btn.add_css_class("neotv-xmb-tab-btn");
                     np_btn.add_css_class("is-np");
+                    if np_active {
+                        np_btn.add_css_class("is-active");
+                    }
                     np_btn.set_has_frame(false);
                     np_btn.set_can_focus(false);
                     let cb = self.callbacks.on_open_music_now_playing.clone();
@@ -1260,6 +1315,49 @@ impl XmbContent {
                                 pos,
                             });
                         }
+                    }
+                }
+                MusicDrill::None if st.music_np_selected => {
+                    if let Some(np) = neotv_core::now_playing::read_active()
+                        .filter(|n| n.kind == "music")
+                        .or_else(|| {
+                            is_music_np_available().then(|| neotv_core::now_playing::NowPlayingState {
+                                kind: "music".to_string(),
+                                playing: false,
+                                pid: 0,
+                                key: String::new(),
+                                photo_dirs: Vec::new(),
+                                fallback_image: None,
+                            })
+                        })
+                    {
+                        let title = pick(
+                            lang,
+                            "Open Now Playing",
+                            "Відкрити «Зараз грає»",
+                            "Otwórz Teraz odtwarzane",
+                            "Läuft gerade öffnen",
+                            "Ouvrir En cours",
+                        )
+                        .to_string();
+                        let sub = if np.key.is_empty() {
+                            Some(
+                                pick(lang, "Paused", "На паузі", "Wstrzymano", "Pausiert", "En pause")
+                                    .to_string(),
+                            )
+                        } else {
+                            Some(np.key)
+                        };
+                        let cb = self.callbacks.on_open_music_now_playing.clone();
+                        specs.push(Spec::Cover {
+                            title,
+                            sub,
+                            img: np.fallback_image,
+                            size: 96,
+                        });
+                        acts.push(RowAction::Action(cb));
+                    } else {
+                        st.music_np_selected = false;
                     }
                 }
                 MusicDrill::None => match st.music_tab {

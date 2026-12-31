@@ -646,10 +646,11 @@ impl VideoBackend {
         let mut inner = self.inner.borrow_mut();
         inner.sim.advance();
         if let Some(mpv) = inner.live.as_ref() {
-            mpv.command(&["cycle", "pause"]);
-            let paused = !inner.sim.paused;
-            inner.sim.paused = mpv.get_flag("pause").unwrap_or(paused);
-            inner.sim.paused
+            let cur = mpv.get_flag("pause").unwrap_or(inner.sim.paused);
+            let target = !cur;
+            mpv.set_flag("pause", target);
+            inner.sim.paused = target;
+            target
         } else {
             inner.sim.paused = !inner.sim.paused;
             inner.sim.paused
