@@ -2350,16 +2350,34 @@ fn build_ui(
                 menu_pop_k.popup();
                 glib::Propagation::Stop
             }
-            Key::space | Key::AudioPlay | Key::AudioPause => {
+            Key::space | Key::AudioPlay | Key::AudioPause | Key::Pause => {
                 toggle_play_pause(&st_k, &w_k, &eng_k);
                 glib::Propagation::Stop
             }
-            Key::AudioNext => {
+            Key::AudioNext | Key::AudioForward => {
                 play_next(&st_k, &w_k, &eng_k, false);
                 glib::Propagation::Stop
             }
-            Key::AudioPrev => {
+            Key::Page_Down | Key::ChannelDown if on_np => {
+                play_next(&st_k, &w_k, &eng_k, false);
+                glib::Propagation::Stop
+            }
+            Key::AudioPrev | Key::AudioRewind => {
                 play_prev(&st_k, &w_k, &eng_k);
+                glib::Propagation::Stop
+            }
+            Key::Page_Up | Key::ChannelUp if on_np => {
+                play_prev(&st_k, &w_k, &eng_k);
+                glib::Propagation::Stop
+            }
+            Key::AudioStop => {
+                let playing = {
+                    let st = st_k.borrow();
+                    st.queue_pos.is_some() && !st.paused
+                };
+                if playing {
+                    toggle_play_pause(&st_k, &w_k, &eng_k);
+                }
                 glib::Propagation::Stop
             }
             Key::AudioRaiseVolume => {
@@ -2823,7 +2841,7 @@ fn build_ui(
         let poke_cmd = poke_idle.clone();
         let reveal_cmd = reveal_fn.clone();
         let fq_cmd = force_quit.clone();
-        glib::timeout_add_local(Duration::from_millis(350), move || {
+        glib::timeout_add_local(Duration::from_millis(100), move || {
             let cache_base = std::env::var("XDG_CACHE_HOME")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
@@ -2876,6 +2894,16 @@ fn build_ui(
                     "previous" => {
                         play_prev(&st_cmd, &w_cmd, &eng_cmd);
                         poke_cmd();
+                    }
+                    "stop" => {
+                        let playing = {
+                            let st = st_cmd.borrow();
+                            st.queue_pos.is_some() && !st.paused
+                        };
+                        if playing {
+                            toggle_play_pause(&st_cmd, &w_cmd, &eng_cmd);
+                            poke_cmd();
+                        }
                     }
                     _ => {}
                 }

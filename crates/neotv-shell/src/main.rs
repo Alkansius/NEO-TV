@@ -2337,6 +2337,68 @@ fn build_ui(app: &adw::Application) {
     }
 }
 
+fn write_player_cmd(file: &str, cmd: &str) {
+    let cache_base = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let h = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(h).join(".cache")
+        });
+    let dir = cache_base.join("neotv");
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join(file), format!("{cmd}\n"));
+}
+
+fn is_proc_running_by_name(name: &str) -> bool {
+    Command::new("pgrep")
+        .args(["-x", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn dispatch_global_media_cmd(cmd: &str) {
+    match neotv_core::now_playing::read_latest_alive_kind().as_deref() {
+        Some("video") => {
+            write_player_cmd("video-cmd", cmd);
+            return;
+        }
+        Some("music") => {
+            write_player_cmd("music-cmd", cmd);
+            return;
+        }
+        _ => {}
+    }
+    if is_proc_running_by_name("neotv-video") {
+        write_player_cmd("video-cmd", cmd);
+        return;
+    }
+    if is_proc_running_by_name("neotv-music") {
+        write_player_cmd("music-cmd", cmd);
+        return;
+    }
+    let method = match cmd {
+        "play-pause" => "PlayPause",
+        "next" => "Next",
+        "previous" => "Previous",
+        "stop" => "Stop",
+        _ => return,
+    };
+    let script = format!(
+        r#"for name in $(gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus -m org.freedesktop.DBus.ListNames 2>/dev/null | grep -oE 'org\.mpris\.MediaPlayer2\.[^'\''"]+'); do gdbus call --session -d "$name" -o /org/mpris/MediaPlayer2 -m org.mpris.MediaPlayer2.Player.{method} >/dev/null 2>&1 && break; done"#
+    );
+    let _ = Command::new("sh")
+        .args(["-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(cmd) = args.first().map(String::as_str) {
@@ -2351,6 +2413,22 @@ fn main() {
             }
             "--volume-mute" => {
                 let _ = telemetry::toggle_mute_and_read();
+                return;
+            }
+            "--media-play-pause" => {
+                dispatch_global_media_cmd("play-pause");
+                return;
+            }
+            "--media-next" => {
+                dispatch_global_media_cmd("next");
+                return;
+            }
+            "--media-prev" => {
+                dispatch_global_media_cmd("previous");
+                return;
+            }
+            "--media-stop" => {
+                dispatch_global_media_cmd("stop");
                 return;
             }
             "--volume-osd" if args.len() >= 2 => {

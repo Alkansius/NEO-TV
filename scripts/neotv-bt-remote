@@ -173,12 +173,26 @@ ENABLED_KEYS = (
     ]
 )
 
+SAMSUNG_POWER_CODES = {0x02, 0x98, 0xE6}
+
+REPEATABLE_KEYS = {
+    KEY_UP,
+    KEY_DOWN,
+    KEY_LEFT,
+    KEY_RIGHT,
+    KEY_VOLUMEUP,
+    KEY_VOLUMEDOWN,
+    KEY_PAGEUP,
+    KEY_PAGEDOWN,
+}
+
 SAMSUNG_REL_MISC_MAP = {
     0x60: KEY_UP,
     0x61: KEY_DOWN,
     0x65: KEY_LEFT,
     0x62: KEY_RIGHT,
     0x68: KEY_ENTER,
+    0xD6: KEY_ENTER,  # Center touchpad OK click observed on Advanced Touch REMOTE 04e8:2075
     0x58: KEY_BACK,
     0x2D: KEY_CLOSE,
     0x79: KEY_HOMEPAGE,
@@ -188,19 +202,23 @@ SAMSUNG_REL_MISC_MAP = {
     0x4F: KEY_MENU,
     0x01: KEY_MENU,
     0x1F: KEY_MENU,
+    0x6B: KEY_MENU,
+    0xAF: KEY_MENU,
     0x07: KEY_VOLUMEUP,
     0x0B: KEY_VOLUMEDOWN,
     0x0F: KEY_MUTE,
-    0x12: KEY_PAGEUP,
-    0x10: KEY_PAGEDOWN,
-    0x47: KEY_PLAY,
-    0x4A: KEY_PAUSE,
+    0x12: KEY_NEXTSONG,
+    0x10: KEY_PREVIOUSSONG,
+    0x47: KEY_PLAYPAUSE,
+    0x4A: KEY_PLAYPAUSE,
+    0xB9: KEY_PLAYPAUSE,
     0x8E: KEY_PLAYPAUSE,
     0xB5: KEY_PLAYPAUSE,
     0x46: KEY_STOPCD,
-    0x45: KEY_REWIND,
-    0x48: KEY_FASTFORWARD,
+    0x45: KEY_PREVIOUSSONG,
+    0x48: KEY_NEXTSONG,
     0x73: KEY_SEARCH,
+    0xA0: KEY_SEARCH,
     0x04: KEY_1,
     0x05: KEY_2,
     0x06: KEY_3,
@@ -213,12 +231,13 @@ SAMSUNG_REL_MISC_MAP = {
     0x11: KEY_0,
 }
 
+# Only bridge codes that XKB drops so passive BT remotes (e.g. HubiBT) never double-fire.
 EV_KEY_BRIDGE_MAP = {
     KEY_OK: KEY_ENTER,
     KEY_SELECT: KEY_ENTER,
     KEY_EXIT: KEY_CLOSE,
-    KEY_CHANNELUP: KEY_PAGEUP,
-    KEY_CHANNELDOWN: KEY_PAGEDOWN,
+    KEY_CHANNELUP: KEY_NEXTSONG,
+    KEY_CHANNELDOWN: KEY_PREVIOUSSONG,
     KEY_INFO: KEY_MENU,
 }
 
@@ -387,6 +406,7 @@ def run_input_bridge():
 
     open_fds = {}  # fd -> {"path": str, "name": str, "has_rel_misc": bool, "has_ev_key": bool}
     open_paths = {}  # path -> fd
+    last_rel_emit = {}  # (fd, raw_val) -> monotonic timestamp
     last_scan = 0.0
 
     try:
@@ -400,6 +420,8 @@ def run_input_bridge():
                     if path not in wanted:
                         fd = open_paths.pop(path)
                         info = open_fds.pop(fd, None)
+                        for key in [k for k in last_rel_emit if k[0] == fd]:
+                            last_rel_emit.pop(key, None)
                         try:
                             os.close(fd)
                         except OSError:
@@ -443,6 +465,8 @@ def run_input_bridge():
                     if exc.errno in (errno.ENODEV, errno.EIO, errno.EBADF):
                         open_paths.pop(info["path"], None)
                         open_fds.pop(fd, None)
+                        for key in [k for k in last_rel_emit if k[0] == fd]:
+                            last_rel_emit.pop(key, None)
                         try:
                             os.close(fd)
                         except OSError:
@@ -453,6 +477,8 @@ def run_input_bridge():
                 if not data:
                     open_paths.pop(info["path"], None)
                     open_fds.pop(fd, None)
+                    for key in [k for k in last_rel_emit if k[0] == fd]:
+                        last_rel_emit.pop(key, None)
                     try:
                         os.close(fd)
                     except OSError:
@@ -466,17 +492,25 @@ def run_input_bridge():
                     if ev_type == EV_REL and code == REL_MISC:
                         if value == 0:
                             continue
-                        log_msg(f"[{info['name']}] REL_MISC raw=0x{value & 0xffffffff:x} ({value})")
-                        if value == 0x02:
-                            log_msg(f"[{info['name']}] ignored Samsung Power 0x02")
+                        now_ev = time.monotonic()
+                        lookup_val = value if value in SAMSUNG_REL_MISC_MAP or value <= 0xFF else (value & 0xFF)
+                        if lookup_val in SAMSUNG_POWER_CODES:
+                            if now_ev - last_rel_emit.get((fd, value), 0.0) >= 0.20:
+                                last_rel_emit[(fd, value)] = now_ev
+                                log_msg(f"[{info['name']}] ignored Samsung Power 0x{lookup_val:x}")
                             continue
-                        if value > 0:
-                            mapped = SAMSUNG_REL_MISC_MAP.get(value)
-                            if mapped is None and value > 0xFF:
-                                mapped = SAMSUNG_REL_MISC_MAP.get(value & 0xFF)
-                            if mapped is not None:
-                                log_msg(f"[{info['name']}] REL_MISC 0x{value:x} -> key {mapped}")
-                                emit_key_tap(uinput_fd, mapped)
+                        mapped = SAMSUNG_REL_MISC_MAP.get(lookup_val) if value > 0 else None
+                        if mapped is not None:
+                            min_gap = 0.14 if mapped in REPEATABLE_KEYS else 0.28
+                            if now_ev - last_rel_emit.get((fd, value), 0.0) < min_gap:
+                                continue
+                            last_rel_emit[(fd, value)] = now_ev
+                            log_msg(f"[{info['name']}] REL_MISC raw=0x{value & 0xffffffff:x} ({value}) -> key {mapped}")
+                            emit_key_tap(uinput_fd, mapped)
+                        else:
+                            if now_ev - last_rel_emit.get((fd, value), 0.0) >= 0.20:
+                                last_rel_emit[(fd, value)] = now_ev
+                                log_msg(f"[{info['name']}] REL_MISC raw=0x{value & 0xffffffff:x} ({value}) [unmapped]")
                     elif ev_type == EV_KEY:
                         if value in (0, 1):
                             log_msg(f"[{info['name']}] EV_KEY code={code} val={value}")

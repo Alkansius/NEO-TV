@@ -2467,7 +2467,7 @@ fn build_ui(
                 }
             } else {
                 match key {
-                    Key::Return | Key::KP_Enter | Key::Select | Key::space | Key::AudioPlay | Key::AudioPause => {
+                    Key::Return | Key::KP_Enter | Key::Select | Key::space | Key::AudioPlay | Key::AudioPause | Key::Pause => {
                         p.toggle_pause(&st_k);
                         glib::Propagation::Stop
                     }
@@ -2498,15 +2498,15 @@ fn build_ui(
                         p.set_settings_open(&st_k, true);
                         glib::Propagation::Stop
                     }
-                    Key::Page_Up | Key::ChannelUp | Key::AudioPrev => {
+                    Key::Page_Up | Key::ChannelUp | Key::AudioPrev | Key::AudioRewind => {
                         p.switch_relative_video(&st_k, -1);
                         glib::Propagation::Stop
                     }
-                    Key::Page_Down | Key::ChannelDown | Key::AudioNext => {
+                    Key::Page_Down | Key::ChannelDown | Key::AudioNext | Key::AudioForward => {
                         p.switch_relative_video(&st_k, 1);
                         glib::Propagation::Stop
                     }
-                    Key::Escape | Key::BackSpace | Key::Back | Key::Home => {
+                    Key::Escape | Key::BackSpace | Key::Back | Key::Home | Key::AudioStop => {
                         p.close_player(&st_k);
                         glib::Propagation::Stop
                     }
@@ -2727,7 +2727,7 @@ fn build_ui(
         let ui_cmd = ui.clone();
         let p_cmd = player_ui.clone();
         let win_cmd = window.clone();
-        glib::timeout_add_local(Duration::from_millis(350), move || {
+        glib::timeout_add_local(Duration::from_millis(100), move || {
             let cache_base = std::env::var("XDG_CACHE_HOME")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
@@ -2779,6 +2779,11 @@ fn build_ui(
                     "previous" => {
                         if p_cmd.stack.visible_child_name().as_deref() == Some("player") {
                             p_cmd.switch_relative_video(&st_cmd, -1);
+                        }
+                    }
+                    "stop" => {
+                        if p_cmd.stack.visible_child_name().as_deref() == Some("player") {
+                            p_cmd.close_player(&st_cmd);
                         }
                     }
                     _ => {}

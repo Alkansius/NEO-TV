@@ -206,6 +206,7 @@ NEED_RELOAD="${NEOTV_PENDING_RELOAD:-0}"
 NEED_BT_RESTART=0
 NEED_SUPPORT_RESTART=0
 NEED_BT_REMOTE_RESTART=0
+NEED_LABWC_RECONF=0
 
 # 1. Install prebuilt musl binaries (local dir or GitHub ota-latest release)
 if [ "$SKIP_BINS" -eq 0 ]; then
@@ -322,13 +323,17 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$PENDING_MIGRATION" -eq 1 
         fi
         if [ -f "${SRC}/config/udev/90-neotv-bt-remote.hwdb" ]; then
             mkdir -p /etc/udev/hwdb.d
-            install -m 0644 "${SRC}/config/udev/90-neotv-bt-remote.hwdb" /etc/udev/hwdb.d/90-neotv-bt-remote.hwdb
-            NEED_BT_RESTART=1
+            if [ ! -f /etc/udev/hwdb.d/90-neotv-bt-remote.hwdb ] || ! cmp -s "${SRC}/config/udev/90-neotv-bt-remote.hwdb" /etc/udev/hwdb.d/90-neotv-bt-remote.hwdb 2>/dev/null; then
+                install -m 0644 "${SRC}/config/udev/90-neotv-bt-remote.hwdb" /etc/udev/hwdb.d/90-neotv-bt-remote.hwdb
+                NEED_BT_RESTART=1
+            fi
         fi
         if [ -f "${SRC}/config/udev/87-neotv-bt-remote.rules" ]; then
             mkdir -p /etc/udev/rules.d
-            install -m 0644 "${SRC}/config/udev/87-neotv-bt-remote.rules" /etc/udev/rules.d/87-neotv-bt-remote.rules
-            NEED_BT_RESTART=1
+            if [ ! -f /etc/udev/rules.d/87-neotv-bt-remote.rules ] || ! cmp -s "${SRC}/config/udev/87-neotv-bt-remote.rules" /etc/udev/rules.d/87-neotv-bt-remote.rules 2>/dev/null; then
+                install -m 0644 "${SRC}/config/udev/87-neotv-bt-remote.rules" /etc/udev/rules.d/87-neotv-bt-remote.rules
+                NEED_BT_RESTART=1
+            fi
         fi
         if [ -f "${SRC}/config/system/logind.conf" ]; then
             mkdir -p /etc/elogind
@@ -351,6 +356,9 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$PENDING_MIGRATION" -eq 1 
             [ -d /etc/skel/.config/labwc ] && install -m 0644 "${SRC}/config/wayland/rc.xml" /etc/skel/.config/labwc/rc.xml
             if [ -d /home/home ]; then
                 mkdir -p /home/home/.config/labwc
+                if [ ! -f /home/home/.config/labwc/rc.xml ] || ! cmp -s "${SRC}/config/wayland/rc.xml" /home/home/.config/labwc/rc.xml 2>/dev/null; then
+                    NEED_LABWC_RECONF=1
+                fi
                 install -m 0644 "${SRC}/config/wayland/rc.xml" /home/home/.config/labwc/rc.xml
                 chown home:home /home/home/.config/labwc /home/home/.config/labwc/rc.xml 2>/dev/null || true
             fi
@@ -460,6 +468,9 @@ fi
 
 save_state
 
+if [ "$NEED_LABWC_RECONF" -eq 1 ] && [ "$NO_RESTART" -eq 0 ] && command -v pkill >/dev/null 2>&1; then
+    pkill -HUP -x labwc 2>/dev/null || true
+fi
 if [ "$NEED_RELOAD" -eq 1 ] && [ "$NO_RESTART" -eq 0 ] && command -v pkill >/dev/null 2>&1; then
     pkill -TERM -x neotv-shell 2>/dev/null || true
 fi

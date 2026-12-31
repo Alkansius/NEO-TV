@@ -181,6 +181,23 @@ pub fn read_active() -> Option<NowPlayingState> {
     })
 }
 
+/// Returns the kind (`"video"` or `"music"`) of the most recent now-playing owner
+/// whose PID is still alive, even if playback is currently paused.
+pub fn read_latest_alive_kind() -> Option<String> {
+    let raw = fs::read_to_string(state_path()).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let pid = v.get("pid").and_then(Value::as_u64)? as u32;
+    if pid == 0 || !Path::new(&format!("/proc/{pid}")).exists() {
+        return None;
+    }
+    let kind = v.get("kind").and_then(Value::as_str)?.trim().to_string();
+    if kind.is_empty() {
+        None
+    } else {
+        Some(kind)
+    }
+}
+
 pub fn collect_photos(state: &NowPlayingState) -> Vec<PathBuf> {
     let mut seen_names = HashSet::new();
     let mut seen_canons = HashSet::new();
