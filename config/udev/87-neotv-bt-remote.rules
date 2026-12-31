@@ -1,2 +1,8 @@
 # Keep Bluetooth USB controllers awake (prevents sleeping BLE remotes like Hubi BT from dropping)
 ACTION=="add", SUBSYSTEM=="usb", ATTR{bDeviceClass}=="e0", ATTR{bDeviceSubClass}=="01", ATTR{bDeviceProtocol}=="01", TEST=="power/control", ATTR{power/control}="on"
+
+# Ensure virtual NeoTV Bluetooth Remote uinput keyboard is exposed to seat0/libinput
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="NeoTV Bluetooth Remote", ENV{ID_INPUT}="1", ENV{ID_INPUT_KEY}="1", ENV{ID_INPUT_KEYBOARD}="1", TAG+="seat"
+
+# Ensure Bluetooth uhid input event nodes receive the seat tag
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", SUBSYSTEMS=="hid", ENV{ID_INPUT}=="1", TAG+="seat"

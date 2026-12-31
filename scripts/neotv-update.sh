@@ -145,6 +145,8 @@ check_pending_migration() {
     [ -f /etc/neotv-installed ] || return 1
     if [ ! -x /usr/libexec/neotv-support ] \
         || [ ! -x /etc/init.d/neotv-support ] \
+        || [ ! -x /usr/libexec/neotv-bt-remote ] \
+        || [ ! -x /etc/init.d/neotv-bt-remote ] \
         || [ ! -f /etc/udev/hwdb.d/90-neotv-bt-remote.hwdb ] \
         || ! grep -q '^HandlePowerKey=ignore' /etc/elogind/logind.conf 2>/dev/null \
         || grep -q 'global-dns-domain' /etc/NetworkManager/conf.d/90-adguard-dns.conf 2>/dev/null; then
@@ -202,6 +204,8 @@ trap 'rm -rf "$WORK_DIR" "$LOCK_FILE"' EXIT INT TERM
 NEED_INITRAMFS=0
 NEED_RELOAD=0
 NEED_BT_RESTART=0
+NEED_SUPPORT_RESTART=0
+NEED_BT_REMOTE_RESTART=0
 
 # 1. Install prebuilt musl binaries (local dir or GitHub ota-latest release)
 if [ "$SKIP_BINS" -eq 0 ]; then
@@ -254,9 +258,31 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$PENDING_MIGRATION" -eq 1 
         [ -f "${SRC}/scripts/neotv-update.sh" ] && install -m 0755 "${SRC}/scripts/neotv-update.sh" /usr/bin/neotv-update
         [ -f "${SRC}/scripts/neotv-hdd-automount" ] && install -m 0755 "${SRC}/scripts/neotv-hdd-automount" /usr/libexec/neotv-hdd-automount
         [ -f "${SRC}/scripts/neotv-audio-tv-init" ] && install -m 0755 "${SRC}/scripts/neotv-audio-tv-init" /usr/libexec/neotv-audio-tv-init
-        [ -f "${SRC}/scripts/neotv-support" ] && install -m 0755 "${SRC}/scripts/neotv-support" /usr/libexec/neotv-support
+        if [ -f "${SRC}/scripts/neotv-support" ]; then
+            if [ ! -f /usr/libexec/neotv-support ] || ! cmp -s "${SRC}/scripts/neotv-support" /usr/libexec/neotv-support 2>/dev/null; then
+                NEED_SUPPORT_RESTART=1
+            fi
+            install -m 0755 "${SRC}/scripts/neotv-support" /usr/libexec/neotv-support
+        fi
+        if [ -f "${SRC}/scripts/neotv-bt-remote" ]; then
+            if [ ! -f /usr/libexec/neotv-bt-remote ] || ! cmp -s "${SRC}/scripts/neotv-bt-remote" /usr/libexec/neotv-bt-remote 2>/dev/null; then
+                NEED_BT_REMOTE_RESTART=1
+            fi
+            install -m 0755 "${SRC}/scripts/neotv-bt-remote" /usr/libexec/neotv-bt-remote
+        fi
         [ -f "${SRC}/config/openrc/neotv-hdd-automount" ] && install -m 0755 "${SRC}/config/openrc/neotv-hdd-automount" /etc/init.d/neotv-hdd-automount
-        [ -f "${SRC}/config/openrc/neotv-support" ] && install -m 0755 "${SRC}/config/openrc/neotv-support" /etc/init.d/neotv-support
+        if [ -f "${SRC}/config/openrc/neotv-support" ]; then
+            if [ ! -f /etc/init.d/neotv-support ] || ! cmp -s "${SRC}/config/openrc/neotv-support" /etc/init.d/neotv-support 2>/dev/null; then
+                NEED_SUPPORT_RESTART=1
+            fi
+            install -m 0755 "${SRC}/config/openrc/neotv-support" /etc/init.d/neotv-support
+        fi
+        if [ -f "${SRC}/config/openrc/neotv-bt-remote" ]; then
+            if [ ! -f /etc/init.d/neotv-bt-remote ] || ! cmp -s "${SRC}/config/openrc/neotv-bt-remote" /etc/init.d/neotv-bt-remote 2>/dev/null; then
+                NEED_BT_REMOTE_RESTART=1
+            fi
+            install -m 0755 "${SRC}/config/openrc/neotv-bt-remote" /etc/init.d/neotv-bt-remote
+        fi
         if [ -f "${SRC}/config/avahi/neotv-support.service" ]; then
             mkdir -p /etc/avahi/services
             install -m 0644 "${SRC}/config/avahi/neotv-support.service" /etc/avahi/services/neotv-support.service
@@ -292,7 +318,7 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$PENDING_MIGRATION" -eq 1 
             install -m 0644 "${SRC}/config/system/logind.conf" /etc/elogind/logind.conf
             pkill -HUP elogind 2>/dev/null || true
         fi
-        for kmod in hid-generic uhid hidp uinput; do
+        for kmod in hid-generic uhid hidp uinput fuse; do
             if [ -f /etc/modules ] && ! grep -qx "$kmod" /etc/modules 2>/dev/null; then
                 printf '%s\n' "$kmod" >> /etc/modules
             fi
@@ -391,16 +417,24 @@ esac
 EOF_NM
     chmod 0755 /etc/NetworkManager/dispatcher.d/90-neotv-ota
 
+    if [ "$NEED_BT_RESTART" -eq 1 ] && [ -x /etc/init.d/bluetooth ] && command -v rc-service >/dev/null 2>&1; then
+        rc-service bluetooth restart >/dev/null 2>&1 || true
+    fi
+    if [ -x /etc/init.d/neotv-bt-remote ] && command -v rc-update >/dev/null 2>&1; then
+        rc-update add neotv-bt-remote default >/dev/null 2>&1 || true
+    fi
+    if [ -x /etc/init.d/neotv-bt-remote ] && command -v rc-service >/dev/null 2>&1; then
+        if [ "$NEED_BT_REMOTE_RESTART" -eq 1 ] || [ "$PENDING_MIGRATION" -eq 1 ] || ! rc-service neotv-bt-remote status >/dev/null 2>&1; then
+            rc-service neotv-bt-remote restart >/dev/null 2>&1 || rc-service neotv-bt-remote start >/dev/null 2>&1 || true
+        fi
+    fi
     if [ -x /etc/init.d/neotv-support ] && command -v rc-update >/dev/null 2>&1; then
         rc-update add neotv-support default >/dev/null 2>&1 || true
     fi
     if [ -x /etc/init.d/neotv-support ] && command -v rc-service >/dev/null 2>&1; then
-        if [ "$PENDING_MIGRATION" -eq 1 ] || ! rc-service neotv-support status >/dev/null 2>&1; then
+        if [ "$NEED_SUPPORT_RESTART" -eq 1 ] || [ "$PENDING_MIGRATION" -eq 1 ] || ! rc-service neotv-support status >/dev/null 2>&1; then
             rc-service neotv-support restart >/dev/null 2>&1 || rc-service neotv-support start >/dev/null 2>&1 || true
         fi
-    fi
-    if [ "$NEED_BT_RESTART" -eq 1 ] && [ -x /etc/init.d/bluetooth ] && command -v rc-service >/dev/null 2>&1; then
-        rc-service bluetooth restart >/dev/null 2>&1 || true
     fi
     if [ -f /etc/avahi/services/neotv-support.service ] && [ -x /etc/init.d/avahi-daemon ] && command -v rc-service >/dev/null 2>&1; then
         rc-service avahi-daemon reload >/dev/null 2>&1 || rc-service avahi-daemon start >/dev/null 2>&1 || true

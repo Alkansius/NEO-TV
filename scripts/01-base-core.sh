@@ -381,6 +381,7 @@ hid-generic
 uhid
 hidp
 uinput
+fuse
 bluetooth
 btusb
 rfcomm

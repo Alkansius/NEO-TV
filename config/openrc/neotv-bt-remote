@@ -1,0 +1,19 @@
+#!/sbin/openrc-run
+# OpenRC service for NeoTV Bluetooth Remote bridge & persistent BlueZ DisplayYesNo agent
+
+name="neotv-bt-remote"
+description="NeoTV Bluetooth Remote Bridge & BlueZ Pairing Agent"
+supervisor=supervise-daemon
+command=/usr/libexec/neotv-bt-remote
+output_log="/var/log/neotv-support/bt-remote-service.log"
+error_log="/var/log/neotv-support/bt-remote-service.log"
+
+depend() {
+	need dbus udev localmount
+	after bluetooth elogind
+}
+
+start_pre() {
+	checkpath -d -m 0755 /var/log/neotv-support
+	command -v modprobe >/dev/null 2>&1 && modprobe -q uinput 2>/dev/null || true
+}

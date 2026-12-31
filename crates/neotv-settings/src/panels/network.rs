@@ -1,12 +1,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
@@ -735,67 +737,207 @@ fn list_bt_card_profiles(mac: &str) -> Option<(String, Vec<(String, String)>, us
     Some((target_card, profiles, active_idx))
 }
 
-fn pair_and_connect_bt_device(mac: &str, already_paired: bool) -> Result<(), String> {
-    // Interactive piped bluetoothctl keeps `agent NoInputNoOutput` + `default-agent`
-    // registered throughout BLE HOGP bonding (required by DNA Hubi BT & Samsung Smart Remotes).
-    if let Ok(mut child) = Command::new("bluetoothctl")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+const BT_PAIR_LOG_PATH: &str = "/tmp/neotv-bt-pair.log";
+
+fn append_bt_pair_log(line: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let truncate = std::fs::metadata(BT_PAIR_LOG_PATH)
+        .map(|m| m.len() > 65_536)
+        .unwrap_or(false);
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut f) = opts.open(BT_PAIR_LOG_PATH) {
+        let _ = writeln!(f, "[{ts}] {line}");
+    }
+}
+
+fn run_bt_cmd_logged(args: &[&str]) -> Result<String, String> {
+    append_bt_pair_log(&format!("$ bluetoothctl {}", args.join(" ")));
+    let out = Command::new("bluetoothctl")
+        .args(args)
+        .output()
+        .map_err(|e| {
+            let msg = format!("bluetoothctl spawn failed: {e}");
+            append_bt_pair_log(&msg);
+            msg
+        })?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !stdout.is_empty() {
+        append_bt_pair_log(&format!("stdout: {stdout}"));
+    }
+    if !stderr.is_empty() {
+        append_bt_pair_log(&format!("stderr: {stderr}"));
+    }
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        let combined = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("bluetoothctl exited with {}", out.status)
+        };
+        Err(combined)
+    }
+}
+
+fn find_bluez_device_path(conn: &gio::DBusConnection, mac: &str) -> String {
+    let suffix = format!("/dev_{}", mac.to_ascii_uppercase().replace(':', "_"));
+    if let Ok(res) = conn.call_sync(
+        Some("org.bluez"),
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+        "GetManagedObjects",
+        None,
+        None,
+        gio::DBusCallFlags::NONE,
+        5_000,
+        gio::Cancellable::NONE,
+    ) && res.n_children() >= 1
     {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = writeln!(stdin, "power on");
-            let _ = writeln!(stdin, "pairable on");
-            let _ = writeln!(stdin, "scan off");
-            let _ = writeln!(stdin, "agent NoInputNoOutput");
-            let _ = writeln!(stdin, "default-agent");
-            let _ = writeln!(stdin, "trust {mac}");
-            let _ = stdin.flush();
-            thread::sleep(Duration::from_millis(350));
-
-            if !already_paired {
-                let _ = writeln!(stdin, "pair {mac}");
-                let _ = stdin.flush();
-                let deadline = Instant::now() + Duration::from_secs(12);
-                while Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(600));
-                    let _ = writeln!(stdin, "yes");
-                    let _ = stdin.flush();
-                    let info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
-                    if info.contains("Paired: yes") || info.contains("Bonded: yes") {
-                        break;
-                    }
-                }
+        let dict = res.child_value(0);
+        for i in 0..dict.n_children() {
+            let entry = dict.child_value(i);
+            if entry.n_children() >= 1
+                && let Some(path) = entry.child_value(0).str()
+                && path.ends_with(&suffix)
+            {
+                return path.to_string();
             }
-
-            let _ = writeln!(stdin, "trust {mac}");
-            let _ = writeln!(stdin, "connect {mac}");
-            let _ = stdin.flush();
-            let conn_deadline = Instant::now() + Duration::from_secs(8);
-            while Instant::now() < conn_deadline {
-                thread::sleep(Duration::from_millis(500));
-                let info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
-                if info.contains("Connected: yes") {
-                    break;
-                }
-            }
-            let _ = writeln!(stdin, "quit");
-            let _ = stdin.flush();
-        }
-        let _ = child.wait();
-    }
-
-    let mut info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
-    if !info.contains("Connected: yes") {
-        let conn_res = run_cmd_status("bluetoothctl", &["--timeout", "12", "connect", mac]);
-        info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
-        if !info.contains("Connected: yes") {
-            return Err(conn_res.err().unwrap_or_else(|| "Connection failed".to_string()));
         }
     }
+    format!("/org/bluez/hci0{suffix}")
+}
 
+fn dbus_set_bt_trusted(conn: &gio::DBusConnection, dev_path: &str, trusted: bool) {
+    let params = ("org.bluez.Device1", "Trusted", trusted.to_variant()).to_variant();
+    if let Err(err) = conn.call_sync(
+        Some("org.bluez"),
+        dev_path,
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        Some(&params),
+        None,
+        gio::DBusCallFlags::NONE,
+        5_000,
+        gio::Cancellable::NONE,
+    ) {
+        append_bt_pair_log(&format!("Properties.Set Trusted={trusted} failed on {dev_path}: {err}"));
+    }
+}
+
+fn dbus_call_device1(
+    conn: &gio::DBusConnection,
+    dev_path: &str,
+    method: &str,
+    timeout_ms: i32,
+) -> Result<(), String> {
+    append_bt_pair_log(&format!("D-Bus org.bluez.Device1.{method} on {dev_path}"));
+    conn.call_sync(
+        Some("org.bluez"),
+        dev_path,
+        "org.bluez.Device1",
+        method,
+        None,
+        None,
+        gio::DBusCallFlags::NONE,
+        timeout_ms,
+        gio::Cancellable::NONE,
+    )
+    .map(|_| ())
+    .map_err(|e| {
+        let msg = e.message().to_string();
+        append_bt_pair_log(&format!("D-Bus {method} error: {msg}"));
+        msg
+    })
+}
+
+fn pair_and_connect_bt_device(mac: &str, already_paired: bool) -> Result<(), String> {
+    append_bt_pair_log(&format!(
+        "=== pair_and_connect_bt_device mac={mac} already_paired={already_paired} ==="
+    ));
+    let _ = run_bt_cmd_logged(&["power", "on"]);
+    let _ = run_bt_cmd_logged(&["pairable", "on"]);
+
+    let init_info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
+    append_bt_pair_log(&format!(
+        "initial state: paired={} bonded={} trusted={} connected={}",
+        init_info.contains("Paired: yes"),
+        init_info.contains("Bonded: yes"),
+        init_info.contains("Trusted: yes"),
+        init_info.contains("Connected: yes")
+    ));
+
+    let conn = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE)
+        .map_err(|e| format!("System D-Bus unavailable: {}", e.message()))?;
+    let dev_path = find_bluez_device_path(&conn, mac);
+    append_bt_pair_log(&format!("resolved BlueZ path: {dev_path}"));
+
+    if !already_paired {
+        if init_info.contains("Connected: yes") {
+            let _ = dbus_call_device1(&conn, &dev_path, "Disconnect", 5_000);
+            thread::sleep(Duration::from_millis(400));
+        }
+
+        dbus_set_bt_trusted(&conn, &dev_path, true);
+
+        // Call Device1.Pair directly over D-Bus so BlueZ routes authentication through the
+        // persistent neotv-bt-remote DisplayYesNo agent without bluetoothctl conflicts.
+        if let Err(pair_err) = dbus_call_device1(&conn, &dev_path, "Pair", 20_000)
+            && !pair_err.contains("AlreadyExists")
+        {
+            let mid_info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
+            if !(mid_info.contains("Paired: yes") || mid_info.contains("Bonded: yes")) {
+                let err_low = pair_err.to_ascii_lowercase();
+                if err_low.contains("authentication")
+                    || err_low.contains("noagent")
+                    || err_low.contains("rejected")
+                    || err_low.contains("canceled")
+                    || err_low.contains("cancelled")
+                {
+                    let _ = run_bt_cmd_logged(&[
+                        "--agent",
+                        "NoInputNoOutput",
+                        "--timeout",
+                        "15",
+                        "pair",
+                        mac,
+                    ]);
+                }
+                let post_info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
+                if !(post_info.contains("Paired: yes") || post_info.contains("Bonded: yes")) {
+                    return Err(format!("Pair failed: {pair_err}"));
+                }
+            }
+        }
+    }
+
+    dbus_set_bt_trusted(&conn, &dev_path, true);
+
+    if let Err(conn_err) = dbus_call_device1(&conn, &dev_path, "Connect", 15_000) {
+        append_bt_pair_log(&format!("D-Bus Connect fallback via bluetoothctl: {conn_err}"));
+        let _ = run_bt_cmd_logged(&["--timeout", "12", "connect", mac]);
+    }
+
+    let info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
+    let connected_ok = info.contains("Connected: yes");
     let paired_ok = info.contains("Paired: yes") || info.contains("Bonded: yes");
+    append_bt_pair_log(&format!(
+        "final state: connected={connected_ok} paired={paired_ok}"
+    ));
+    if !connected_ok {
+        return Err("Connection failed — check remote pairing mode or click Forget and retry".to_string());
+    }
     if !paired_ok {
         return Err(
             "Connected but not paired (HID blocked) — click Forget, re-enable pairing mode on remote, and Pair again".to_string(),
@@ -862,7 +1004,7 @@ pub fn build_bluetooth_panel() -> GtkBox {
     let title = make_group_title("Bluetooth");
     title.set_hexpand(true);
 
-    let scan_btn = Button::with_label(tr("Scan (6s)"));
+    let scan_btn = Button::with_label(tr("Scan (10s)"));
     scan_btn.add_css_class("eon-btn");
     scan_btn.set_valign(Align::End);
 
@@ -966,24 +1108,22 @@ pub fn build_bluetooth_panel() -> GtkBox {
                 });
                 actions.append(&btn);
 
-                if dev.paired || dev.connected {
-                    let forget_btn = Button::with_label(tr("Forget"));
-                    forget_btn.add_css_class("eon-btn-danger");
-                    let mac_f = dev.mac.clone();
-                    let name_f = dev.name.clone();
-                    let rr_f = Rc::clone(&refresh_ref);
-                    let st_f = status_lbl.clone();
-                    forget_btn.connect_clicked(move |b| {
-                        let mac_w = mac_f.clone();
-                        let name_w = name_f.clone();
-                        let busy = format!("{}…", name_w);
-                        run_bt_action(b, &st_f, busy, &rr_f, move || {
-                            run_cmd_status("bluetoothctl", &["remove", &mac_w])?;
-                            Ok(format!("{name_w}: {}", tr("Forget")))
-                        });
+                let forget_btn = Button::with_label(tr("Forget"));
+                forget_btn.add_css_class("eon-btn-danger");
+                let mac_f = dev.mac.clone();
+                let name_f = dev.name.clone();
+                let rr_f = Rc::clone(&refresh_ref);
+                let st_f = status_lbl.clone();
+                forget_btn.connect_clicked(move |b| {
+                    let mac_w = mac_f.clone();
+                    let name_w = name_f.clone();
+                    let busy = format!("{}…", name_w);
+                    run_bt_action(b, &st_f, busy, &rr_f, move || {
+                        run_cmd_status("bluetoothctl", &["remove", &mac_w])?;
+                        Ok(format!("{name_w}: {}", tr("Forget")))
                     });
-                    actions.append(&forget_btn);
-                }
+                });
+                actions.append(&forget_btn);
 
                 let state_str = if dev.connected {
                     tr("Connected")
@@ -1098,7 +1238,7 @@ pub fn build_bluetooth_panel() -> GtkBox {
             thread::spawn(move || {
                 let _ = run_cmd("bluetoothctl", &["power", "on"]);
                 let _ = run_cmd("bluetoothctl", &["pairable", "on"]);
-                let _ = run_cmd("bluetoothctl", &["--timeout", "6", "scan", "on"]);
+                let _ = run_cmd("bluetoothctl", &["--timeout", "10", "scan", "on"]);
                 let _ = tx.send(());
             });
             let btn_c = b.clone();
@@ -1107,7 +1247,7 @@ pub fn build_bluetooth_panel() -> GtkBox {
             glib::timeout_add_local(Duration::from_millis(150), move || {
                 if rx.try_recv().is_ok() {
                     btn_c.set_sensitive(true);
-                    btn_c.set_label(tr("Scan (6s)"));
+                    btn_c.set_label(tr("Scan (10s)"));
                     st_end.set_text("");
                     if let Some(f) = rr_c.borrow().as_ref() {
                         f();

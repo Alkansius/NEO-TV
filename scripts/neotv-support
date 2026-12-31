@@ -15,12 +15,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import os
 import queue
+import re
+import select
 import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 PORT = int(os.environ.get("NEOTV_SUPPORT_PORT", "9095"))
 LOG_DIR = os.environ.get("NEOTV_SUPPORT_LOG_DIR", "/var/log/neotv-support")
@@ -32,6 +35,8 @@ CURRENT_KMSG = os.path.join(LOG_DIR, "current-kmsg.log")
 PREVIOUS_KMSG = os.path.join(LOG_DIR, "previous-kmsg.log")
 CURRENT_SESSION = os.path.join(LOG_DIR, "current-session.log")
 PREVIOUS_SESSION = os.path.join(LOG_DIR, "previous-session.log")
+BT_REMOTE_LOG = os.path.join(LOG_DIR, "bt-remote.log")
+BT_PAIR_LOG = "/tmp/neotv-bt-pair.log"
 
 TAIL_FILES_STATIC = [
     "/run/openrc-boot.log",
@@ -39,7 +44,9 @@ TAIL_FILES_STATIC = [
     "/tmp/neotv-shell.log",
     "/tmp/neotv-music.log",
     "/tmp/neotv-video.log",
+    "/tmp/neotv-bt-pair.log",
     "/var/log/neotv-update.log",
+    "/var/log/neotv-support/bt-remote.log",
     "/home/home/.cache/neotv-session.log",
 ]
 
@@ -350,9 +357,160 @@ def get_bt_and_input():
     if info_blocks:
         parts.append(section("BLUETOOTH DEVICE INFO", "\n\n".join(info_blocks)))
     parts.append(section("RFKILL", run_cmd(["rfkill", "list"], 4)))
+    parts.append(section("NEOTV-BT-REMOTE SERVICE", run_cmd(["rc-service", "neotv-bt-remote", "status"], 4)))
+    parts.append(section("BT REMOTE DAEMON LOG", read_tail(BT_REMOTE_LOG, 32768) or "(empty)"))
+    parts.append(section("BT PAIRING LOG (/tmp/neotv-bt-pair.log)", read_tail(BT_PAIR_LOG, 32768) or "(empty)"))
+    if os.path.isfile("/var/log/messages"):
+        msg_tail = read_tail("/var/log/messages", 262144)
+        bt_lines = [
+            ln for ln in msg_tail.splitlines()
+            if re.search(r"bluetooth|bluez|hid|uhid|input", ln, re.IGNORECASE)
+        ][-80:]
+        parts.append(section("SYSLOG BT/HID/INPUT (/var/log/messages)", "\n".join(bt_lines) or "(no matching lines)"))
     parts.append(section("USB DEVICES (lsusb)", run_cmd(["lsusb"], 5)))
     parts.append(section("INPUT DEVICES (/proc/bus/input/devices)", read_tail("/proc/bus/input/devices", 131072)))
     return "".join(parts).lstrip()
+
+
+def _read_sysfs(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _hex_dump(raw, width=16):
+    lines = []
+    for off in range(0, len(raw), width):
+        chunk = raw[off : off + width]
+        lines.append(f"{off:04x}: {' '.join(f'{b:02x}' for b in chunk)}")
+    return "\n".join(lines)
+
+
+def get_hid_debug():
+    nodes = sorted(
+        glob.glob("/dev/input/event*")
+        + glob.glob("/dev/hidraw*")
+        + [p for p in ("/dev/uhid", "/dev/uinput") if os.path.exists(p)]
+    )
+    parts = [
+        section("DEVICE NODES", run_cmd(["ls", "-la"] + nodes, 4) if nodes else "(none)"),
+    ]
+
+    udev_blocks = []
+    for ev_sys in sorted(glob.glob("/sys/class/input/event*")):
+        ev_name = os.path.basename(ev_sys)
+        dev_path = f"/dev/input/{ev_name}"
+        dev_dir = os.path.join(ev_sys, "device")
+        bustype = _read_sysfs(os.path.join(dev_dir, "id/bustype")).lower()
+        name = _read_sysfs(os.path.join(dev_dir, "name"))
+        if bustype == "0005" or name == "NeoTV Bluetooth Remote":
+            udev_blocks.append(f"--- {dev_path} ({name}, bus={bustype}) ---\n" + run_cmd(["udevadm", "info", "-q", "all", "-n", dev_path], 4))
+    parts.append(section("UDEVADM INFO (BT & NeoTV virtual remotes)", "\n\n".join(udev_blocks) or "(none found)"))
+
+    desc_blocks = []
+    for hid_dir in sorted(glob.glob("/sys/bus/hid/devices/0005:*")):
+        uevent = _read_sysfs(os.path.join(hid_dir, "uevent"))
+        rdesc_path = os.path.join(hid_dir, "report_descriptor")
+        try:
+            with open(rdesc_path, "rb") as rf:
+                raw = rf.read(4096)
+            rdesc_hex = f"({len(raw)} bytes)\n{_hex_dump(raw)}"
+        except OSError as exc:
+            rdesc_hex = f"[unreadable: {exc}]"
+        desc_blocks.append(f"--- {hid_dir} ---\n{uevent}\n{rdesc_hex}")
+    parts.append(section("HID REPORT DESCRIPTORS (0005:*)", "\n\n".join(desc_blocks) or "(none found)"))
+
+    parts.append(section("NEOTV-BT-REMOTE SERVICE", run_cmd(["rc-service", "neotv-bt-remote", "status"], 4)))
+    parts.append(section("BT REMOTE DAEMON LOG", read_tail(BT_REMOTE_LOG, 32768) or "(empty)"))
+    parts.append(section("BT PAIRING LOG (/tmp/neotv-bt-pair.log)", read_tail(BT_PAIR_LOG, 32768) or "(empty)"))
+    return "".join(parts).lstrip()
+
+
+def probe_input(seconds=5):
+    seconds = max(1, min(10, int(seconds)))
+    ev_fmt = "<qqHHi"
+    ev_size = struct.calcsize(ev_fmt)
+    open_fds = {}
+    targets = []
+
+    for ev_sys in sorted(glob.glob("/sys/class/input/event*")):
+        ev_name = os.path.basename(ev_sys)
+        dev_path = f"/dev/input/{ev_name}"
+        dev_dir = os.path.join(ev_sys, "device")
+        bustype = _read_sysfs(os.path.join(dev_dir, "id/bustype")).lower()
+        name = _read_sysfs(os.path.join(dev_dir, "name")) or ev_name
+        if bustype == "0005" and name != "NeoTV Bluetooth Remote" and os.path.exists(dev_path):
+            targets.append(("evdev", dev_path, name))
+
+    for hr_sys in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        hr_name = os.path.basename(hr_sys)
+        dev_path = f"/dev/{hr_name}"
+        real = os.path.realpath(os.path.join(hr_sys, "device"))
+        if "0005:" in real and os.path.exists(dev_path):
+            targets.append(("hidraw", dev_path, os.path.basename(real)))
+
+    out = [f"Probing {len(targets)} Bluetooth input/hidraw node(s) for {seconds}s (read-only, no EVIOCGRAB):"]
+    for kind, path, name in targets:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            open_fds[fd] = (kind, path, name)
+            out.append(f"  OPEN  [{kind}] {path} ({name})")
+        except OSError as exc:
+            out.append(f"  ERROR [{kind}] {path} ({name}): {exc}")
+
+    events = []
+    deadline = time.monotonic() + seconds
+    try:
+        while open_fds and len(events) < 300:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                readable, _, _ = select.select(list(open_fds.keys()), [], [], min(rem, 0.5))
+            except (OSError, ValueError):
+                break
+            for fd in readable:
+                kind, path, name = open_fds.get(fd, ("?", "?", "?"))
+                try:
+                    data = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    events.append(f"[{kind} {path}] read error: {exc}")
+                    open_fds.pop(fd, None)
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    continue
+                if not data:
+                    continue
+                if kind == "evdev":
+                    limit = len(data) - (len(data) % ev_size)
+                    for off in range(0, limit, ev_size):
+                        sec, usec, etype, code, val = struct.unpack_from(ev_fmt, data, off)
+                        events.append(f"[{path} {name}] {sec}.{usec:06d} type={etype} code={code} (0x{code:x}) val={val} (0x{val & 0xffffffff:x})")
+                        if len(events) >= 300:
+                            break
+                else:
+                    hex_str = " ".join(f"{b:02x}" for b in data[:64])
+                    events.append(f"[hidraw {path} {name}] ({len(data)}B) {hex_str}")
+    finally:
+        for fd in list(open_fds.keys()):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    out.append("")
+    if events:
+        out.append(f"Captured {len(events)} event(s):")
+        out.extend(events)
+    else:
+        out.append("Captured 0 events (press remote buttons during probe window).")
+    return "\n".join(out) + "\n"
 
 
 def get_snapshot():
@@ -362,7 +520,7 @@ def get_snapshot():
         section("KERNEL CMDLINE", read_tail("/proc/cmdline", 8192)),
         section("OTA STATE (/var/lib/neotv-update/state)", read_tail("/var/lib/neotv-update/state", 8192) or "(missing)"),
         section("ELOGIND CONFIG (/etc/elogind/logind.conf)", read_tail("/etc/elogind/logind.conf", 8192) or "(missing)"),
-        section("NETWORK (ip -br addr)", run_cmd(["ip", "-br", "addr"], 4)),
+        section("NETWORK (ip -o addr)", run_cmd(["ip", "-o", "addr"], 4)),
         section("MEMORY (free -m)", run_cmd(["free", "-m"], 4)),
         section("DISK (df -h)", run_cmd(["df", "-h"], 4)),
         section("PROCESSES (ps)", run_cmd(["ps", "-eo", "pid,ppid,user,stat,comm,args"], 5)),
@@ -425,6 +583,7 @@ HTML_PAGE = """<!doctype html>
   <button class="tab" data-tab="kmsg">Kernel dmesg</button>
   <button class="tab" data-tab="session">Session &amp; Shell</button>
   <button class="tab" data-tab="bt">Bluetooth &amp; Input</button>
+  <button class="tab" data-tab="hid">HID &amp; Remote Debug</button>
   <button class="tab" data-tab="snapshot">System Snapshot</button>
   <div class="spacer">
     <label><input type="checkbox" id="autoscroll" checked> Auto-scroll</label>
@@ -471,6 +630,7 @@ async function reloadTab() {
     kmsg: '/api/kmsg',
     session: '/api/session',
     bt: '/api/bt',
+    hid: '/api/hid',
     snapshot: '/api/snapshot',
   };
   setOutput('Loading…');
@@ -533,7 +693,8 @@ class SupportHandler(BaseHTTPRequestHandler):
             self._deny(403, "Forbidden: LAN access only.")
             return
 
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         if path == "/health":
             self._send_text("ok\n")
             return
@@ -552,6 +713,17 @@ class SupportHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/bt":
             self._send_text(get_bt_and_input())
+            return
+        if path == "/api/hid":
+            self._send_text(get_hid_debug())
+            return
+        if path == "/api/input-probe":
+            qs = parse_qs(parsed.query)
+            try:
+                sec = int(qs.get("sec", ["5"])[0])
+            except (ValueError, IndexError):
+                sec = 5
+            self._send_text(probe_input(sec))
             return
         if path == "/api/snapshot":
             self._send_text(get_snapshot())
