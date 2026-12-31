@@ -16,7 +16,7 @@ use gtk4::gdk::Key;
 use gtk4::{gio, glib};
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CenterBox, ContentFit, Entry, EventControllerKey, Grid, Image,
+    Align, Box as GtkBox, Button, CenterBox, ContentFit, EventControllerKey, Grid, Image,
     Label, Orientation, Overflow, Overlay, Picture, PolicyType, PropagationPhase, ScrolledWindow,
     Stack, StackTransitionType, WindowHandle, pango,
 };
@@ -129,7 +129,6 @@ struct PanelSpec {
     id: &'static str,
     title: &'static str,
     icon: &'static str,
-    keywords: &'static str,
 }
 
 const PANELS: &[PanelSpec] = &[
@@ -137,73 +136,61 @@ const PANELS: &[PanelSpec] = &[
         id: "personalization",
         title: "Personalization",
         icon: "preferences-desktop-wallpaper",
-        keywords: "personalization desktop wallpaper background appearance accent color icon theme fluent cursor font dark персоналізація робочий стіл шпалери тема іконки колір курсор шрифт",
     },
     PanelSpec {
         id: "language",
         title: "Language & Region",
         icon: "preferences-desktop-locale",
-        keywords: "language region locale keyboard layout ukrainian english polish мова регіон розкладка",
     },
     PanelSpec {
         id: "displays",
         title: "Displays",
         icon: "preferences-desktop-display",
-        keywords: "display monitor screen resolution scale hidpi dpi refresh rate orientation дисплей монітор екран масштаб",
     },
     PanelSpec {
         id: "sound",
         title: "Sound",
         icon: "preferences-desktop-sound",
-        keywords: "sound audio volume speaker headphones microphone pipewire mute звук гучність мікрофон",
     },
     PanelSpec {
         id: "keyboard",
         title: "Keyboard",
         icon: "preferences-desktop-keyboard",
-        keywords: "keyboard typing repeat delay rate shortcuts layout клавіатура гарячі клавіші",
     },
     PanelSpec {
         id: "mouse",
         title: "Mouse & Touchpad",
         icon: "preferences-desktop-mouse",
-        keywords: "mouse touchpad pointer speed natural scroll tap to click trackpad миша тачпад курсор",
     },
     PanelSpec {
         id: "power",
         title: "Power",
         icon: "preferences-system-power",
-        keywords: "power battery brightness backlight profile balanced performance saver sleep живлення батарея яскравість сон",
     },
     PanelSpec {
         id: "network",
         title: "Network & Wi-Fi",
         icon: "preferences-system-network",
-        keywords: "wifi wi-fi wireless network ethernet ip password internet nmcli мережа вайфай інтернет",
     },
     PanelSpec {
         id: "bluetooth",
         title: "Bluetooth",
         icon: "preferences-system-bluetooth",
-        keywords: "bluetooth wireless headphones mouse speaker pair devices блютуз навушники",
     },
     PanelSpec {
         id: "myphone",
         title: "My Phone",
         icon: "phone",
-        keywords: "phone sailfish eon connect remote media volume телефон пульт керування",
     },
     PanelSpec {
         id: "datetime",
         title: "Date & Time",
         icon: "preferences-system-time",
-        keywords: "date time clock timezone ntp 24-hour format дата час годинник пояс",
     },
     PanelSpec {
         id: "system",
         title: "System",
         icon: "computer",
-        keywords: "about system os version kernel cpu memory ram gpu disk storage media система про пристрій процесор пам'ять диск",
     },
 ];
 
@@ -318,9 +305,9 @@ fn build_ui(
     window.add_css_class("eon-settings-window");
     neotv_core::remote::install_remote_first_cursor(&window);
 
-    // Header bar
+    // Compact header bar (no search entry)
     let back_icon = Image::from_icon_name("go-previous-symbolic");
-    back_icon.set_pixel_size(18);
+    back_icon.set_pixel_size(16);
     let back_btn = Button::builder()
         .child(&back_icon)
         .tooltip_text(tr("All Settings"))
@@ -334,17 +321,10 @@ fn build_ui(
     let header_title = Label::new(Some(tr("Settings")));
     header_title.add_css_class("eon-settings-header-title");
 
-    let search_entry = Entry::builder()
-        .placeholder_text(tr("Search settings…"))
-        .primary_icon_name("system-search-symbolic")
-        .build();
-    search_entry.add_css_class("eon-settings-search");
-
     let header = CenterBox::new();
     header.add_css_class("eon-settings-header");
     header.set_start_widget(Some(&back_btn));
     header.set_center_widget(Some(&header_title));
-    header.set_end_widget(Some(&search_entry));
 
     let header_handle = WindowHandle::new();
     header_handle.set_child(Some(&header));
@@ -389,7 +369,6 @@ fn build_ui(
         let nav_open = detail_nav.clone();
         let back_btn = back_btn.clone();
         let header_title = header_title.clone();
-        let search_entry = search_entry.clone();
         Rc::new(move |spec: PanelSpec| {
             nav_open.clear_highlight();
             while let Some(child) = detail_slot.first_child() {
@@ -404,7 +383,6 @@ fn build_ui(
 
             header_title.set_text(tr(spec.title));
             back_btn.set_visible(true);
-            search_entry.set_visible(false);
             detail_scroll.vadjustment().set_value(0.0);
             stack.set_visible_child_name("detail");
 
@@ -521,7 +499,6 @@ fn build_ui(
         let stack = stack.clone();
         let back_btn = back_btn.clone();
         let header_title = header_title.clone();
-        let search_entry = search_entry.clone();
         let tiles_c = Rc::clone(&tiles_vec);
         let vis_c = Rc::clone(&visible_indices);
         let foc_c = Rc::clone(&focused_pos);
@@ -533,7 +510,6 @@ fn build_ui(
             gtk4::prelude::GtkWindowExt::set_focus(&win_home, None::<&gtk4::Widget>);
             header_title.set_text(tr("Settings"));
             back_btn.set_visible(false);
-            search_entry.set_visible(true);
             stack.set_visible_child_name("home");
             apply_tile_focus(&tiles_c.borrow(), &vis_c.borrow(), foc_c.get());
             scroll_tile_into_view(&home_scroll_h, &tiles_c.borrow(), &vis_c.borrow(), foc_c.get());
@@ -549,7 +525,6 @@ fn build_ui(
     {
         let stack_k = stack.clone();
         let go_home_k = Rc::clone(&go_home);
-        let search_k = search_entry.clone();
         let open_k = Rc::clone(&open_panel);
         let vis_k = Rc::clone(&visible_indices);
         let foc_k = Rc::clone(&focused_pos);
@@ -564,23 +539,6 @@ fn build_ui(
             let key = neotv_core::remote::normalize_remote_key(key);
             let in_detail = stack_k.visible_child_name().as_deref() == Some("detail");
 
-            if search_k.has_focus() {
-                match key {
-                    Key::Escape | Key::Back => {
-                        if !search_k.text().is_empty() {
-                            search_k.set_text("");
-                        }
-                        gtk4::prelude::GtkWindowExt::set_focus(&win_k, None::<&gtk4::Widget>);
-                        return glib::Propagation::Stop;
-                    }
-                    Key::Down | Key::KP_Down => {
-                        gtk4::prelude::GtkWindowExt::set_focus(&win_k, None::<&gtk4::Widget>);
-                        return glib::Propagation::Stop;
-                    }
-                    _ => return glib::Propagation::Proceed,
-                }
-            }
-
             if in_detail {
                 return nav_k.handle_detail_key(
                     &win_k,
@@ -594,17 +552,13 @@ fn build_ui(
 
             // Home unified tile grid navigation
             let len = vis_k.borrow().len();
-            if len == 0 && !matches!(key, Key::Escape | Key::Back | Key::BackSpace | Key::slash | Key::Search) {
+            if len == 0 && !matches!(key, Key::Escape | Key::Back | Key::BackSpace) {
                 return glib::Propagation::Proceed;
             }
             let cur = foc_k.get().min(len.saturating_sub(1));
             let cols = GRID_COLUMNS as usize;
 
             match key {
-                Key::slash | Key::Search => {
-                    search_k.grab_focus();
-                    glib::Propagation::Stop
-                }
                 Key::Left | Key::KP_Left => {
                     let next = (cur + len - 1) % len;
                     foc_k.set(next);
@@ -651,11 +605,7 @@ fn build_ui(
                     glib::Propagation::Stop
                 }
                 Key::Escape | Key::Back | Key::BackSpace => {
-                    if !search_k.text().is_empty() {
-                        search_k.set_text("");
-                    } else {
-                        win_k.close();
-                    }
+                    win_k.close();
                     glib::Propagation::Stop
                 }
                 _ => glib::Propagation::Proceed,
@@ -663,42 +613,6 @@ fn build_ui(
         });
     }
     window.add_controller(keys);
-
-    // Live search filter re-packing tiles cleanly with zero gaps
-    {
-        let grid_s = grid.clone();
-        let tiles_s = Rc::clone(&tiles_vec);
-        let vis_s = Rc::clone(&visible_indices);
-        let foc_s = Rc::clone(&focused_pos);
-        search_entry.connect_changed(move |entry| {
-            let q = entry.text().trim().to_lowercase();
-            let next_vis: Vec<usize> = PANELS
-                .iter()
-                .enumerate()
-                .filter(|(_, spec)| {
-                    q.is_empty()
-                        || tr(spec.title).to_lowercase().contains(&q)
-                        || spec.title.to_lowercase().contains(&q)
-                        || spec.keywords.contains(&q)
-                })
-                .map(|(i, _)| i)
-                .collect();
-            *vis_s.borrow_mut() = next_vis.clone();
-            foc_s.set(0);
-            rebuild_grid(&grid_s, &tiles_s.borrow(), &next_vis, 0);
-        });
-    }
-
-    // Enter in search opens the first matching panel
-    {
-        let vis_e = Rc::clone(&visible_indices);
-        let open_e = Rc::clone(&open_panel);
-        search_entry.connect_activate(move |_| {
-            if let Some(&panel_idx) = vis_e.borrow().first() {
-                open_e(PANELS[panel_idx]);
-            }
-        });
-    }
 
     let bg_settings = background_settings();
     let frost_bg = Picture::new();
