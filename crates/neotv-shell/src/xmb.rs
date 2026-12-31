@@ -1,8 +1,9 @@
-//! Inline PlayStation 3 XrossMediaBar (XMB) content shelf for `neotv-shell`.
+//! Inline PlayStation 3 XrossMediaBar (XMB) vertical content shelf for `neotv-shell`.
 //!
-//! Renders Music (`Artist`, `Albums`, `Songs`, `Genres`, `Year` [+ `Now Playing`]),
+//! Renders vertical PS3-style sub-categories directly under the active top-bar icon
+//! (no horizontal tab strip): Music (`Now Playing`, `Artist`, `Albums`, `Songs`, `Genres`, `Year`),
 //! Video (`Movies`, `Music video`, `TV Show` with Series -> Season -> Episode folder grouping,
-//! `Videos`), and clean inline action lists for `Home`, `Photos`, `Files`, `Settings`, and `Power`.
+//! `Videos`), and vertical action lists for `Photos`, `Files`, `Settings`, and `Power`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -17,9 +18,8 @@ use gtk4::gdk::Texture;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Adjustment, Align, Button, ContentFit, GestureClick, Image, Label, ListBox, ListBoxRow,
-    Orientation, Overflow, Picture, PolicyType, Revealer, RevealerTransitionType, ScrolledWindow,
-    SelectionMode, pango,
+    Adjustment, Align, ContentFit, GestureClick, Image, Label, ListBox, ListBoxRow,
+    Orientation, Overflow, Picture, PolicyType, ScrolledWindow, SelectionMode, pango,
 };
 use neotv_core::artist_backdrop::ArtistBackdrop;
 use neotv_core::i18n::{Lang, pick};
@@ -77,29 +77,67 @@ impl MusicTab {
             Self::Year => pick(lang, "Year", "Рік", "Rok", "Jahr", "Année"),
         }
     }
+
+    fn icon_name(self) -> &'static str {
+        match self {
+            Self::Artist => "avatar-default-symbolic",
+            Self::Albums => "media-optical-symbolic",
+            Self::Songs => "audio-x-generic-symbolic",
+            Self::Genres => "folder-music-symbolic",
+            Self::Year => "x-office-calendar-symbolic",
+        }
+    }
+}
+
+fn video_tab_icon(tab: VideoTab) -> &'static str {
+    match tab {
+        VideoTab::Movies => "video-x-generic-symbolic",
+        VideoTab::MusicVideo => "multimedia-audio-player-symbolic",
+        VideoTab::TvShow => "video-display-symbolic",
+        VideoTab::Videos => "folder-videos-symbolic",
+    }
 }
 
 #[derive(Clone)]
 enum MusicDrill {
-    None,
-    Tracks { title: String, tracks: Vec<usize> },
+    Categories,
+    Category(MusicTab),
+    Tracks {
+        from_tab: MusicTab,
+        title: String,
+        tracks: Vec<usize>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TvDrill {
-    None,
-    Seasons(usize),
-    Episodes { series_idx: usize, season_idx: usize },
+enum VideoDrill {
+    Categories,
+    Category(VideoTab),
+    TvSeasons(usize),
+    TvEpisodes { series_idx: usize, season_idx: usize },
 }
 
 #[derive(Clone)]
 enum RowAction {
+    MusicCategory(MusicTab),
+    VideoCategory(VideoTab),
     MusicGroup(GroupEntry),
     MusicPlay { queue: Vec<PathBuf>, pos: usize },
     VideoPlay { queue: Vec<PathBuf>, pos: usize },
     TvSeries(usize),
     TvSeason { series_idx: usize, season_idx: usize },
     Action(Rc<dyn Fn()>),
+}
+
+enum RowLeading {
+    IconBadge(&'static str),
+    Thumb {
+        img: Option<PathBuf>,
+        w: i32,
+        h: i32,
+        fallback_icon: &'static str,
+        round: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -374,6 +412,7 @@ pub struct XmbCallbacks {
     pub on_open_media_dir: Rc<dyn Fn(Option<&'static str>)>,
     pub on_open_disks: Rc<dyn Fn()>,
     pub on_power_confirm: Rc<dyn Fn()>,
+    pub on_drill_changed: Rc<dyn Fn(bool)>,
 }
 
 struct XmbState {
@@ -383,54 +422,58 @@ struct XmbState {
     video_lib: VideoLibrary,
     music_loading: bool,
     video_loading: bool,
-    music_tab: MusicTab,
-    music_np_selected: bool,
-    video_tab: VideoTab,
     music_drill: MusicDrill,
-    tv_drill: TvDrill,
+    video_drill: VideoDrill,
+    music_cat_focus: usize,
     music_tab_focus: [usize; 5],
-    video_tab_focus: [usize; 4],
     music_drill_focus: usize,
+    video_cat_focus: usize,
+    video_tab_focus: [usize; 4],
+    tv_season_focus: usize,
+    tv_episode_focus: usize,
     action_focus: usize,
     rows: Vec<RowAction>,
-    list_focused: bool,
 }
 
 impl XmbState {
     fn focused_mut(&mut self) -> &mut usize {
         match self.section {
-            XmbSection::Music => {
-                if matches!(self.music_drill, MusicDrill::Tracks { .. }) {
-                    &mut self.music_drill_focus
-                } else {
-                    &mut self.music_tab_focus[self.music_tab.index()]
-                }
-            }
-            XmbSection::Video => &mut self.video_tab_focus[self.video_tab.index()],
+            XmbSection::Music => match self.music_drill {
+                MusicDrill::Categories => &mut self.music_cat_focus,
+                MusicDrill::Category(tab) => &mut self.music_tab_focus[tab.index()],
+                MusicDrill::Tracks { .. } => &mut self.music_drill_focus,
+            },
+            XmbSection::Video => match self.video_drill {
+                VideoDrill::Categories => &mut self.video_cat_focus,
+                VideoDrill::Category(tab) => &mut self.video_tab_focus[tab.index()],
+                VideoDrill::TvSeasons(_) => &mut self.tv_season_focus,
+                VideoDrill::TvEpisodes { .. } => &mut self.tv_episode_focus,
+            },
             _ => &mut self.action_focus,
         }
     }
 
     fn focused(&self) -> usize {
         match self.section {
-            XmbSection::Music => {
-                if matches!(self.music_drill, MusicDrill::Tracks { .. }) {
-                    self.music_drill_focus
-                } else {
-                    self.music_tab_focus[self.music_tab.index()]
-                }
-            }
-            XmbSection::Video => self.video_tab_focus[self.video_tab.index()],
+            XmbSection::Music => match self.music_drill {
+                MusicDrill::Categories => self.music_cat_focus,
+                MusicDrill::Category(tab) => self.music_tab_focus[tab.index()],
+                MusicDrill::Tracks { .. } => self.music_drill_focus,
+            },
+            XmbSection::Video => match self.video_drill {
+                VideoDrill::Categories => self.video_cat_focus,
+                VideoDrill::Category(tab) => self.video_tab_focus[tab.index()],
+                VideoDrill::TvSeasons(_) => self.tv_season_focus,
+                VideoDrill::TvEpisodes { .. } => self.tv_episode_focus,
+            },
             _ => self.action_focus,
         }
     }
 
     fn is_in_drill(&self) -> bool {
         match self.section {
-            XmbSection::Music => matches!(self.music_drill, MusicDrill::Tracks { .. }),
-            XmbSection::Video => {
-                self.video_tab == VideoTab::TvShow && self.tv_drill != TvDrill::None
-            }
+            XmbSection::Music => !matches!(self.music_drill, MusicDrill::Categories),
+            XmbSection::Video => !matches!(self.video_drill, VideoDrill::Categories),
             _ => false,
         }
     }
@@ -438,8 +481,7 @@ impl XmbState {
 
 #[derive(Clone)]
 pub struct XmbContent {
-    revealer: Revealer,
-    tabs_row: gtk4::Box,
+    content_box: gtk4::Box,
     crumb_lbl: Label,
     scroll: ScrolledWindow,
     list: ListBox,
@@ -449,6 +491,8 @@ pub struct XmbContent {
     state: Rc<RefCell<XmbState>>,
     callbacks: Rc<XmbCallbacks>,
     gallery: XmbGalleryLoader,
+    last_np_sig: Rc<RefCell<(bool, String)>>,
+    last_in_drill: Rc<Cell<bool>>,
     music_rescan_tx: mpsc::Sender<()>,
     video_rescan_tx: mpsc::Sender<()>,
 }
@@ -459,10 +503,6 @@ fn is_music_np_available() -> bool {
 
 impl XmbContent {
     pub fn new(lang: Lang, backdrop: ArtistBackdrop, callbacks: XmbCallbacks) -> Self {
-        let tabs_row = gtk4::Box::new(Orientation::Horizontal, 22);
-        tabs_row.add_css_class("neotv-xmb-tabs");
-        tabs_row.set_halign(Align::Start);
-
         let crumb_lbl = Label::new(None);
         crumb_lbl.add_css_class("neotv-xmb-crumb");
         crumb_lbl.set_halign(Align::Start);
@@ -494,23 +534,15 @@ impl XmbContent {
         content_box.add_css_class("neotv-xmb-shelf");
         content_box.set_hexpand(true);
         content_box.set_vexpand(true);
-        content_box.append(&tabs_row);
+        content_box.set_halign(Align::Fill);
+        content_box.set_valign(Align::Fill);
+        content_box.set_margin_start(130);
+        content_box.set_margin_end(380);
+        content_box.set_margin_top(260);
+        content_box.set_margin_bottom(32);
         content_box.append(&crumb_lbl);
         content_box.append(&scroll);
         content_box.append(&empty_lbl);
-
-        let revealer = Revealer::builder()
-            .transition_type(RevealerTransitionType::Crossfade)
-            .transition_duration(300)
-            .reveal_child(false)
-            .halign(Align::Fill)
-            .valign(Align::Fill)
-            .margin_start(76)
-            .margin_end(380)
-            .margin_top(260)
-            .margin_bottom(32)
-            .child(&content_box)
-            .build();
 
         let state = Rc::new(RefCell::new(XmbState {
             lang,
@@ -519,17 +551,17 @@ impl XmbContent {
             video_lib: VideoLibrary::default(),
             music_loading: true,
             video_loading: true,
-            music_tab: MusicTab::Artist,
-            music_np_selected: false,
-            video_tab: VideoTab::Movies,
-            music_drill: MusicDrill::None,
-            tv_drill: TvDrill::None,
+            music_drill: MusicDrill::Categories,
+            video_drill: VideoDrill::Categories,
+            music_cat_focus: 0,
             music_tab_focus: [0; 5],
-            video_tab_focus: [0; 4],
             music_drill_focus: 0,
+            video_cat_focus: 0,
+            video_tab_focus: [0; 4],
+            tv_season_focus: 0,
+            tv_episode_focus: 0,
             action_focus: 0,
             rows: Vec::new(),
-            list_focused: true,
         }));
 
         let gallery = XmbGalleryLoader::new(backdrop);
@@ -602,8 +634,7 @@ impl XmbContent {
         }
 
         let xmb = Self {
-            revealer,
-            tabs_row,
+            content_box,
             crumb_lbl,
             scroll,
             list,
@@ -613,6 +644,8 @@ impl XmbContent {
             state,
             callbacks,
             gallery,
+            last_np_sig: Rc::new(RefCell::new((false, String::new()))),
+            last_in_drill: Rc::new(Cell::new(false)),
             music_rescan_tx,
             video_rescan_tx,
         };
@@ -653,10 +686,13 @@ impl XmbContent {
                         st.music_lib = new_lib;
                         st.music_loading = false;
                     }
-                    if xmb_m.revealer.reveals_child()
-                        && xmb_m.state.borrow().section == XmbSection::Music
-                    {
-                        xmb_m.rebuild(false);
+                    let (in_music, in_drill) = {
+                        let st = xmb_m.state.borrow();
+                        (st.section == XmbSection::Music, st.is_in_drill())
+                    };
+                    if in_music {
+                        xmb_m.rebuild(in_drill);
+                        xmb_m.notify_drill_changed();
                     }
                     if trigger_meta && !meta_jobs.is_empty() {
                         let tx_r = xmb_m.music_rescan_tx.clone();
@@ -735,10 +771,13 @@ impl XmbContent {
                         st.video_lib = new_lib;
                         st.video_loading = false;
                     }
-                    if xmb_v.revealer.reveals_child()
-                        && xmb_v.state.borrow().section == XmbSection::Video
-                    {
-                        xmb_v.rebuild(false);
+                    let (in_video, in_drill) = {
+                        let st = xmb_v.state.borrow();
+                        (st.section == XmbSection::Video, st.is_in_drill())
+                    };
+                    if in_video {
+                        xmb_v.rebuild(in_drill);
+                        xmb_v.notify_drill_changed();
                     }
                     if trigger_meta && !meta_jobs.is_empty() {
                         let tx_r = xmb_v.video_rescan_tx.clone();
@@ -767,45 +806,54 @@ impl XmbContent {
         xmb
     }
 
-    pub fn widget(&self) -> &Revealer {
-        &self.revealer
+    pub fn widget(&self) -> &gtk4::Box {
+        &self.content_box
     }
 
     pub fn set_top_margin(&self, top_px: i32) {
         let clamped = top_px.max(94);
-        if self.revealer.margin_top() != clamped {
-            self.revealer.set_margin_top(clamped);
+        if self.content_box.margin_top() != clamped {
+            self.content_box.set_margin_top(clamped);
         }
     }
 
-    pub fn set_revealed(&self, revealed: bool) {
-        self.revealer.set_reveal_child(revealed);
-        if !revealed {
-            self.gallery.set_enabled(false);
+    fn notify_drill_changed(&self) {
+        let cur = self.state.borrow().is_in_drill();
+        if self.last_in_drill.replace(cur) != cur {
+            (self.callbacks.on_drill_changed)(cur);
         }
     }
 
-    pub fn set_list_focused(&self, list_focused: bool) {
-        self.state.borrow_mut().list_focused = list_focused;
-        if list_focused {
-            self.list.remove_css_class("is-bar-focus");
-        } else {
-            self.list.add_css_class("is-bar-focus");
-        }
-    }
-
-    pub fn show_section(&self, section: XmbSection) {
+    pub fn show_section(&self, section: XmbSection, slide_dir: i32) {
         {
             let mut st = self.state.borrow_mut();
             let changed = st.section != section;
             st.section = section;
+            st.music_drill = MusicDrill::Categories;
+            st.video_drill = VideoDrill::Categories;
             if changed && !matches!(section, XmbSection::Music | XmbSection::Video) {
                 st.action_focus = 0;
             }
         }
-        let is_media = matches!(section, XmbSection::Music | XmbSection::Video);
-        self.gallery.set_enabled(is_media);
-        self.rebuild(is_media);
+        self.gallery.set_enabled(false);
+        self.rebuild(false);
+        self.play_slide(slide_dir);
+        self.notify_drill_changed();
+    }
+
+    pub fn reset_to_root(&self) {
+        if !self.state.borrow().is_in_drill() {
+            return;
+        }
+        {
+            let mut st = self.state.borrow_mut();
+            st.music_drill = MusicDrill::Categories;
+            st.video_drill = VideoDrill::Categories;
+        }
+        self.gallery.set_enabled(false);
+        self.rebuild(false);
+        self.play_slide(-1);
+        self.notify_drill_changed();
     }
 
     pub fn cancel_preview(&self) {
@@ -824,15 +872,6 @@ impl XmbContent {
         self.state.borrow().is_in_drill()
     }
 
-    pub fn is_at_top_root_row(&self) -> bool {
-        let st = self.state.borrow();
-        !st.is_in_drill() && st.focused() == 0
-    }
-
-    pub fn has_list_items(&self) -> bool {
-        !self.state.borrow().rows.is_empty()
-    }
-
     pub fn move_row(&self, delta: i32, center_scroll: bool) {
         let next = {
             let mut st = self.state.borrow_mut();
@@ -846,112 +885,69 @@ impl XmbContent {
             n
         };
         self.highlight_row(next, center_scroll);
-        self.update_backdrop_preview();
+        if self.state.borrow().is_in_drill() {
+            self.update_backdrop_preview();
+        }
     }
 
     pub fn jump_rows(&self, delta: i32) {
         self.move_row(delta, true);
     }
 
-    pub fn step_tab(&self, delta: i32) -> bool {
-        let section = self.state.borrow().section;
-        match section {
-            XmbSection::Music => {
-                if self.state.borrow().is_in_drill() {
-                    return false;
-                }
-                let has_np = is_music_np_available();
-                {
-                    let mut st = self.state.borrow_mut();
-                    let len = (MusicTab::ALL.len() + usize::from(has_np)) as i32;
-                    let cur = if st.music_np_selected && has_np {
-                        MusicTab::ALL.len() as i32
-                    } else {
-                        st.music_np_selected = false;
-                        st.music_tab.index() as i32
-                    };
-                    let next = (cur + delta).rem_euclid(len) as usize;
-                    if next == MusicTab::ALL.len() {
-                        st.music_np_selected = true;
-                    } else {
-                        st.music_np_selected = false;
-                        st.music_tab = MusicTab::ALL[next];
-                    }
-                }
-                self.rebuild(true);
-                self.play_slide(delta);
-                true
-            }
-            XmbSection::Video => {
-                if self.state.borrow().is_in_drill() {
-                    return false;
-                }
-                {
-                    let mut st = self.state.borrow_mut();
-                    let len = VideoTab::ALL.len() as i32;
-                    let i = (st.video_tab.index() as i32 + delta).rem_euclid(len) as usize;
-                    st.video_tab = VideoTab::ALL[i];
-                }
-                self.rebuild(true);
-                self.play_slide(delta);
-                true
-            }
-            _ => false,
-        }
-    }
-
     pub fn pop_drill(&self) -> bool {
-        let changed = {
+        let (changed, still_drilled) = {
             let mut st = self.state.borrow_mut();
             match st.section {
-                XmbSection::Music if matches!(st.music_drill, MusicDrill::Tracks { .. }) => {
-                    st.music_drill = MusicDrill::None;
-                    true
-                }
-                XmbSection::Video if st.video_tab == VideoTab::TvShow => match st.tv_drill {
-                    TvDrill::None => false,
-                    TvDrill::Seasons(_) => {
-                        st.tv_drill = TvDrill::None;
-                        st.video_tab_focus[VideoTab::TvShow.index()] = 0;
-                        true
+                XmbSection::Music => match st.music_drill.clone() {
+                    MusicDrill::Categories => (false, false),
+                    MusicDrill::Category(_) => {
+                        st.music_drill = MusicDrill::Categories;
+                        (true, false)
                     }
-                    TvDrill::Episodes { series_idx, .. } => {
+                    MusicDrill::Tracks { from_tab, .. } => {
+                        st.music_drill = MusicDrill::Category(from_tab);
+                        (true, true)
+                    }
+                },
+                XmbSection::Video => match st.video_drill {
+                    VideoDrill::Categories => (false, false),
+                    VideoDrill::Category(_) => {
+                        st.video_drill = VideoDrill::Categories;
+                        (true, false)
+                    }
+                    VideoDrill::TvSeasons(_) => {
+                        st.video_drill = VideoDrill::Category(VideoTab::TvShow);
+                        (true, true)
+                    }
+                    VideoDrill::TvEpisodes { series_idx, .. } => {
                         let single = st
                             .video_lib
                             .tv_series
                             .get(series_idx)
                             .is_some_and(|s| s.is_single_level());
-                        st.tv_drill = if single {
-                            TvDrill::None
+                        st.video_drill = if single {
+                            VideoDrill::Category(VideoTab::TvShow)
                         } else {
-                            TvDrill::Seasons(series_idx)
+                            VideoDrill::TvSeasons(series_idx)
                         };
-                        st.video_tab_focus[VideoTab::TvShow.index()] = 0;
-                        true
+                        (true, true)
                     }
                 },
-                _ => false,
+                _ => (false, false),
             }
         };
         if changed {
-            self.rebuild(true);
+            if !still_drilled {
+                self.gallery.set_enabled(false);
+            }
+            self.rebuild(still_drilled);
             self.play_slide(-1);
+            self.notify_drill_changed();
         }
         changed
     }
 
     pub fn activate_focused(&self) {
-        let open_np = {
-            let st = self.state.borrow();
-            st.section == XmbSection::Music
-                && !st.is_in_drill()
-                && st.music_np_selected
-                && is_music_np_available()
-        };
-        if open_np {
-            (self.callbacks.on_open_music_now_playing)();
-            return;
-        }
         let idx = self.state.borrow().focused();
         self.activate_index(idx);
     }
@@ -962,10 +958,30 @@ impl XmbContent {
             return;
         };
         match act {
+            RowAction::MusicCategory(tab) => {
+                self.state.borrow_mut().music_drill = MusicDrill::Category(tab);
+                self.gallery.set_enabled(true);
+                self.rebuild(true);
+                self.play_slide(1);
+                self.notify_drill_changed();
+            }
+            RowAction::VideoCategory(tab) => {
+                self.state.borrow_mut().video_drill = VideoDrill::Category(tab);
+                self.gallery.set_enabled(true);
+                self.rebuild(true);
+                self.play_slide(1);
+                self.notify_drill_changed();
+            }
             RowAction::MusicGroup(group) => {
                 {
                     let mut st = self.state.borrow_mut();
+                    let from_tab = match st.music_drill {
+                        MusicDrill::Category(t) => t,
+                        MusicDrill::Tracks { from_tab, .. } => from_tab,
+                        MusicDrill::Categories => MusicTab::Artist,
+                    };
                     st.music_drill = MusicDrill::Tracks {
+                        from_tab,
                         title: group.title,
                         tracks: group.tracks,
                     };
@@ -992,15 +1008,16 @@ impl XmbContent {
                     .is_some_and(|s| s.is_single_level());
                 {
                     let mut st = self.state.borrow_mut();
-                    st.tv_drill = if single {
-                        TvDrill::Episodes {
+                    if single {
+                        st.video_drill = VideoDrill::TvEpisodes {
                             series_idx,
                             season_idx: 0,
-                        }
+                        };
+                        st.tv_episode_focus = 0;
                     } else {
-                        TvDrill::Seasons(series_idx)
-                    };
-                    st.video_tab_focus[VideoTab::TvShow.index()] = 0;
+                        st.video_drill = VideoDrill::TvSeasons(series_idx);
+                        st.tv_season_focus = 0;
+                    }
                 }
                 self.rebuild(true);
                 self.play_slide(1);
@@ -1011,11 +1028,11 @@ impl XmbContent {
             } => {
                 {
                     let mut st = self.state.borrow_mut();
-                    st.tv_drill = TvDrill::Episodes {
+                    st.video_drill = VideoDrill::TvEpisodes {
                         series_idx,
                         season_idx,
                     };
-                    st.video_tab_focus[VideoTab::TvShow.index()] = 0;
+                    st.tv_episode_focus = 0;
                 }
                 self.rebuild(true);
                 self.play_slide(1);
@@ -1024,129 +1041,25 @@ impl XmbContent {
         }
     }
 
-    pub fn refresh_now_playing_tab(&self) {
-        if self.revealer.reveals_child() && self.state.borrow().section == XmbSection::Music {
-            let stale_np = {
-                let mut st = self.state.borrow_mut();
-                if st.music_np_selected && !is_music_np_available() {
-                    st.music_np_selected = false;
-                    true
-                } else {
-                    false
-                }
-            };
-            if stale_np {
-                self.rebuild(true);
-            } else {
-                self.rebuild_tabs_only();
-            }
-        }
-    }
-
-    fn rebuild_tabs_only(&self) {
-        while let Some(child) = self.tabs_row.first_child() {
-            self.tabs_row.remove(&child);
-        }
-        let (section, lang, m_tab, m_np_sel, v_tab, in_drill) = {
+    pub fn refresh_now_playing(&self) {
+        let at_music_cats = {
             let st = self.state.borrow();
-            (
-                st.section,
-                st.lang,
-                st.music_tab,
-                st.music_np_selected,
-                st.video_tab,
-                st.is_in_drill(),
-            )
+            st.section == XmbSection::Music && matches!(st.music_drill, MusicDrill::Categories)
         };
-        match section {
-            XmbSection::Music => {
-                self.tabs_row.set_visible(!in_drill);
-                if in_drill {
-                    return;
-                }
-                let music_alive = is_music_np_available();
-                let np_active = m_np_sel && music_alive;
-                for tab in MusicTab::ALL {
-                    let btn = Button::with_label(tab.label(lang));
-                    btn.add_css_class("neotv-xmb-tab-btn");
-                    if tab == m_tab && !np_active {
-                        btn.add_css_class("is-active");
-                    }
-                    btn.set_has_frame(false);
-                    btn.set_can_focus(false);
-                    let xmb_c = self.clone();
-                    btn.connect_clicked(move |_| {
-                        let prev = {
-                            let st = xmb_c.state.borrow();
-                            if st.music_np_selected {
-                                MusicTab::ALL.len()
-                            } else {
-                                st.music_tab.index()
-                            }
-                        };
-                        {
-                            let mut st = xmb_c.state.borrow_mut();
-                            st.music_np_selected = false;
-                            st.music_tab = tab;
-                            st.music_drill = MusicDrill::None;
-                        }
-                        xmb_c.rebuild(true);
-                        if tab.index() != prev {
-                            xmb_c.play_slide(if tab.index() > prev { 1 } else { -1 });
-                        }
-                    });
-                    self.tabs_row.append(&btn);
-                }
-                if music_alive {
-                    let np_btn = Button::with_label(pick(
-                        lang,
-                        "Now Playing",
-                        "Зараз грає",
-                        "Teraz odtwarzane",
-                        "Läuft gerade",
-                        "En cours",
-                    ));
-                    np_btn.add_css_class("neotv-xmb-tab-btn");
-                    np_btn.add_css_class("is-np");
-                    if np_active {
-                        np_btn.add_css_class("is-active");
-                    }
-                    np_btn.set_has_frame(false);
-                    np_btn.set_can_focus(false);
-                    let cb = self.callbacks.on_open_music_now_playing.clone();
-                    np_btn.connect_clicked(move |_| cb());
-                    self.tabs_row.append(&np_btn);
-                }
-            }
-            XmbSection::Video => {
-                self.tabs_row.set_visible(!in_drill);
-                if in_drill {
-                    return;
-                }
-                for tab in VideoTab::ALL {
-                    let btn = Button::with_label(tab.label(lang));
-                    btn.add_css_class("neotv-xmb-tab-btn");
-                    if tab == v_tab {
-                        btn.add_css_class("is-active");
-                    }
-                    btn.set_has_frame(false);
-                    btn.set_can_focus(false);
-                    let xmb_c = self.clone();
-                    btn.connect_clicked(move |_| {
-                        let prev = xmb_c.state.borrow().video_tab.index();
-                        xmb_c.state.borrow_mut().video_tab = tab;
-                        xmb_c.state.borrow_mut().tv_drill = TvDrill::None;
-                        xmb_c.rebuild(true);
-                        if tab.index() != prev {
-                            xmb_c.play_slide(if tab.index() > prev { 1 } else { -1 });
-                        }
-                    });
-                    self.tabs_row.append(&btn);
-                }
-            }
-            _ => {
-                self.tabs_row.set_visible(false);
-            }
+        if !at_music_cats {
+            return;
+        }
+        let sig = if is_music_np_available() {
+            let key = neotv_core::now_playing::read_active()
+                .filter(|n| n.kind == "music")
+                .map(|n| n.key)
+                .unwrap_or_default();
+            (true, key)
+        } else {
+            (false, String::new())
+        };
+        if *self.last_np_sig.borrow() != sig {
+            self.rebuild(false);
         }
     }
 
@@ -1174,7 +1087,6 @@ impl XmbContent {
     }
 
     fn rebuild(&self, update_backdrop: bool) {
-        self.rebuild_tabs_only();
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
@@ -1192,7 +1104,7 @@ impl XmbContent {
         }
         self.highlight_row(focused, false);
 
-        if update_backdrop && matches!(section, XmbSection::Music | XmbSection::Video) {
+        if update_backdrop && self.state.borrow().is_in_drill() {
             self.update_backdrop_preview();
         }
     }
@@ -1202,40 +1114,69 @@ impl XmbContent {
         vis_idx: usize,
         title_text: &str,
         subtitle_text: Option<&str>,
-        thumb: Option<(Option<PathBuf>, i32, i32, &'static str, bool)>,
+        leading: Option<RowLeading>,
+        extra_css: Option<&'static str>,
     ) {
         let hbox = gtk4::Box::new(Orientation::Horizontal, 16);
         hbox.add_css_class("neotv-xmb-row-inner");
 
-        if let Some((img_path, w, h, fallback_icon, round)) = thumb {
-            let box_clip = gtk4::Box::new(Orientation::Vertical, 0);
-            box_clip.set_size_request(w, h);
-            box_clip.set_halign(Align::Center);
-            box_clip.set_valign(Align::Center);
-            box_clip.set_hexpand(false);
-            box_clip.set_vexpand(false);
-            box_clip.set_overflow(Overflow::Hidden);
-            box_clip.add_css_class(if round {
-                "neotv-xmb-avatar"
-            } else {
-                "neotv-xmb-thumb"
-            });
+        match leading {
+            Some(RowLeading::IconBadge(icon_name)) => {
+                let badge = gtk4::Box::new(Orientation::Vertical, 0);
+                badge.set_size_request(42, 42);
+                badge.set_halign(Align::Center);
+                badge.set_valign(Align::Center);
+                badge.set_hexpand(false);
+                badge.set_vexpand(false);
+                badge.add_css_class("neotv-xmb-cat-badge");
 
-            if let Some(ref p) = img_path
-                && let Some(pic) = make_cover_picture(p, w, h)
-            {
-                box_clip.append(&pic);
-            } else {
-                let icon = Image::from_icon_name(fallback_icon);
-                icon.set_pixel_size((w.min(h) / 2).max(24));
+                let icon = Image::from_icon_name(icon_name);
+                icon.set_pixel_size(22);
                 icon.set_halign(Align::Center);
                 icon.set_valign(Align::Center);
                 icon.set_hexpand(true);
                 icon.set_vexpand(true);
-                icon.add_css_class("neotv-xmb-placeholder-icon");
-                box_clip.append(&icon);
+                icon.add_css_class("neotv-xmb-cat-icon");
+                badge.append(&icon);
+                hbox.append(&badge);
             }
-            hbox.append(&box_clip);
+            Some(RowLeading::Thumb {
+                img,
+                w,
+                h,
+                fallback_icon,
+                round,
+            }) => {
+                let box_clip = gtk4::Box::new(Orientation::Vertical, 0);
+                box_clip.set_size_request(w, h);
+                box_clip.set_halign(Align::Center);
+                box_clip.set_valign(Align::Center);
+                box_clip.set_hexpand(false);
+                box_clip.set_vexpand(false);
+                box_clip.set_overflow(Overflow::Hidden);
+                box_clip.add_css_class(if round {
+                    "neotv-xmb-avatar"
+                } else {
+                    "neotv-xmb-thumb"
+                });
+
+                if let Some(ref p) = img
+                    && let Some(pic) = make_cover_picture(p, w, h)
+                {
+                    box_clip.append(&pic);
+                } else {
+                    let icon = Image::from_icon_name(fallback_icon);
+                    icon.set_pixel_size((w.min(h) / 2).max(24));
+                    icon.set_halign(Align::Center);
+                    icon.set_valign(Align::Center);
+                    icon.set_hexpand(true);
+                    icon.set_vexpand(true);
+                    icon.add_css_class("neotv-xmb-placeholder-icon");
+                    box_clip.append(&icon);
+                }
+                hbox.append(&box_clip);
+            }
+            None => {}
         }
 
         let col = gtk4::Box::new(Orientation::Vertical, 2);
@@ -1263,13 +1204,15 @@ impl XmbContent {
         let row = ListBoxRow::new();
         row.set_child(Some(&hbox));
         row.add_css_class("neotv-xmb-row");
+        if let Some(cls) = extra_css {
+            row.add_css_class(cls);
+        }
         row.set_can_focus(false);
 
         let click = GestureClick::new();
         let xmb_c = self.clone();
         click.connect_released(move |_, _, _, _| {
             *xmb_c.state.borrow_mut().focused_mut() = vis_idx;
-            xmb_c.set_list_focused(true);
             xmb_c.highlight_row(vis_idx, false);
             xmb_c.activate_index(vis_idx);
         });
@@ -1279,14 +1222,11 @@ impl XmbContent {
     }
 
     fn build_music_rows(&self) {
-        enum Spec {
-            Text { title: String, sub: Option<String> },
-            Cover {
-                title: String,
-                sub: Option<String>,
-                img: Option<PathBuf>,
-                size: i32,
-            },
+        struct MSpec {
+            title: String,
+            sub: Option<String>,
+            leading: Option<RowLeading>,
+            extra_css: Option<&'static str>,
         }
         let (specs, actions, crumb, empty_msg) = {
             let mut st = self.state.borrow_mut();
@@ -1296,48 +1236,36 @@ impl XmbContent {
             let mut crumb = None;
 
             match st.music_drill.clone() {
-                MusicDrill::Tracks { title, tracks } => {
-                    crumb = Some(format!("‹  {title}"));
-                    let q_paths: Vec<PathBuf> = tracks
-                        .iter()
-                        .filter_map(|&ti| st.music_lib.tracks.get(ti).map(|t| t.path.clone()))
-                        .collect();
-                    for (pos, &ti) in tracks.iter().enumerate() {
-                        if let Some(t) = st.music_lib.tracks.get(ti) {
-                            specs.push(Spec::Cover {
-                                title: t.title.clone(),
-                                sub: Some(format!("{}  ·  {}", t.artist, t.album)),
-                                img: t.cover_path.clone(),
-                                size: 54,
-                            });
-                            acts.push(RowAction::MusicPlay {
-                                queue: q_paths.clone(),
-                                pos,
-                            });
-                        }
-                    }
-                }
-                MusicDrill::None if st.music_np_selected => {
-                    if let Some(np) = neotv_core::now_playing::read_active()
-                        .filter(|n| n.kind == "music")
-                        .or_else(|| {
-                            is_music_np_available().then(|| neotv_core::now_playing::NowPlayingState {
-                                kind: "music".to_string(),
-                                playing: false,
-                                pid: 0,
-                                key: String::new(),
-                                photo_dirs: Vec::new(),
-                                fallback_image: None,
+                MusicDrill::Categories => {
+                    let np_state = if is_music_np_available() {
+                        neotv_core::now_playing::read_active()
+                            .filter(|n| n.kind == "music")
+                            .or_else(|| {
+                                Some(neotv_core::now_playing::NowPlayingState {
+                                    kind: "music".to_string(),
+                                    playing: false,
+                                    pid: 0,
+                                    key: String::new(),
+                                    photo_dirs: Vec::new(),
+                                    fallback_image: None,
+                                })
                             })
-                        })
-                    {
+                    } else {
+                        None
+                    };
+                    *self.last_np_sig.borrow_mut() = np_state
+                        .as_ref()
+                        .map(|n| (true, n.key.clone()))
+                        .unwrap_or((false, String::new()));
+
+                    if let Some(np) = np_state {
                         let title = pick(
                             lang,
-                            "Open Now Playing",
-                            "Відкрити «Зараз грає»",
-                            "Otwórz Teraz odtwarzane",
-                            "Läuft gerade öffnen",
-                            "Ouvrir En cours",
+                            "Now Playing",
+                            "Зараз грає",
+                            "Teraz odtwarzane",
+                            "Läuft gerade",
+                            "En cours",
                         )
                         .to_string();
                         let sub = if np.key.is_empty() {
@@ -1348,46 +1276,67 @@ impl XmbContent {
                         } else {
                             Some(np.key)
                         };
-                        let cb = self.callbacks.on_open_music_now_playing.clone();
-                        specs.push(Spec::Cover {
+                        let leading = if np.fallback_image.is_some() {
+                            RowLeading::Thumb {
+                                img: np.fallback_image,
+                                w: 42,
+                                h: 42,
+                                fallback_icon: "media-playback-start-symbolic",
+                                round: false,
+                            }
+                        } else {
+                            RowLeading::IconBadge("media-playback-start-symbolic")
+                        };
+                        specs.push(MSpec {
                             title,
                             sub,
-                            img: np.fallback_image,
-                            size: 96,
+                            leading: Some(leading),
+                            extra_css: Some("is-np-row"),
                         });
-                        acts.push(RowAction::Action(cb));
-                    } else {
-                        st.music_np_selected = false;
+                        acts.push(RowAction::Action(self.callbacks.on_open_music_now_playing.clone()));
+                    }
+
+                    for tab in MusicTab::ALL {
+                        let count = match tab {
+                            MusicTab::Artist => st.music_lib.artists.len(),
+                            MusicTab::Albums => st.music_lib.albums.len(),
+                            MusicTab::Songs => st.music_lib.tracks.len(),
+                            MusicTab::Genres => st.music_lib.genres.len(),
+                            MusicTab::Year => st.music_lib.years.len(),
+                        };
+                        let sub = if st.music_loading {
+                            None
+                        } else {
+                            Some(count.to_string())
+                        };
+                        specs.push(MSpec {
+                            title: tab.label(lang).to_string(),
+                            sub,
+                            leading: Some(RowLeading::IconBadge(tab.icon_name())),
+                            extra_css: None,
+                        });
+                        acts.push(RowAction::MusicCategory(tab));
                     }
                 }
-                MusicDrill::None => match st.music_tab {
-                    MusicTab::Artist => {
-                        for g in &st.music_lib.artists {
-                            specs.push(Spec::Text {
-                                title: g.title.clone(),
-                                sub: None,
-                            });
-                            acts.push(RowAction::MusicGroup(g.clone()));
-                        }
-                    }
-                    MusicTab::Albums => {
-                        for g in &st.music_lib.albums {
-                            specs.push(Spec::Cover {
-                                title: g.title.clone(),
-                                sub: Some(g.subtitle.clone()),
-                                img: g.image_path.clone(),
-                                size: 96,
-                            });
-                            acts.push(RowAction::MusicGroup(g.clone()));
-                        }
-                    }
-                    MusicTab::Songs => {
-                        let q_paths: Vec<PathBuf> =
-                            st.music_lib.tracks.iter().map(|t| t.path.clone()).collect();
-                        for (pos, t) in st.music_lib.tracks.iter().enumerate() {
-                            specs.push(Spec::Text {
+                MusicDrill::Tracks { title, tracks, .. } => {
+                    crumb = Some(format!("‹  {title}"));
+                    let q_paths: Vec<PathBuf> = tracks
+                        .iter()
+                        .filter_map(|&ti| st.music_lib.tracks.get(ti).map(|t| t.path.clone()))
+                        .collect();
+                    for (pos, &ti) in tracks.iter().enumerate() {
+                        if let Some(t) = st.music_lib.tracks.get(ti) {
+                            specs.push(MSpec {
                                 title: t.title.clone(),
                                 sub: Some(format!("{}  ·  {}", t.artist, t.album)),
+                                leading: Some(RowLeading::Thumb {
+                                    img: t.cover_path.clone(),
+                                    w: 54,
+                                    h: 54,
+                                    fallback_icon: "audio-x-generic-symbolic",
+                                    round: false,
+                                }),
+                                extra_css: None,
                             });
                             acts.push(RowAction::MusicPlay {
                                 queue: q_paths.clone(),
@@ -1395,25 +1344,78 @@ impl XmbContent {
                             });
                         }
                     }
-                    MusicTab::Genres => {
-                        for g in &st.music_lib.genres {
-                            specs.push(Spec::Text {
-                                title: g.title.clone(),
-                                sub: Some(g.subtitle.clone()),
-                            });
-                            acts.push(RowAction::MusicGroup(g.clone()));
+                }
+                MusicDrill::Category(tab) => {
+                    crumb = Some(format!("‹  {}", tab.label(lang)));
+                    match tab {
+                        MusicTab::Artist => {
+                            for g in &st.music_lib.artists {
+                                specs.push(MSpec {
+                                    title: g.title.clone(),
+                                    sub: None,
+                                    leading: None,
+                                    extra_css: None,
+                                });
+                                acts.push(RowAction::MusicGroup(g.clone()));
+                            }
+                        }
+                        MusicTab::Albums => {
+                            for g in &st.music_lib.albums {
+                                specs.push(MSpec {
+                                    title: g.title.clone(),
+                                    sub: Some(g.subtitle.clone()),
+                                    leading: Some(RowLeading::Thumb {
+                                        img: g.image_path.clone(),
+                                        w: 96,
+                                        h: 96,
+                                        fallback_icon: "audio-x-generic-symbolic",
+                                        round: false,
+                                    }),
+                                    extra_css: None,
+                                });
+                                acts.push(RowAction::MusicGroup(g.clone()));
+                            }
+                        }
+                        MusicTab::Songs => {
+                            let q_paths: Vec<PathBuf> =
+                                st.music_lib.tracks.iter().map(|t| t.path.clone()).collect();
+                            for (pos, t) in st.music_lib.tracks.iter().enumerate() {
+                                specs.push(MSpec {
+                                    title: t.title.clone(),
+                                    sub: Some(format!("{}  ·  {}", t.artist, t.album)),
+                                    leading: None,
+                                    extra_css: None,
+                                });
+                                acts.push(RowAction::MusicPlay {
+                                    queue: q_paths.clone(),
+                                    pos,
+                                });
+                            }
+                        }
+                        MusicTab::Genres => {
+                            for g in &st.music_lib.genres {
+                                specs.push(MSpec {
+                                    title: g.title.clone(),
+                                    sub: Some(g.subtitle.clone()),
+                                    leading: None,
+                                    extra_css: None,
+                                });
+                                acts.push(RowAction::MusicGroup(g.clone()));
+                            }
+                        }
+                        MusicTab::Year => {
+                            for g in &st.music_lib.years {
+                                specs.push(MSpec {
+                                    title: g.title.clone(),
+                                    sub: Some(g.subtitle.clone()),
+                                    leading: None,
+                                    extra_css: None,
+                                });
+                                acts.push(RowAction::MusicGroup(g.clone()));
+                            }
                         }
                     }
-                    MusicTab::Year => {
-                        for g in &st.music_lib.years {
-                            specs.push(Spec::Text {
-                                title: g.title.clone(),
-                                sub: Some(g.subtitle.clone()),
-                            });
-                            acts.push(RowAction::MusicGroup(g.clone()));
-                        }
-                    }
-                },
+                }
             }
 
             let clamped = if acts.is_empty() {
@@ -1465,20 +1467,7 @@ impl XmbContent {
         }
 
         for (idx, s) in specs.into_iter().enumerate() {
-            match s {
-                Spec::Text { title, sub } => self.append_row(idx, &title, sub.as_deref(), None),
-                Spec::Cover {
-                    title,
-                    sub,
-                    img,
-                    size,
-                } => self.append_row(
-                    idx,
-                    &title,
-                    sub.as_deref(),
-                    Some((img, size, size, "audio-x-generic-symbolic", false)),
-                ),
-            }
+            self.append_row(idx, &s.title, s.sub.as_deref(), s.leading, s.extra_css);
         }
     }
 
@@ -1486,10 +1475,7 @@ impl XmbContent {
         struct VSpec {
             title: String,
             sub: Option<String>,
-            img: Option<PathBuf>,
-            w: i32,
-            h: i32,
-            icon: &'static str,
+            leading: Option<RowLeading>,
         }
 
         let (specs, actions, crumb, empty_msg) = {
@@ -1499,131 +1485,166 @@ impl XmbContent {
             let mut acts = Vec::new();
             let mut crumb = None;
 
-            match st.video_tab {
-                VideoTab::TvShow => {
-                    match st.tv_drill {
-                        TvDrill::Seasons(si) if si >= st.video_lib.tv_series.len() => {
-                            st.tv_drill = TvDrill::None;
-                        }
-                        TvDrill::Episodes {
-                            series_idx,
-                            season_idx,
-                        } if st
-                            .video_lib
-                            .tv_series
-                            .get(series_idx)
-                            .and_then(|s| s.seasons.get(season_idx))
-                            .is_none() =>
-                        {
-                            st.tv_drill = TvDrill::None;
-                        }
-                        _ => {}
+            match st.video_drill {
+                VideoDrill::TvSeasons(si) if si >= st.video_lib.tv_series.len() => {
+                    st.video_drill = VideoDrill::Category(VideoTab::TvShow);
+                }
+                VideoDrill::TvEpisodes {
+                    series_idx,
+                    season_idx,
+                } if st
+                    .video_lib
+                    .tv_series
+                    .get(series_idx)
+                    .and_then(|s| s.seasons.get(season_idx))
+                    .is_none() =>
+                {
+                    st.video_drill = VideoDrill::Category(VideoTab::TvShow);
+                }
+                _ => {}
+            }
+
+            match st.video_drill {
+                VideoDrill::Categories => {
+                    for tab in VideoTab::ALL {
+                        let count = if tab == VideoTab::TvShow {
+                            st.video_lib.tv_series.len() + st.video_lib.tv_loose.len()
+                        } else {
+                            st.video_lib
+                                .items
+                                .iter()
+                                .filter(|it| tab.matches(it.kind))
+                                .count()
+                        };
+                        let sub = if st.video_loading {
+                            None
+                        } else {
+                            Some(count.to_string())
+                        };
+                        specs.push(VSpec {
+                            title: tab.label(lang).to_string(),
+                            sub,
+                            leading: Some(RowLeading::IconBadge(video_tab_icon(tab))),
+                        });
+                        acts.push(RowAction::VideoCategory(tab));
                     }
-                    match st.tv_drill {
-                        TvDrill::None => {
-                            for (si, s) in st.video_lib.tv_series.iter().enumerate() {
-                                specs.push(VSpec {
-                                    title: s.name.clone(),
-                                    sub: Some(video_lib::format_tv_count(
-                                        lang,
-                                        s.seasons.len(),
-                                        s.total_episodes(),
-                                        s.is_single_level(),
-                                    )),
-                                    img: s.poster_path.clone(),
+                }
+                VideoDrill::Category(VideoTab::TvShow) => {
+                    crumb = Some(format!("‹  {}", VideoTab::TvShow.label(lang)));
+                    for (si, s) in st.video_lib.tv_series.iter().enumerate() {
+                        specs.push(VSpec {
+                            title: s.name.clone(),
+                            sub: Some(video_lib::format_tv_count(
+                                lang,
+                                s.seasons.len(),
+                                s.total_episodes(),
+                                s.is_single_level(),
+                            )),
+                            leading: Some(RowLeading::Thumb {
+                                img: s.poster_path.clone(),
+                                w: 56,
+                                h: 82,
+                                fallback_icon: "folder-videos-symbolic",
+                                round: false,
+                            }),
+                        });
+                        acts.push(RowAction::TvSeries(si));
+                    }
+                    let loose_q: Vec<PathBuf> = st
+                        .video_lib
+                        .tv_loose
+                        .iter()
+                        .filter_map(|&ei| st.video_lib.items.get(ei).map(|i| i.path.clone()))
+                        .collect();
+                    for (pos, &ei) in st.video_lib.tv_loose.iter().enumerate() {
+                        if let Some(it) = st.video_lib.items.get(ei) {
+                            specs.push(VSpec {
+                                title: it.episode_display_title(lang),
+                                sub: None,
+                                leading: Some(RowLeading::Thumb {
+                                    img: it.poster_path.clone(),
                                     w: 56,
                                     h: 82,
-                                    icon: "folder-videos-symbolic",
-                                });
-                                acts.push(RowAction::TvSeries(si));
-                            }
-                            let loose_q: Vec<PathBuf> = st
-                                .video_lib
-                                .tv_loose
-                                .iter()
-                                .filter_map(|&ei| st.video_lib.items.get(ei).map(|i| i.path.clone()))
-                                .collect();
-                            for (pos, &ei) in st.video_lib.tv_loose.iter().enumerate() {
-                                if let Some(it) = st.video_lib.items.get(ei) {
-                                    specs.push(VSpec {
-                                        title: it.episode_display_title(lang),
-                                        sub: None,
-                                        img: it.poster_path.clone(),
-                                        w: 56,
-                                        h: 82,
-                                        icon: "media-playback-start-symbolic",
-                                    });
-                                    acts.push(RowAction::VideoPlay {
-                                        queue: loose_q.clone(),
-                                        pos,
-                                    });
-                                }
-                            }
-                        }
-                        TvDrill::Seasons(series_idx) => {
-                            let s = &st.video_lib.tv_series[series_idx];
-                            crumb = Some(format!("‹  {}", s.name));
-                            for (sea_i, sea) in s.seasons.iter().enumerate() {
-                                let label = if sea.name.is_empty() {
-                                    s.name.clone()
-                                } else {
-                                    sea.name.clone()
-                                };
-                                specs.push(VSpec {
-                                    title: label,
-                                    sub: Some(video_lib::format_tv_count(
-                                        lang,
-                                        1,
-                                        sea.episodes.len(),
-                                        true,
-                                    )),
-                                    img: s.poster_path.clone(),
-                                    w: 56,
-                                    h: 82,
-                                    icon: "folder-videos-symbolic",
-                                });
-                                acts.push(RowAction::TvSeason {
-                                    series_idx,
-                                    season_idx: sea_i,
-                                });
-                            }
-                        }
-                        TvDrill::Episodes {
-                            series_idx,
-                            season_idx,
-                        } => {
-                            let s = &st.video_lib.tv_series[series_idx];
-                            let sea = &s.seasons[season_idx];
-                            crumb = Some(if sea.name.is_empty() {
-                                format!("‹  {}", s.name)
-                            } else {
-                                format!("‹  {}  ·  {}", s.name, sea.name)
+                                    fallback_icon: "media-playback-start-symbolic",
+                                    round: false,
+                                }),
                             });
-                            let q_paths: Vec<PathBuf> = sea
-                                .episodes
-                                .iter()
-                                .filter_map(|&ei| st.video_lib.items.get(ei).map(|i| i.path.clone()))
-                                .collect();
-                            for (pos, &ei) in sea.episodes.iter().enumerate() {
-                                if let Some(it) = st.video_lib.items.get(ei) {
-                                    specs.push(VSpec {
-                                        title: it.episode_display_title(lang),
-                                        sub: None,
-                                        img: it.poster_path.clone(),
-                                        w: 56,
-                                        h: 82,
-                                        icon: "media-playback-start-symbolic",
-                                    });
-                                    acts.push(RowAction::VideoPlay {
-                                        queue: q_paths.clone(),
-                                        pos,
-                                    });
-                                }
-                            }
+                            acts.push(RowAction::VideoPlay {
+                                queue: loose_q.clone(),
+                                pos,
+                            });
                         }
                     }
                 }
-                tab => {
+                VideoDrill::TvSeasons(series_idx) => {
+                    let s = &st.video_lib.tv_series[series_idx];
+                    crumb = Some(format!("‹  {}", s.name));
+                    for (sea_i, sea) in s.seasons.iter().enumerate() {
+                        let label = if sea.name.is_empty() {
+                            s.name.clone()
+                        } else {
+                            sea.name.clone()
+                        };
+                        specs.push(VSpec {
+                            title: label,
+                            sub: Some(video_lib::format_tv_count(
+                                lang,
+                                1,
+                                sea.episodes.len(),
+                                true,
+                            )),
+                            leading: Some(RowLeading::Thumb {
+                                img: s.poster_path.clone(),
+                                w: 56,
+                                h: 82,
+                                fallback_icon: "folder-videos-symbolic",
+                                round: false,
+                            }),
+                        });
+                        acts.push(RowAction::TvSeason {
+                            series_idx,
+                            season_idx: sea_i,
+                        });
+                    }
+                }
+                VideoDrill::TvEpisodes {
+                    series_idx,
+                    season_idx,
+                } => {
+                    let s = &st.video_lib.tv_series[series_idx];
+                    let sea = &s.seasons[season_idx];
+                    crumb = Some(if sea.name.is_empty() {
+                        format!("‹  {}", s.name)
+                    } else {
+                        format!("‹  {}  ·  {}", s.name, sea.name)
+                    });
+                    let q_paths: Vec<PathBuf> = sea
+                        .episodes
+                        .iter()
+                        .filter_map(|&ei| st.video_lib.items.get(ei).map(|i| i.path.clone()))
+                        .collect();
+                    for (pos, &ei) in sea.episodes.iter().enumerate() {
+                        if let Some(it) = st.video_lib.items.get(ei) {
+                            specs.push(VSpec {
+                                title: it.episode_display_title(lang),
+                                sub: None,
+                                leading: Some(RowLeading::Thumb {
+                                    img: it.poster_path.clone(),
+                                    w: 56,
+                                    h: 82,
+                                    fallback_icon: "media-playback-start-symbolic",
+                                    round: false,
+                                }),
+                            });
+                            acts.push(RowAction::VideoPlay {
+                                queue: q_paths.clone(),
+                                pos,
+                            });
+                        }
+                    }
+                }
+                VideoDrill::Category(tab) => {
+                    crumb = Some(format!("‹  {}", tab.label(lang)));
                     let indices: Vec<usize> = st
                         .video_lib
                         .items
@@ -1653,10 +1674,13 @@ impl XmbContent {
                         specs.push(VSpec {
                             title: it.title.clone(),
                             sub,
-                            img: it.poster_path.clone(),
-                            w,
-                            h,
-                            icon,
+                            leading: Some(RowLeading::Thumb {
+                                img: it.poster_path.clone(),
+                                w,
+                                h,
+                                fallback_icon: icon,
+                                round: false,
+                            }),
                         });
                         acts.push(RowAction::VideoPlay {
                             queue: q_paths.clone(),
@@ -1715,7 +1739,7 @@ impl XmbContent {
         }
 
         for (idx, s) in specs.into_iter().enumerate() {
-            self.append_row(idx, &s.title, s.sub.as_deref(), Some((s.img, s.w, s.h, s.icon, false)));
+            self.append_row(idx, &s.title, s.sub.as_deref(), s.leading, None);
         }
     }
 
@@ -1723,9 +1747,10 @@ impl XmbContent {
         self.crumb_lbl.set_visible(false);
         let lang = self.state.borrow().lang;
         let cb = &self.callbacks;
-        let items: Vec<(String, Rc<dyn Fn()>)> = match section {
+        let items: Vec<(&'static str, String, Rc<dyn Fn()>)> = match section {
             XmbSection::Photos => vec![
                 (
+                    "image-x-generic-symbolic",
                     pick(
                         lang,
                         "Open Photos (Shotwell)",
@@ -1738,6 +1763,7 @@ impl XmbContent {
                     cb.on_open_photos.clone(),
                 ),
                 (
+                    "folder-pictures-symbolic",
                     pick(
                         lang,
                         "Pictures folder",
@@ -1755,6 +1781,7 @@ impl XmbContent {
             ],
             XmbSection::Files => vec![
                 (
+                    "system-file-manager-symbolic",
                     pick(
                         lang,
                         "Open Files",
@@ -1767,6 +1794,7 @@ impl XmbContent {
                     cb.on_open_files.clone(),
                 ),
                 (
+                    "folder-symbolic",
                     pick(
                         lang,
                         "Media folder",
@@ -1782,12 +1810,14 @@ impl XmbContent {
                     },
                 ),
                 (
+                    "drive-harddisk-symbolic",
                     pick(lang, "Disks", "Диски", "Dyski", "Laufwerke", "Disques").to_string(),
                     cb.on_open_disks.clone(),
                 ),
             ],
             XmbSection::Settings => vec![
                 (
+                    "preferences-system-symbolic",
                     pick(
                         lang,
                         "All Settings",
@@ -1803,6 +1833,7 @@ impl XmbContent {
                     },
                 ),
                 (
+                    "network-wireless-symbolic",
                     pick(lang, "Network", "Мережа", "Sieć", "Netzwerk", "Réseau").to_string(),
                     {
                         let f = cb.on_open_settings.clone();
@@ -1810,6 +1841,7 @@ impl XmbContent {
                     },
                 ),
                 (
+                    "bluetooth-active-symbolic",
                     "Bluetooth".to_string(),
                     {
                         let f = cb.on_open_settings.clone();
@@ -1817,6 +1849,7 @@ impl XmbContent {
                     },
                 ),
                 (
+                    "audio-volume-high-symbolic",
                     pick(lang, "Sound", "Звук", "Dźwięk", "Ton", "Son").to_string(),
                     {
                         let f = cb.on_open_settings.clone();
@@ -1824,6 +1857,7 @@ impl XmbContent {
                     },
                 ),
                 (
+                    "video-display-symbolic",
                     pick(lang, "Displays", "Екрани", "Ekrany", "Bildschirme", "Écrans").to_string(),
                     {
                         let f = cb.on_open_settings.clone();
@@ -1831,6 +1865,7 @@ impl XmbContent {
                     },
                 ),
                 (
+                    "preferences-desktop-wallpaper-symbolic",
                     pick(
                         lang,
                         "Personalization",
@@ -1846,6 +1881,7 @@ impl XmbContent {
                     },
                 ),
                 (
+                    "computer-symbolic",
                     pick(lang, "System", "Система", "System", "System", "Système").to_string(),
                     {
                         let f = cb.on_open_settings.clone();
@@ -1855,11 +1891,13 @@ impl XmbContent {
             ],
             XmbSection::Power => vec![
                 (
+                    "system-shutdown-symbolic",
                     pick(lang, "Power Off", "Вимкнути", "Wyłącz", "Ausschalten", "Éteindre")
                         .to_string(),
                     cb.on_power_confirm.clone(),
                 ),
                 (
+                    "system-reboot-symbolic",
                     pick(
                         lang,
                         "Restart",
@@ -1872,11 +1910,13 @@ impl XmbContent {
                     Rc::new(|| telemetry::run_power_reboot()),
                 ),
                 (
+                    "weather-clear-night-symbolic",
                     pick(lang, "Suspend", "Сон", "Uśpij", "Bereitschaft", "Mettre en veille")
                         .to_string(),
                     Rc::new(|| telemetry::run_power_suspend()),
                 ),
                 (
+                    "system-log-out-symbolic",
                     pick(lang, "Log Out", "Вийти", "Wyloguj", "Abmelden", "Se déconnecter")
                         .to_string(),
                     Rc::new(|| telemetry::run_power_logout()),
@@ -1885,7 +1925,10 @@ impl XmbContent {
             XmbSection::Music | XmbSection::Video => Vec::new(),
         };
 
-        let acts: Vec<RowAction> = items.iter().map(|(_, f)| RowAction::Action(f.clone())).collect();
+        let acts: Vec<RowAction> = items
+            .iter()
+            .map(|(_, _, f)| RowAction::Action(f.clone()))
+            .collect();
         {
             let mut st = self.state.borrow_mut();
             let clamped = if acts.is_empty() {
@@ -1899,8 +1942,14 @@ impl XmbContent {
         self.scroll.set_visible(true);
         self.empty_lbl.set_visible(false);
 
-        for (idx, (title, _)) in items.into_iter().enumerate() {
-            self.append_row(idx, &title, None, None);
+        for (idx, (icon_name, title, _)) in items.into_iter().enumerate() {
+            self.append_row(
+                idx,
+                &title,
+                None,
+                Some(RowLeading::IconBadge(icon_name)),
+                None,
+            );
         }
     }
 
@@ -1935,7 +1984,10 @@ impl XmbContent {
                 let roots = st.music_lib.roots.clone();
                 match st.rows.get(focused) {
                     Some(RowAction::MusicGroup(g)) => {
-                        let artist = if st.music_tab == MusicTab::Artist {
+                        let artist = if matches!(
+                            st.music_drill,
+                            MusicDrill::Category(MusicTab::Artist)
+                        ) {
                             g.title.clone()
                         } else {
                             g.tracks

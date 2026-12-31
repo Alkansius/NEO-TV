@@ -1,17 +1,16 @@
 //! NeoTV Shell: PlayStation 3 XrossMediaBar (XMB) 10-foot Wayland set-top box launcher.
 //!
 //! Layout:
-//! - Fullscreen `ArtistBackdrop` (smooth cubic crossfade, static wallpaper in Idle,
-//!   living 20-photo artist/album/movie/series gallery while browsing XMB Music/Video).
-//! - Idle state: floating horizontal circular icons along bottom-left (no pill container):
-//!   Home, Video, Music, Photos, Files, Settings, Power (no Browser/Epiphany).
-//! - Expanded XMB state: icon bar slides smoothly upward (~22% from top) and shifts
-//!   horizontally so the active icon (with `⌄` chevron) anchors at `x = 160px`, while its
-//!   inline library/action shelf unfolds directly underneath over the wallpaper.
+//! - Fullscreen `ArtistBackdrop` (smooth cubic crossfade, static wallpaper at XMB root,
+//!   living 24-photo artist/album/movie/series gallery while browsing inside Music/Video).
+//! - Permanent upper PS3 XrossMediaBar icon bar (~22% from top, anchored at `x = 124px`):
+//!   Video, Music, Photos, Files, Settings, Power (no idle bottom dock state).
+//! - Vertical PS3-style sub-categories and action lists unfold directly underneath
+//!   the active category icon with zero horizontal tab strip.
+//! - Compact top-left holiday strip (hidden while previewing media galleries).
 //! - Top-right clock (`HH:MM`), date (`DD.MM.YYYY`), Wi-Fi & Bluetooth status icons.
-//! - Right-center frameless monthly calendar (kept per user request).
-//! - Bottom-right minimalist weather widget aligned with the idle icon bar.
-//! - Upward frosted dark-glass context & power menus with downward chevron `⌄`.
+//! - Right-center frameless monthly calendar and bottom-right minimalist weather widget.
+//! - Downward frosted dark-glass context & power menus with upward chevron `⌃`.
 
 mod context_menu;
 mod power_menu;
@@ -56,8 +55,7 @@ const SHELL_CSS: &str = include_str!("../style.css");
 const SLOT_SIZE: i32 = 68;
 const SLOT_GAP: i32 = 24;
 const SLOT_PITCH: f64 = (SLOT_SIZE + SLOT_GAP) as f64;
-const IDLE_BAR_X: f64 = EXPANDED_ANCHOR_X;
-const EXPANDED_ANCHOR_X: f64 = 124.0;
+const ANCHOR_X: f64 = 124.0;
 
 const WALLPAPER_CANDIDATES: &[&str] = &[
     "/workspace/assets/wallpapers/default.png",
@@ -219,12 +217,6 @@ impl SlotKind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum XmbFocus {
-    Bar,
-    List,
-}
-
 #[derive(Clone)]
 struct DockSlot {
     kind: SlotKind,
@@ -308,8 +300,8 @@ impl BarAnimator {
         self.tgt_x.set(x);
         self.tgt_y.set(y);
         self.start_at.set(Instant::now());
-        // Vertical expand/collapse glides slightly longer; horizontal tab hops feel snappier.
-        self.duration_secs.set(if (y - sy).abs() > 20.0 { 0.34 } else { 0.24 });
+        // Snappy horizontal carousel hops synced to compositor vblank.
+        self.duration_secs.set(0.24);
         if self.running.get() {
             return;
         }
@@ -366,8 +358,6 @@ struct LauncherUi {
     launch_grace_until: Rc<Cell<Option<Instant>>>,
     slots: Rc<Vec<DockSlot>>,
     focused_idx: Rc<Cell<usize>>,
-    expanded: Rc<Cell<bool>>,
-    xmb_focus: Rc<Cell<XmbFocus>>,
     bar_anim: BarAnimator,
     scrim: gtk4::Box,
     xmb_content: XmbContent,
@@ -397,30 +387,24 @@ impl LauncherUi {
         )
     }
 
-    fn target_bar_pos(&self, expanded: bool, idx: usize) -> (f64, f64) {
+    fn target_bar_pos(&self, idx: usize) -> (f64, f64) {
         let (_, h) = self.screen_dims();
-        if expanded {
-            let raised_y = ((h as f64) * 0.22).round().clamp(112.0, 240.0);
-            let x = EXPANDED_ANCHOR_X - (idx as f64) * SLOT_PITCH;
-            (x, raised_y)
-        } else {
-            let idle_y = (h - 94).max(200) as f64;
-            (IDLE_BAR_X, idle_y)
-        }
+        let raised_y = ((h as f64) * 0.22).round().clamp(112.0, 240.0);
+        let x = ANCHOR_X - (idx as f64) * SLOT_PITCH;
+        (x, raised_y)
     }
 
     fn sync_bar_chrome(&self) {
-        let exp = self.expanded.get();
+        let in_drill = self.xmb_content.is_in_drill();
         let focused = self.focused_idx.get();
-        let bar_focused = !exp || self.xmb_focus.get() == XmbFocus::Bar;
         for (i, slot) in self.slots.iter().enumerate() {
             let is_cur = i == focused;
-            if is_cur && bar_focused {
+            if is_cur && !in_drill {
                 slot.btn.add_css_class("is-focused");
             } else {
                 slot.btn.remove_css_class("is-focused");
             }
-            if is_cur && exp {
+            if is_cur {
                 slot.btn.add_css_class("is-xmb-active");
                 slot.chevron.add_css_class("is-shown");
             } else {
@@ -428,15 +412,6 @@ impl LauncherUi {
                 slot.chevron.remove_css_class("is-shown");
             }
         }
-        if exp {
-            self.scrim.add_css_class("is-expanded");
-            self.bar_anim.bar.add_css_class("is-expanded");
-        } else {
-            self.scrim.remove_css_class("is-expanded");
-            self.bar_anim.bar.remove_css_class("is-expanded");
-        }
-        self.calendar.set_holidays_visible(!exp);
-        self.xmb_content.set_list_focused(exp && self.xmb_focus.get() == XmbFocus::List);
     }
 
     fn restore_desktop_wallpaper(&self) {
@@ -450,60 +425,14 @@ impl LauncherUi {
         }
     }
 
-    fn enter_expanded(&self, idx: usize, focus: XmbFocus) {
+    fn select_slot(&self, idx: usize, slide_dir: i32) {
         self.power_menu.close();
         self.context_menu.close();
         self.focused_idx.set(idx);
-        self.expanded.set(true);
-        self.xmb_focus.set(focus);
-
-        let (tx, ty) = self.target_bar_pos(true, idx);
-        // Anchor shelf directly beneath the icon bar's current Y before animating upward
-        // so the text travels rigidly with the bar instead of jumping ahead to the top.
-        self.xmb_content.set_top_margin(self.bar_anim.cur_y.get().round() as i32 + 94);
+        let (tx, ty) = self.target_bar_pos(idx);
         self.bar_anim.animate_to(tx, ty);
-
-        let section = self.slots[idx].kind.section();
-        let is_media = matches!(section, XmbSection::Music | XmbSection::Video);
-        if is_media {
-            self.previewing_media.set(true);
-            self.backdrop.set_playing(true);
-        } else {
-            self.restore_desktop_wallpaper();
-        }
-        self.xmb_content.show_section(section);
-        self.xmb_content.set_revealed(true);
-        self.sync_bar_chrome();
-    }
-
-    fn select_expanded_slot(&self, idx: usize) {
-        self.power_menu.close();
-        self.context_menu.close();
-        self.focused_idx.set(idx);
-        let (tx, ty) = self.target_bar_pos(true, idx);
-        self.bar_anim.animate_to(tx, ty);
-
-        let section = self.slots[idx].kind.section();
-        let is_media = matches!(section, XmbSection::Music | XmbSection::Video);
-        if is_media {
-            self.previewing_media.set(true);
-            self.backdrop.set_playing(true);
-        } else if self.previewing_media.get() {
-            self.restore_desktop_wallpaper();
-        }
-        self.xmb_content.show_section(section);
-        self.sync_bar_chrome();
-    }
-
-    fn collapse_xmb(&self) {
-        self.power_menu.close();
-        self.context_menu.close();
-        self.expanded.set(false);
-        self.xmb_focus.set(XmbFocus::Bar);
-        self.xmb_content.set_revealed(false);
-        let (tx, ty) = self.target_bar_pos(false, self.focused_idx.get());
-        self.bar_anim.animate_to(tx, ty);
-        self.restore_desktop_wallpaper();
+        self.xmb_content
+            .show_section(self.slots[idx].kind.section(), slide_dir);
         self.sync_bar_chrome();
     }
 
@@ -513,20 +442,16 @@ impl LauncherUi {
         {
             return (bounds.x() + bounds.width() * 0.5).round() as i32;
         }
-        let (tx, _) = self.target_bar_pos(self.expanded.get(), idx);
+        let (tx, _) = self.target_bar_pos(idx);
         (tx + (idx as f64) * SLOT_PITCH + (SLOT_SIZE as f64) * 0.5).round() as i32
     }
 
     fn open_power_popup(&self, idx: usize) {
         let (sw, _) = self.screen_dims();
         let cx = self.slot_center_x(idx);
+        let (_, ty) = self.target_bar_pos(idx);
         self.context_menu.close();
-        if self.expanded.get() {
-            let (_, ty) = self.target_bar_pos(true, idx);
-            self.power_menu.open_below_bar(cx, sw, ty.round() as i32 + 94);
-        } else {
-            self.power_menu.open_at_x(cx, sw);
-        }
+        self.power_menu.open_below_bar(cx, sw, ty.round() as i32 + 92);
     }
 }
 
@@ -1134,9 +1059,8 @@ fn build_context_actions(kind: &SlotKind, ui: &LauncherUi) -> Option<Vec<Context
                 label_markup: close_lbl,
                 action: Box::new(move || {
                     close_app(spec_c, tr_close.as_ref(), &wins_close.borrow());
-                    if ui_close.expanded.get() {
-                        ui_close.collapse_xmb();
-                    }
+                    ui_close.power_menu.close();
+                    ui_close.context_menu.close();
                 }),
             };
 
@@ -1315,14 +1239,10 @@ fn open_slot_menu(ui: &LauncherUi, idx: usize) -> bool {
     };
     let (sw, _) = ui.screen_dims();
     let cx = ui.slot_center_x(idx);
+    let (_, ty) = ui.target_bar_pos(idx);
     ui.power_menu.close();
-    if ui.expanded.get() {
-        let (_, ty) = ui.target_bar_pos(true, idx);
-        ui.context_menu
-            .open_below_bar(cx, sw, ty.round() as i32 + 94, items);
-    } else {
-        ui.context_menu.open_above_bottom(cx, sw, items);
-    }
+    ui.context_menu
+        .open_below_bar(cx, sw, ty.round() as i32 + 92, items);
     true
 }
 
@@ -1365,8 +1285,10 @@ fn build_launcher_ui(
     bar_fixed.set_overflow(Overflow::Hidden);
     bar_fixed.set_can_target(true);
 
-    let init_y = (mon_h - 94).max(200) as f64;
-    let bar_anim = BarAnimator::new(bar_fixed.clone(), bar_box, IDLE_BAR_X, init_y);
+    let init_idx = 1usize; // Start cleanly on Music (index 1).
+    let init_x = ANCHOR_X - (init_idx as f64) * SLOT_PITCH;
+    let init_y = ((mon_h as f64) * 0.22).round().clamp(112.0, 240.0);
+    let bar_anim = BarAnimator::new(bar_fixed.clone(), bar_box, init_x, init_y);
 
     let power_menu = PowerMenuBox::new(lang);
     let context_menu = DockContextMenu::new();
@@ -1381,9 +1303,7 @@ fn build_launcher_ui(
     scrim.set_can_target(false);
 
     let slots = Rc::new(slots_vec);
-    let focused_idx = Rc::new(Cell::new(1)); // Start cleanly on Music (index 1).
-    let expanded = Rc::new(Cell::new(false));
-    let xmb_focus = Rc::new(Cell::new(XmbFocus::Bar));
+    let focused_idx = Rc::new(Cell::new(init_idx));
     let latest_wins = Rc::new(RefCell::new(Vec::new()));
     let desktop_focused = Rc::new(Cell::new(tracker.is_some()));
     let launch_grace_until = Rc::new(Cell::new(None));
@@ -1477,13 +1397,34 @@ fn build_launcher_ui(
                 pm.open_confirm();
             })
         },
+        on_drill_changed: {
+            let ui_c = ui_cell.clone();
+            Rc::new(move |in_drill: bool| {
+                if let Some(ui) = ui_c.borrow().as_ref() {
+                    if in_drill {
+                        ui.previewing_media.set(true);
+                        ui.backdrop.set_playing(true);
+                        ui.calendar.set_holidays_visible(false);
+                        ui.scrim.add_css_class("is-drilled");
+                        ui.bar_anim.bar.add_css_class("is-drilled");
+                    } else {
+                        ui.restore_desktop_wallpaper();
+                        ui.calendar.set_holidays_visible(true);
+                        ui.scrim.remove_css_class("is-drilled");
+                        ui.bar_anim.bar.remove_css_class("is-drilled");
+                    }
+                    ui.sync_bar_chrome();
+                }
+            })
+        },
     };
 
     let xmb_content = XmbContent::new(lang, backdrop.clone(), xmb_callbacks);
+    xmb_content.set_top_margin(init_y.round() as i32 + 92);
     {
         let xmb_sync = xmb_content.clone();
         bar_anim.set_on_frame(move |_x, y| {
-            xmb_sync.set_top_margin(y.round() as i32 + 94);
+            xmb_sync.set_top_margin(y.round() as i32 + 92);
         });
     }
 
@@ -1522,8 +1463,6 @@ fn build_launcher_ui(
         launch_grace_until,
         slots: slots.clone(),
         focused_idx,
-        expanded,
-        xmb_focus,
         bar_anim,
         scrim,
         xmb_content,
@@ -1543,6 +1482,8 @@ fn build_launcher_ui(
         lang,
     };
     *ui_cell.borrow_mut() = Some(ui.clone());
+    ui.xmb_content
+        .show_section(ui.slots[init_idx].kind.section(), 0);
     ui.sync_bar_chrome();
 
     // Keep bar position accurate if window size changes (e.g. resizing nested window).
@@ -1553,11 +1494,9 @@ fn build_launcher_ui(
             let w = ui_r.root_overlay.width();
             let h = ui_r.root_overlay.height();
             if w > 100 && h > 100 && last_dims.replace((w, h)) != (w, h) {
-                let (tx, ty) = ui_r.target_bar_pos(ui_r.expanded.get(), ui_r.focused_idx.get());
+                let (tx, ty) = ui_r.target_bar_pos(ui_r.focused_idx.get());
                 ui_r.bar_anim.snap_to(tx, ty);
-                if ui_r.expanded.get() {
-                    ui_r.xmb_content.set_top_margin(ty.round() as i32 + 94);
-                }
+                ui_r.xmb_content.set_top_margin(ty.round() as i32 + 92);
             }
             glib::ControlFlow::Continue
         });
@@ -1567,47 +1506,36 @@ fn build_launcher_ui(
         let ui_click = ui.clone();
         let kind_c = slot.kind.clone();
         slot.btn.connect_clicked(move |_| {
-            let was_expanded = ui_click.expanded.get();
-            let was_same = ui_click.focused_idx.get() == idx;
-            ui_click.focused_idx.set(idx);
+            let cur = ui_click.focused_idx.get();
+            if idx != cur {
+                let slide_dir = if idx > cur { 1 } else { -1 };
+                ui_click.select_slot(idx, slide_dir);
+                return;
+            }
+            if ui_click.xmb_content.is_in_drill() {
+                ui_click.xmb_content.reset_to_root();
+                return;
+            }
             match &kind_c {
                 SlotKind::Power => {
-                    if was_expanded {
-                        ui_click.select_expanded_slot(idx);
-                    } else if ui_click.power_menu.is_revealed() {
+                    if ui_click.power_menu.is_revealed() {
                         ui_click.power_menu.close();
                     } else {
                         ui_click.open_power_popup(idx);
                     }
                 }
-                SlotKind::App(spec) => match spec.kind {
-                    AppKind::Video | AppKind::Music => {
-                        if was_expanded {
-                            if was_same {
-                                ui_click.xmb_focus.set(XmbFocus::List);
-                                ui_click.sync_bar_chrome();
-                            } else {
-                                ui_click.select_expanded_slot(idx);
-                            }
-                        } else {
-                            ui_click.enter_expanded(idx, XmbFocus::List);
-                        }
+                SlotKind::App(spec) => {
+                    if !matches!(spec.kind, AppKind::Video | AppKind::Music) {
+                        ui_click.power_menu.close();
+                        ui_click.context_menu.close();
+                        launch_or_activate(
+                            &ui_click,
+                            spec,
+                            ui_click.tracker.as_ref(),
+                            &ui_click.latest_wins.borrow(),
+                        );
                     }
-                    _ => {
-                        if was_expanded && !was_same {
-                            ui_click.select_expanded_slot(idx);
-                        } else {
-                            ui_click.power_menu.close();
-                            ui_click.context_menu.close();
-                            launch_or_activate(
-                                &ui_click,
-                                spec,
-                                ui_click.tracker.as_ref(),
-                                &ui_click.latest_wins.borrow(),
-                            );
-                        }
-                    }
-                },
+                }
             }
         });
 
@@ -1652,8 +1580,7 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
             }
             Key::PowerOff => {
                 let p_idx = ui_c.slots.len() - 1;
-                ui_c.focused_idx.set(p_idx);
-                ui_c.sync_bar_chrome();
+                ui_c.select_slot(p_idx, 1);
                 ui_c.open_power_popup(p_idx);
                 return glib::Propagation::Stop;
             }
@@ -1750,129 +1677,10 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
         let len = ui_c.slots.len() as i32;
         let idx = ui_c.focused_idx.get();
 
-        // 4. Idle bottom horizontal XMB bar
-        if !ui_c.expanded.get() {
-            return match key {
-                Key::Left | Key::KP_Left | Key::h => {
-                    let next = (idx as i32 - 1).rem_euclid(len) as usize;
-                    ui_c.focused_idx.set(next);
-                    ui_c.sync_bar_chrome();
-                    glib::Propagation::Stop
-                }
-                Key::Right | Key::KP_Right | Key::l => {
-                    let next = (idx as i32 + 1).rem_euclid(len) as usize;
-                    ui_c.focused_idx.set(next);
-                    ui_c.sync_bar_chrome();
-                    glib::Propagation::Stop
-                }
-                Key::Up | Key::KP_Up | Key::Menu => {
-                    if open_slot_menu(&ui_c, idx) {
-                        glib::Propagation::Stop
-                    } else {
-                        glib::Propagation::Proceed
-                    }
-                }
-                Key::Down | Key::KP_Down | Key::j => {
-                    if let Some(slot) = ui_c.slots.get(idx)
-                        && matches!(slot.kind.section(), XmbSection::Video | XmbSection::Music)
-                    {
-                        ui_c.enter_expanded(idx, XmbFocus::List);
-                        return glib::Propagation::Stop;
-                    }
-                    glib::Propagation::Proceed
-                }
-                Key::Return | Key::KP_Enter | Key::Select | Key::space => {
-                    if let Some(slot) = ui_c.slots.get(idx) {
-                        match &slot.kind {
-                            SlotKind::Power => ui_c.open_power_popup(idx),
-                            SlotKind::App(spec) => match spec.kind {
-                                AppKind::Video | AppKind::Music => {
-                                    ui_c.enter_expanded(idx, XmbFocus::List);
-                                }
-                                _ => {
-                                    launch_or_activate(
-                                        &ui_c,
-                                        spec,
-                                        ui_c.tracker.as_ref(),
-                                        &ui_c.latest_wins.borrow(),
-                                    );
-                                }
-                            },
-                        }
-                    }
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
-            };
-        }
-
-        // 5. Expanded XMB — focus on the raised horizontal carousel bar
-        if ui_c.xmb_focus.get() == XmbFocus::Bar {
-            return match key {
-                Key::Left | Key::KP_Left | Key::h => {
-                    let next = (idx as i32 - 1).rem_euclid(len) as usize;
-                    ui_c.select_expanded_slot(next);
-                    glib::Propagation::Stop
-                }
-                Key::Right | Key::KP_Right | Key::l => {
-                    let next = (idx as i32 + 1).rem_euclid(len) as usize;
-                    ui_c.select_expanded_slot(next);
-                    glib::Propagation::Stop
-                }
-                Key::Down | Key::KP_Down | Key::j => {
-                    if ui_c.xmb_content.has_list_items() {
-                        ui_c.xmb_focus.set(XmbFocus::List);
-                        ui_c.sync_bar_chrome();
-                    }
-                    glib::Propagation::Stop
-                }
-                Key::Return | Key::KP_Enter | Key::Select | Key::space => {
-                    if let Some(slot) = ui_c.slots.get(idx) {
-                        match &slot.kind {
-                            SlotKind::App(spec)
-                                if !matches!(spec.kind, AppKind::Video | AppKind::Music) =>
-                            {
-                                launch_or_activate(
-                                    &ui_c,
-                                    spec,
-                                    ui_c.tracker.as_ref(),
-                                    &ui_c.latest_wins.borrow(),
-                                );
-                            }
-                            _ => {
-                                if ui_c.xmb_content.has_list_items() {
-                                    ui_c.xmb_focus.set(XmbFocus::List);
-                                    ui_c.sync_bar_chrome();
-                                }
-                            }
-                        }
-                    }
-                    glib::Propagation::Stop
-                }
-                Key::Up | Key::KP_Up | Key::Escape | Key::BackSpace | Key::Back => {
-                    ui_c.collapse_xmb();
-                    glib::Propagation::Stop
-                }
-                Key::Menu => {
-                    if open_slot_menu(&ui_c, idx) {
-                        glib::Propagation::Stop
-                    } else {
-                        glib::Propagation::Proceed
-                    }
-                }
-                _ => glib::Propagation::Proceed,
-            };
-        }
-
-        // 6. Expanded XMB — focus inside the inline library/action list
+        // 4. Unified PS3 XrossMediaBar navigation (always at upper active position)
         match key {
             Key::Up | Key::KP_Up | Key::k => {
-                if ui_c.xmb_content.is_at_top_root_row() {
-                    ui_c.xmb_focus.set(XmbFocus::Bar);
-                    ui_c.sync_bar_chrome();
-                } else {
-                    ui_c.xmb_content.move_row(-1, true);
-                }
+                ui_c.xmb_content.move_row(-1, true);
                 glib::Propagation::Stop
             }
             Key::Down | Key::KP_Down | Key::j => {
@@ -1890,16 +1698,16 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
             Key::Left | Key::KP_Left | Key::h => {
                 if ui_c.xmb_content.is_in_drill() {
                     ui_c.xmb_content.pop_drill();
-                } else if !ui_c.xmb_content.step_tab(-1) {
+                } else {
                     let next = (idx as i32 - 1).rem_euclid(len) as usize;
-                    ui_c.select_expanded_slot(next);
+                    ui_c.select_slot(next, -1);
                 }
                 glib::Propagation::Stop
             }
             Key::Right | Key::KP_Right | Key::l => {
-                if !ui_c.xmb_content.is_in_drill() && !ui_c.xmb_content.step_tab(1) {
+                if !ui_c.xmb_content.is_in_drill() {
                     let next = (idx as i32 + 1).rem_euclid(len) as usize;
-                    ui_c.select_expanded_slot(next);
+                    ui_c.select_slot(next, 1);
                 }
                 glib::Propagation::Stop
             }
@@ -1908,10 +1716,7 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
                 glib::Propagation::Stop
             }
             Key::Escape | Key::BackSpace | Key::Back => {
-                if !ui_c.xmb_content.pop_drill() {
-                    ui_c.xmb_focus.set(XmbFocus::Bar);
-                    ui_c.sync_bar_chrome();
-                }
+                ui_c.xmb_content.pop_drill();
                 glib::Propagation::Stop
             }
             Key::Menu => {
@@ -2202,7 +2007,7 @@ fn build_ui(app: &adw::Application) {
                 }
             }
             if let Some(ui) = ui_rot.borrow().as_ref() {
-                ui.xmb_content.refresh_now_playing_tab();
+                ui.xmb_content.refresh_now_playing();
             }
             glib::ControlFlow::Continue
         });
@@ -2381,8 +2186,9 @@ fn build_ui(app: &adw::Application) {
                     ui_t.launch_grace_until.set(None);
                     sync_desktop_remote_focus(&ui_t, true);
                 } else {
-                    if was_visible && ui_t.expanded.get() {
-                        ui_t.collapse_xmb();
+                    if was_visible {
+                        ui_t.power_menu.close();
+                        ui_t.context_menu.close();
                     }
                     let in_grace = ui_t
                         .launch_grace_until

@@ -67,7 +67,7 @@ pub struct CalendarWidget {
     grid: Grid,
     holidays_revealer: Revealer,
     holidays_title: Label,
-    holidays_box: GtkBox,
+    holidays_box: Grid,
     holidays_allowed: Rc<Cell<bool>>,
     has_holidays: Rc<Cell<bool>>,
     last_ymd: Rc<Cell<(i32, i32, i32)>>,
@@ -112,8 +112,10 @@ impl CalendarWidget {
         holidays_title.add_css_class("neotv-cal-hol-title");
         holidays_title.set_halign(Align::Start);
 
-        let holidays_box = GtkBox::new(Orientation::Vertical, 4);
+        let holidays_box = Grid::new();
         holidays_box.add_css_class("neotv-cal-holidays");
+        holidays_box.set_column_spacing(14);
+        holidays_box.set_row_spacing(3);
         holidays_box.set_halign(Align::Start);
 
         let holidays_panel = GtkBox::new(Orientation::Vertical, 4);
@@ -128,8 +130,9 @@ impl CalendarWidget {
             .transition_duration(200)
             .halign(Align::Start)
             .valign(Align::Start)
-            .margin_top(26)
+            .margin_top(20)
             .margin_start(34)
+            .margin_end(420)
             .can_target(false)
             .reveal_child(false)
             .child(&holidays_panel)
@@ -345,7 +348,7 @@ impl CalendarWidget {
         self.holidays_title
             .set_text(&format!("{hol_prefix} · {}", months[m_idx]));
 
-        for entry in month_holidays.iter().take(8) {
+        for (i, entry) in month_holidays.iter().take(6).enumerate() {
             let row = GtkBox::new(Orientation::Horizontal, 6);
             row.add_css_class("neotv-cal-hol-row");
             row.set_halign(Align::Start);
@@ -373,11 +376,13 @@ impl CalendarWidget {
             let name_lbl = Label::new(Some(entry.name));
             name_lbl.add_css_class("neotv-cal-hol-name");
             name_lbl.set_ellipsize(pango::EllipsizeMode::End);
-            name_lbl.set_max_width_chars(32);
+            name_lbl.set_max_width_chars(24);
             name_lbl.set_halign(Align::Start);
             row.append(&name_lbl);
 
-            self.holidays_box.append(&row);
+            let col = (i % 3) as i32;
+            let row_idx = (i / 3) as i32;
+            self.holidays_box.attach(&row, col, row_idx, 1, 1);
         }
         let has_hols = !month_holidays.is_empty();
         self.has_holidays.set(has_hols);

@@ -12,28 +12,29 @@ artistbackdrop.is-fallback-blur {
     background-image:
         linear-gradient(
             90deg,
-            rgba(3, 6, 10, 0.0) 0%,
-            rgba(3, 6, 10, 0.0) 54%,
-            rgba(3, 6, 10, 0.42) 68%,
-            rgba(3, 6, 10, 0.72) 82%,
-            rgba(3, 6, 10, 0.84) 100%
+            rgba(4, 7, 11, 0.56) 0%,
+            rgba(4, 7, 11, 0.28) 38%,
+            rgba(3, 6, 10, 0.08) 58%,
+            rgba(3, 6, 10, 0.52) 72%,
+            rgba(3, 6, 10, 0.78) 86%,
+            rgba(3, 6, 10, 0.86) 100%
         ),
         linear-gradient(
             180deg,
-            rgba(3, 6, 10, 0.30) 0%,
-            rgba(3, 6, 10, 0.04) 24%,
-            rgba(3, 6, 10, 0.04) 76%,
-            rgba(3, 6, 10, 0.36) 100%
+            rgba(3, 6, 10, 0.36) 0%,
+            rgba(3, 6, 10, 0.08) 26%,
+            rgba(3, 6, 10, 0.08) 76%,
+            rgba(3, 6, 10, 0.40) 100%
         );
     transition: background-color 320ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.neotv-scrim.is-expanded {
+.neotv-scrim.is-drilled {
     background-image:
         linear-gradient(
             90deg,
-            rgba(4, 7, 11, 0.80) 0%,
-            rgba(4, 7, 11, 0.56) 44%,
+            rgba(4, 7, 11, 0.82) 0%,
+            rgba(4, 7, 11, 0.58) 44%,
             rgba(4, 7, 11, 0.42) 64%,
             rgba(4, 7, 11, 0.74) 78%,
             rgba(4, 7, 11, 0.88) 100%
@@ -102,11 +103,15 @@ button.neotv-dock-btn {
     transition: border-color 160ms ease, box-shadow 160ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
 }
 
-.neotv-xmb-bar.is-expanded button.neotv-dock-btn {
+.neotv-xmb-bar button.neotv-dock-btn {
     opacity: 0.58;
 }
 
-.neotv-xmb-bar.is-expanded button.neotv-dock-btn.is-xmb-active {
+.neotv-xmb-bar.is-drilled button.neotv-dock-btn {
+    opacity: 0.34;
+}
+
+.neotv-xmb-bar button.neotv-dock-btn.is-xmb-active {
     opacity: 1.0;
     transform: scale(1.10);
 }
@@ -169,47 +174,9 @@ button.neotv-dock-btn.is-focused {
     opacity: 1.0;
 }
 
-/* Inline XMB Library & Action Shelf (matches XMB expanded mockup) */
+/* Inline PS3 XMB Vertical Category & Library Shelf */
 .neotv-xmb-shelf {
     background-color: transparent;
-}
-
-.neotv-xmb-tabs {
-    margin-bottom: 6px;
-}
-
-button.neotv-xmb-tab-btn {
-    padding: 2px 0;
-    background-color: transparent;
-    background-image: none;
-    border: none;
-    box-shadow: none;
-    outline: none;
-    font-size: 25px;
-    font-weight: 300;
-    color: rgba(248, 250, 252, 0.62);
-    letter-spacing: -0.02em;
-    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.62);
-    transition: color 180ms ease;
-}
-
-button.neotv-xmb-tab-btn:hover {
-    color: rgba(255, 255, 255, 0.94);
-}
-
-button.neotv-xmb-tab-btn.is-active {
-    color: #4bc3f2;
-    font-weight: 400;
-}
-
-button.neotv-xmb-tab-btn.is-np {
-    color: rgba(103, 232, 249, 0.72);
-    font-weight: 400;
-}
-
-button.neotv-xmb-tab-btn.is-np.is-active {
-    color: #4bc3f2;
-    font-weight: 500;
 }
 
 .neotv-xmb-crumb {
@@ -320,7 +287,7 @@ row.neotv-xmb-row {
     transition: color 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-list.neotv-xmb-list:not(.is-bar-focus) row.neotv-xmb-row.is-focused .neotv-xmb-row-title,
+row.neotv-xmb-row.is-focused .neotv-xmb-row-title,
 row.neotv-xmb-row:hover .neotv-xmb-row-title {
     color: #56d7f7;
     font-weight: 500;
@@ -328,10 +295,47 @@ row.neotv-xmb-row:hover .neotv-xmb-row-title {
     transform: translateX(6px);
 }
 
-list.neotv-xmb-list:not(.is-bar-focus) row.neotv-xmb-row.is-focused .neotv-xmb-row-sub,
+row.neotv-xmb-row.is-focused .neotv-xmb-row-sub,
 row.neotv-xmb-row:hover .neotv-xmb-row-sub {
     color: rgba(241, 245, 249, 0.94);
     transform: translateX(6px);
+}
+
+.neotv-xmb-cat-badge {
+    min-width: 42px;
+    min-height: 42px;
+    border-radius: 12px;
+    background-color: rgba(18, 24, 34, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.42);
+    transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neotv-xmb-cat-icon {
+    color: rgba(241, 245, 249, 0.88);
+    -gtk-icon-style: symbolic;
+}
+
+row.neotv-xmb-row.is-focused .neotv-xmb-cat-badge,
+row.neotv-xmb-row:hover .neotv-xmb-cat-badge {
+    background-color: rgba(75, 195, 242, 0.22);
+    border-color: rgba(86, 215, 247, 0.75);
+    box-shadow: 0 0 18px rgba(75, 195, 242, 0.42);
+    transform: scale(1.06);
+}
+
+row.neotv-xmb-row.is-focused .neotv-xmb-cat-icon,
+row.neotv-xmb-row:hover .neotv-xmb-cat-icon {
+    color: #56d7f7;
+}
+
+row.neotv-xmb-row.is-np-row .neotv-xmb-cat-badge {
+    background-color: rgba(55, 199, 201, 0.18);
+    border-color: rgba(103, 232, 249, 0.45);
+}
+
+row.neotv-xmb-row.is-np-row .neotv-xmb-row-title {
+    color: rgba(165, 243, 252, 0.96);
 }
 
 .neotv-xmb-thumb {
