@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gtk4::gdk::Texture;
 use gtk4::glib;
@@ -493,6 +493,7 @@ pub struct XmbContent {
     gallery: XmbGalleryLoader,
     last_np_sig: Rc<RefCell<(bool, String)>>,
     last_in_drill: Rc<Cell<bool>>,
+    last_activate_at: Rc<Cell<Option<Instant>>>,
     music_rescan_tx: mpsc::Sender<()>,
     video_rescan_tx: mpsc::Sender<()>,
 }
@@ -536,7 +537,7 @@ impl XmbContent {
         content_box.set_vexpand(true);
         content_box.set_halign(Align::Fill);
         content_box.set_valign(Align::Fill);
-        content_box.set_margin_start(130);
+        content_box.set_margin_start(112);
         content_box.set_margin_end(380);
         content_box.set_margin_top(260);
         content_box.set_margin_bottom(32);
@@ -646,6 +647,7 @@ impl XmbContent {
             gallery,
             last_np_sig: Rc::new(RefCell::new((false, String::new()))),
             last_in_drill: Rc::new(Cell::new(false)),
+            last_activate_at: Rc::new(Cell::new(None)),
             music_rescan_tx,
             video_rescan_tx,
         };
@@ -953,6 +955,14 @@ impl XmbContent {
     }
 
     fn activate_index(&self, idx: usize) {
+        if self
+            .last_activate_at
+            .get()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
+        {
+            return;
+        }
+        self.last_activate_at.set(Some(Instant::now()));
         let action = self.state.borrow().rows.get(idx).cloned();
         let Some(act) = action else {
             return;

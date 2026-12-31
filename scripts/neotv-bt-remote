@@ -231,10 +231,11 @@ SAMSUNG_REL_MISC_MAP = {
     0x11: KEY_0,
 }
 
-# Only bridge codes that XKB drops so passive BT remotes (e.g. HubiBT) never double-fire.
+# Only bridge codes that XKB/libinput drops so passive BT remotes (e.g. HubiBT) never double-fire.
+# KEY_OK (352) and KEY_SELECT (353) are already mapped by xkbcommon (XF86OK / XF86Select) and
+# normalized to Key::Return in neotv_core::remote::normalize_remote_key, so bridging them here
+# without EVIOCGRAB caused every OK press to arrive twice.
 EV_KEY_BRIDGE_MAP = {
-    KEY_OK: KEY_ENTER,
-    KEY_SELECT: KEY_ENTER,
     KEY_EXIT: KEY_CLOSE,
     KEY_CHANNELUP: KEY_NEXTSONG,
     KEY_CHANNELDOWN: KEY_PREVIOUSSONG,

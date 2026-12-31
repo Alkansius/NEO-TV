@@ -183,6 +183,7 @@ button.neotv-dock-btn.is-focused {
     font-size: 22px;
     font-weight: 500;
     color: #56d7f7;
+    margin-left: 24px;
     margin-bottom: 4px;
     text-shadow: 0 2px 10px rgba(0, 0, 0, 0.72);
 }
@@ -239,7 +240,7 @@ list.neotv-xmb-list {
 }
 
 list.neotv-xmb-list {
-    padding: 4px 24px 80px 0;
+    padding: 14px 24px 80px 24px;
 }
 
 list.neotv-xmb-list.is-slide-right-a {
@@ -357,6 +358,7 @@ row.neotv-xmb-row.is-np-row .neotv-xmb-row-title {
 .neotv-xmb-empty {
     font-size: 18px;
     color: rgba(226, 232, 240, 0.80);
+    margin-left: 24px;
     text-shadow: 0 1px 8px rgba(0, 0, 0, 0.68);
 }
 
