@@ -1,9 +1,11 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -733,6 +735,75 @@ fn list_bt_card_profiles(mac: &str) -> Option<(String, Vec<(String, String)>, us
     Some((target_card, profiles, active_idx))
 }
 
+fn pair_and_connect_bt_device(mac: &str, already_paired: bool) -> Result<(), String> {
+    // Interactive piped bluetoothctl keeps `agent NoInputNoOutput` + `default-agent`
+    // registered throughout BLE HOGP bonding (required by DNA Hubi BT & Samsung Smart Remotes).
+    if let Ok(mut child) = Command::new("bluetoothctl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "power on");
+            let _ = writeln!(stdin, "pairable on");
+            let _ = writeln!(stdin, "scan off");
+            let _ = writeln!(stdin, "agent NoInputNoOutput");
+            let _ = writeln!(stdin, "default-agent");
+            let _ = writeln!(stdin, "trust {mac}");
+            let _ = stdin.flush();
+            thread::sleep(Duration::from_millis(350));
+
+            if !already_paired {
+                let _ = writeln!(stdin, "pair {mac}");
+                let _ = stdin.flush();
+                let deadline = Instant::now() + Duration::from_secs(12);
+                while Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(600));
+                    let _ = writeln!(stdin, "yes");
+                    let _ = stdin.flush();
+                    let info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
+                    if info.contains("Paired: yes") || info.contains("Bonded: yes") {
+                        break;
+                    }
+                }
+            }
+
+            let _ = writeln!(stdin, "trust {mac}");
+            let _ = writeln!(stdin, "connect {mac}");
+            let _ = stdin.flush();
+            let conn_deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < conn_deadline {
+                thread::sleep(Duration::from_millis(500));
+                let info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
+                if info.contains("Connected: yes") {
+                    break;
+                }
+            }
+            let _ = writeln!(stdin, "quit");
+            let _ = stdin.flush();
+        }
+        let _ = child.wait();
+    }
+
+    let mut info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
+    if !info.contains("Connected: yes") {
+        let conn_res = run_cmd_status("bluetoothctl", &["--timeout", "12", "connect", mac]);
+        info = run_cmd("bluetoothctl", &["info", mac]).unwrap_or_default();
+        if !info.contains("Connected: yes") {
+            return Err(conn_res.err().unwrap_or_else(|| "Connection failed".to_string()));
+        }
+    }
+
+    let paired_ok = info.contains("Paired: yes") || info.contains("Bonded: yes");
+    if !paired_ok {
+        return Err(
+            "Connected but not paired (HID blocked) — click Forget, re-enable pairing mode on remote, and Pair again".to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn run_bt_action<F>(
     btn: &Button,
     status_lbl: &Label,
@@ -888,30 +959,7 @@ pub fn build_bluetooth_panel() -> GtkBox {
                             run_cmd_status("bluetoothctl", &["disconnect", &mac_w])?;
                             Ok(format!("{name_w}: {}", tr("Disconnect")))
                         } else {
-                            let _ = run_cmd_status("bluetoothctl", &["trust", &mac_w]);
-                            if !paired {
-                                let _ = run_cmd_status(
-                                    "bluetoothctl",
-                                    &[
-                                        "--timeout",
-                                        "18",
-                                        "--agent",
-                                        "NoInputNoOutput",
-                                        "pair",
-                                        &mac_w,
-                                    ],
-                                );
-                            }
-                            let _ = run_cmd_status("bluetoothctl", &["trust", &mac_w]);
-                            if let Err(err) =
-                                run_cmd_status("bluetoothctl", &["--timeout", "15", "connect", &mac_w])
-                            {
-                                let already_connected = run_cmd("bluetoothctl", &["info", &mac_w])
-                                    .is_some_and(|inf| inf.contains("Connected: yes"));
-                                if !already_connected {
-                                    return Err(err);
-                                }
-                            }
+                            pair_and_connect_bt_device(&mac_w, paired)?;
                             Ok(format!("{name_w}: {}", tr("Connected")))
                         }
                     });

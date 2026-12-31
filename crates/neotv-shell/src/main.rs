@@ -1574,6 +1574,7 @@ fn wire_remote_keys(win: &Window, ui: &LauncherUi) {
     ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let ui_c = ui.clone();
     ctrl.connect_key_pressed(move |_, key, _, _| {
+        let key = neotv_core::remote::normalize_remote_key(key);
         // Global media volume keys work everywhere.
         match key {
             Key::AudioRaiseVolume => {

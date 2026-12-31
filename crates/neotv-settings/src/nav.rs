@@ -299,6 +299,7 @@ impl DetailNav {
         mods: ModifierType,
         go_home: &dyn Fn(),
     ) -> glib::Propagation {
+        let key = neotv_core::remote::normalize_remote_key(key);
         let win_focus = GtkWindowExt::focus(win);
 
         // 1. Open Popover guard (e.g., DropDown menu open)

@@ -561,6 +561,7 @@ fn build_ui(
         let home_scroll_k = home_scroll.clone();
 
         keys.connect_key_pressed(move |_, key, _, mods| {
+            let key = neotv_core::remote::normalize_remote_key(key);
             let in_detail = stack_k.visible_child_name().as_deref() == Some("detail");
 
             if search_k.has_focus() {

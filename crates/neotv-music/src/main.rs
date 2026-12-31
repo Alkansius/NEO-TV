@@ -2313,6 +2313,7 @@ fn build_ui(
     let pop_focus_k = pop_focus.clone();
     let pop_btns_k = pop_buttons.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
+        let key = neotv_core::remote::normalize_remote_key(key);
         let on_np = w_k.stack.visible_child_name().as_deref() == Some("now-playing");
         if on_np {
             poke_k();

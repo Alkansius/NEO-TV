@@ -95,13 +95,26 @@ EOF
     mv "${STATE_FILE}.tmp" "$STATE_FILE"
 }
 
+LAST_NET_ERR=""
 fetch_repo_sha() {
     sha=""
+    LAST_NET_ERR=""
     if command -v curl >/dev/null 2>&1; then
+        err_file="/tmp/neotv-curl-err.$$"
         sha="$(curl -fsSL --connect-timeout 6 --max-time 15 \
             -H 'Accept: application/vnd.github.sha' \
             -H 'User-Agent: neotv-update' \
-            "https://api.github.com/repos/${REPO_SLUG}/commits/${BRANCH}" 2>/dev/null | tr -dc '0-9a-fA-F' | cut -c1-40 || true)"
+            "https://api.github.com/repos/${REPO_SLUG}/commits/${BRANCH}" 2>"$err_file" | tr -dc '0-9a-fA-F' | cut -c1-40 || true)"
+        if [ "${#sha}" -ne 40 ]; then
+            sha="$(curl -4 -fsSL --connect-timeout 6 --max-time 15 \
+                -H 'Accept: application/vnd.github.sha' \
+                -H 'User-Agent: neotv-update' \
+                "https://api.github.com/repos/${REPO_SLUG}/commits/${BRANCH}" 2>"$err_file" | tr -dc '0-9a-fA-F' | cut -c1-40 || true)"
+        fi
+        if [ "${#sha}" -ne 40 ] && [ -s "$err_file" ]; then
+            LAST_NET_ERR="$(head -n 1 "$err_file" | tr -d '\r')"
+        fi
+        rm -f "$err_file" 2>/dev/null || true
     fi
     if [ "${#sha}" -ne 40 ] && command -v git >/dev/null 2>&1; then
         sha="$(git ls-remote "https://github.com/${REPO_SLUG}.git" "refs/heads/${BRANCH}" 2>/dev/null | awk 'NR==1{print $1}' | cut -c1-40 || true)"
@@ -133,7 +146,8 @@ check_pending_migration() {
     if [ ! -x /usr/libexec/neotv-support ] \
         || [ ! -x /etc/init.d/neotv-support ] \
         || [ ! -f /etc/udev/hwdb.d/90-neotv-bt-remote.hwdb ] \
-        || ! grep -q '^HandlePowerKey=ignore' /etc/elogind/logind.conf 2>/dev/null; then
+        || ! grep -q '^HandlePowerKey=ignore' /etc/elogind/logind.conf 2>/dev/null \
+        || grep -q 'global-dns-domain' /etc/NetworkManager/conf.d/90-adguard-dns.conf 2>/dev/null; then
         return 0
     fi
     return 1
@@ -158,7 +172,11 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     elif [ "$UPGRADABLE_PKGS" -gt 0 ]; then
         log "Update available: ${UPGRADABLE_PKGS} Alpine package(s)"
     elif [ -z "$REMOTE_SHA" ]; then
-        log "GitHub unreachable (${REPO_SLUG}@${BRANCH}); Alpine updates checked automatically by background OTA."
+        if [ -n "$LAST_NET_ERR" ]; then
+            log "GitHub unreachable (${REPO_SLUG}@${BRANCH}: ${LAST_NET_ERR}); Alpine updates checked automatically by background OTA."
+        else
+            log "GitHub unreachable (${REPO_SLUG}@${BRANCH}); Alpine updates checked automatically by background OTA."
+        fi
     else
         log "Up to date (${REPO_SLUG}@${BRANCH} ${REMOTE_SHA})."
     fi
@@ -313,7 +331,15 @@ if [ -n "$REMOTE_SHA" ] && { [ "$FORCE" -eq 1 ] || [ "$PENDING_MIGRATION" -eq 1 
         [ -d "${SRC}/config/pipewire" ] && mkdir -p /etc/neotv/pipewire && cp -af "${SRC}/config/pipewire/." /etc/neotv/pipewire/
         [ -d "${SRC}/config/mpv" ] && mkdir -p /etc/mpv && cp -af "${SRC}/config/mpv/." /etc/mpv/
         [ -d "${SRC}/config/epiphany" ] && mkdir -p /etc/neotv/epiphany && cp -af "${SRC}/config/epiphany/." /etc/neotv/epiphany/
-        [ -d "${SRC}/config/network" ] && mkdir -p /etc/NetworkManager/conf.d && cp -af "${SRC}/config/network/." /etc/NetworkManager/conf.d/
+        if [ -d "${SRC}/config/network" ]; then
+            mkdir -p /etc/NetworkManager/conf.d
+            cp -af "${SRC}/config/network/." /etc/NetworkManager/conf.d/
+            if command -v nmcli >/dev/null 2>&1; then
+                nmcli general reload 2>/dev/null || true
+            elif [ -x /etc/init.d/networkmanager ] && command -v rc-service >/dev/null 2>&1; then
+                rc-service networkmanager reload 2>/dev/null || true
+            fi
+        fi
         [ -d "${SRC}/share/applications" ] && cp -af "${SRC}/share/applications/." /usr/share/applications/
         [ -f "${SRC}/config/polkit/org.neotv.update.policy" ] && install -m 0644 "${SRC}/config/polkit/org.neotv.update.policy" /usr/share/polkit-1/actions/org.neotv.update.policy
         [ -f "${SRC}/config/polkit/53-neotv-update.rules" ] && install -m 0644 "${SRC}/config/polkit/53-neotv-update.rules" /etc/polkit-1/rules.d/53-neotv-update.rules

@@ -443,6 +443,7 @@ pub struct XmbContent {
     scroll: ScrolledWindow,
     list: ListBox,
     scroller: SmoothScroller,
+    anim_parity: Rc<Cell<bool>>,
     empty_lbl: Label,
     state: Rc<RefCell<XmbState>>,
     callbacks: Rc<XmbCallbacks>,
@@ -601,6 +602,7 @@ impl XmbContent {
             scroll,
             list,
             scroller,
+            anim_parity: Rc::new(Cell::new(false)),
             empty_lbl,
             state,
             callbacks,
@@ -858,6 +860,7 @@ impl XmbContent {
                 };
                 let _ = next_tab;
                 self.rebuild(true);
+                self.play_slide(delta);
                 true
             }
             XmbSection::Video => {
@@ -871,6 +874,7 @@ impl XmbContent {
                     st.video_tab = VideoTab::ALL[i];
                 }
                 self.rebuild(true);
+                self.play_slide(delta);
                 true
             }
             _ => false,
@@ -912,6 +916,7 @@ impl XmbContent {
         };
         if changed {
             self.rebuild(true);
+            self.play_slide(-1);
         }
         changed
     }
@@ -937,6 +942,7 @@ impl XmbContent {
                     st.music_drill_focus = 0;
                 }
                 self.rebuild(true);
+                self.play_slide(1);
             }
             RowAction::MusicPlay { queue, pos } => {
                 write_launch_manifest("music-launch.json", &queue, pos);
@@ -967,6 +973,7 @@ impl XmbContent {
                     st.video_tab_focus[VideoTab::TvShow.index()] = 0;
                 }
                 self.rebuild(true);
+                self.play_slide(1);
             }
             RowAction::TvSeason {
                 series_idx,
@@ -981,6 +988,7 @@ impl XmbContent {
                     st.video_tab_focus[VideoTab::TvShow.index()] = 0;
                 }
                 self.rebuild(true);
+                self.play_slide(1);
             }
             RowAction::Action(f) => f(),
         }
@@ -1022,9 +1030,13 @@ impl XmbContent {
                     btn.set_can_focus(false);
                     let xmb_c = self.clone();
                     btn.connect_clicked(move |_| {
+                        let prev = xmb_c.state.borrow().music_tab.index();
                         xmb_c.state.borrow_mut().music_tab = tab;
                         xmb_c.state.borrow_mut().music_drill = MusicDrill::None;
                         xmb_c.rebuild(true);
+                        if tab.index() != prev {
+                            xmb_c.play_slide(if tab.index() > prev { 1 } else { -1 });
+                        }
                     });
                     self.tabs_row.append(&btn);
                 }
@@ -1063,9 +1075,13 @@ impl XmbContent {
                     btn.set_can_focus(false);
                     let xmb_c = self.clone();
                     btn.connect_clicked(move |_| {
+                        let prev = xmb_c.state.borrow().video_tab.index();
                         xmb_c.state.borrow_mut().video_tab = tab;
                         xmb_c.state.borrow_mut().tv_drill = TvDrill::None;
                         xmb_c.rebuild(true);
+                        if tab.index() != prev {
+                            xmb_c.play_slide(if tab.index() > prev { 1 } else { -1 });
+                        }
                     });
                     self.tabs_row.append(&btn);
                 }
@@ -1074,6 +1090,29 @@ impl XmbContent {
                 self.tabs_row.set_visible(false);
             }
         }
+    }
+
+    fn play_slide(&self, dir: i32) {
+        if dir == 0 {
+            return;
+        }
+        for cls in [
+            "is-slide-right-a",
+            "is-slide-right-b",
+            "is-slide-left-a",
+            "is-slide-left-b",
+        ] {
+            self.list.remove_css_class(cls);
+        }
+        let parity = !self.anim_parity.get();
+        self.anim_parity.set(parity);
+        let cls = match (dir > 0, parity) {
+            (true, true) => "is-slide-right-a",
+            (true, false) => "is-slide-right-b",
+            (false, true) => "is-slide-left-a",
+            (false, false) => "is-slide-left-b",
+        };
+        self.list.add_css_class(cls);
     }
 
     fn rebuild(&self, update_backdrop: bool) {

@@ -2344,6 +2344,7 @@ fn build_ui(
     let vpop_focus_k = vpop_focus.clone();
     let vpop_btns_k = vpop_btns.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
+        let key = neotv_core::remote::normalize_remote_key(key);
         // Global media volume keys work everywhere
         match key {
             Key::AudioRaiseVolume => {

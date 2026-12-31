@@ -8,13 +8,31 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gtk4::gdk::Cursor;
+use gtk4::gdk::{Cursor, Key};
 use gtk4::glib;
+use gtk4::glib::translate::IntoGlib;
 use gtk4::prelude::*;
 use gtk4::{EventControllerKey, EventControllerMotion, PropagationPhase};
 
 const SHOW_DELTA_PX: f64 = 18.0;
 const AUTO_HIDE_SECS: u64 = 3;
+
+/// Normalize TV-remote / BLE HOGP keysyms (DNA Hubi BT, Samsung Tizen Smart Remote, etc.)
+/// into standard GTK navigation keys used across all NeoTV apps.
+pub fn normalize_remote_key(key: Key) -> Key {
+    let raw: u32 = key.into_glib();
+    match raw {
+        0x1008_1160 | 0x1008_1161 => return Key::Return, // XF86OK / XF86Select
+        _ => {}
+    }
+    match key {
+        Key::Select | Key::SelectButton | Key::Execute => Key::Return,
+        Key::MenuKB | Key::MenuPB | Key::ContextMenu => Key::Menu,
+        Key::Cancel | Key::BackForward => Key::Back,
+        Key::HomePage => Key::Home,
+        other => other,
+    }
+}
 
 pub fn install_remote_first_cursor(window: &impl IsA<gtk4::Widget>) {
     let widget = window.as_ref();

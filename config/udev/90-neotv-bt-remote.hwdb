@@ -1,6 +1,10 @@
-# NeoTV Bluetooth HID remote mappings (Hubi BT, generic BLE/Classic TV remotes)
+# NeoTV Bluetooth HID remote mappings (DNA Hubi BT, Samsung Tizen Smart/Touch Remote, generic BLE/Classic TV remotes)
 evdev:input:b0005*
  KEYBOARD_KEY_c0041=enter
+ KEYBOARD_KEY_c0042=up
+ KEYBOARD_KEY_c0043=down
+ KEYBOARD_KEY_c0044=left
+ KEYBOARD_KEY_c0045=right
  KEYBOARD_KEY_c0224=back
  KEYBOARD_KEY_c0223=homepage
  KEYBOARD_KEY_c0040=menu

@@ -222,8 +222,68 @@ list.neotv-xmb-list {
     background-image: none;
 }
 
+@keyframes neotv-xmb-slide-right-a {
+    from {
+        opacity: 0.12;
+        transform: translateX(52px);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(0);
+    }
+}
+
+@keyframes neotv-xmb-slide-right-b {
+    from {
+        opacity: 0.12;
+        transform: translateX(52px);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(0);
+    }
+}
+
+@keyframes neotv-xmb-slide-left-a {
+    from {
+        opacity: 0.12;
+        transform: translateX(-52px);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(0);
+    }
+}
+
+@keyframes neotv-xmb-slide-left-b {
+    from {
+        opacity: 0.12;
+        transform: translateX(-52px);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(0);
+    }
+}
+
 list.neotv-xmb-list {
     padding: 4px 24px 80px 0;
+}
+
+list.neotv-xmb-list.is-slide-right-a {
+    animation: neotv-xmb-slide-right-a 260ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+list.neotv-xmb-list.is-slide-right-b {
+    animation: neotv-xmb-slide-right-b 260ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+list.neotv-xmb-list.is-slide-left-a {
+    animation: neotv-xmb-slide-left-a 260ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+list.neotv-xmb-list.is-slide-left-b {
+    animation: neotv-xmb-slide-left-b 260ms cubic-bezier(0.22, 1, 0.36, 1) 1;
 }
 
 row.neotv-xmb-row {
